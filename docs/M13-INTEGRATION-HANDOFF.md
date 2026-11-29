@@ -11,7 +11,156 @@ been changed, and neither `dev` nor `main` has been touched.
 
 ---
 
+## 0. The final candidates
+
+This handoff describes two **persistent local candidate branches**. They
+are what is proposed for publication, and they are the commits every
+figure in this document was measured on.
+
+| Candidate | Branch | Commit | Tree |
+|---|---|---|---|
+| M13 foundation (PR #21) | `candidate/m13-foundation-final` | `22205bec2d515d16b4952680ecbc4110c07caab5` | `599aeda3aa4dc7bfbfd64beadef97e1f85f3f6e6` |
+| M13 browser (PR #22) | `candidate/m13-browser-final` | the documentation-reconciliation commit on top of the merge `731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8` | see §0.1 |
+
+The foundation candidate is the **canonical R1 fix** (see §0.2) applied on
+top of PR #21's head. The browser candidate is PR #22's head with the
+documentation commit `7447151` and the foundation candidate merged into
+it with `--no-ff`.
+
+### 0.1 The two merge stages, and the trees to expect
+
+The browser candidate is built in two steps, and each step has a tree
+that can be checked independently:
+
+| Stage | Command | Resulting tree |
+|---|---|---|
+| 1 - merge the foundation into the browser branch | `git merge --no-ff --no-edit candidate/m13-foundation-final` | `b08b79c9aef46773973800b836a25a0cfa86efa2` |
+| 2 - the documentation reconciliation | one commit, two files | the tree of the final commit |
+
+The stage-1 tree is a **checkpoint**: it is the browser candidate with
+the canonical R1 fix in it and **before** any new documentation commit.
+It was verified independently by the Leader.
+
+### 0.2 R1 is FIXED - the canonical commit
+
+**R1** was the deterministic manager-analytics regression: the four
+`TestMlSource` aggregate cases in `tests/test_manager_analytics.py`
+depend on the wall clock, so they started failing on any run dated on or
+after **2026-11-29 10:00Z**.
+
+**R1 has been fixed.** The canonical fix is the commit:
+
+```
+22205bec2d515d16b4952680ecbc4110c07caab5
+test(m13): pin the analytics clock so the ML aggregate is deterministic
+```
+
+It pins `app.manager.utc_now` - the module-level name `resolve_window`
+actually calls - for the `TestMlSource` class only, via an `autouse`
+fixture. The fixture dates are untouched, the four original assertions
+are kept verbatim, and the production default window is untouched: the
+code still resolves "the last 30 days".
+
+This fixes the **canonical R1**. There is exactly **one** R1 propagation
+strategy, and it is the one above:
+
+* the fix lives on the **foundation** candidate, as the commit `22205be`
+  on top of PR #21's head;
+* the browser candidate **merges** the foundation candidate - it does not
+  cherry-pick the patch a second time, and it does not rebase;
+* the alternative commit `2a21a3a8b5870a58564abe9f45fa5e5eccf0960b`
+  (the same patch, parented on PR #22's head instead) is **not
+  integrated**. It is kept locally as evidence only. It is not an
+  ancestor of either candidate and it must not be published.
+
+**The fix is a test-only change.** It touches `tests/test_manager_analytics.py`
+and nothing else - no production code, no configuration, no CI workflow.
+
+### 0.3 The zero-skip PostgreSQL evidence, and exactly what it covers
+
+The CI acceptance policy is **zero failures, zero skips, zero errors,
+zero xfails**. A skipped test is a silent hole in the coverage, so the
+driver `scripts/ci_verify_tests.py` fails the build on it.
+
+The candidates were re-tested against a **disposable PostgreSQL** after
+the R1 fix, and the figures below are **the measured figures of those
+runs** - not figures copied from an earlier report.
+
+| Candidate | Commit tested | Backend suite | Skips | Errors | Xfails | Driver exit |
+|---|---|---|---|---|---|---|
+| Foundation | `22205bec2d515d16b4952680ecbc4110c07caab5` | **1277 passed** | 0 | 0 | 0 | `0` |
+| Browser (pre-documentation) | `731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8` | **1587 passed** | 0 | 0 | 0 | `0` |
+
+The browser candidate's tree is unchanged by the documentation commit -
+it changes two markdown files and no source file - so the code-level
+figure carries over to the final commit unchanged. That is stated here
+explicitly so that no reader has to infer it.
+
+The browser candidate was additionally verified for:
+
+* the database fixture safety regression - **51 passed**;
+* the driver-level destination guard regression - **158 passed**;
+* the demo fixture and INET driver parity modules - **41 passed**;
+* the R1 target module `tests/test_manager_analytics.py` - **199 passed**;
+* the M10 real-HTTP smoke - **79 passed, 0 failed**;
+* frontend lint, typecheck, unit tests (**265 passed**), production build
+  and the E2E typecheck - all clean.
+
+### 0.4 The Python versions: local execution vs the CI matrix
+
+These are **different** things and are kept apart on purpose.
+
+| | Python | Where |
+|---|---|---|
+| The GitHub Actions matrix | **3.11 and 3.12** | `.github/workflows/ci.yml`, `verify` job, `matrix.python-version` |
+| The local re-verification of the candidates | **3.12.16** (CPython, `uv`-managed) | an isolated interpreter; the operator's system interpreter is 3.14.10 and is **not** used for any figure here |
+| The Python 3.11 leg | **not reproduced locally** | it exists only in CI |
+
+The local run therefore reproduces the **3.12 leg** of the CI matrix. It
+is **not** a complete runtime parity claim: the 3.11 leg was not run on
+this machine, and no claim is made that it is.
+
+### 0.5 Verifying the candidates, executably
+
+```bash
+# the foundation candidate
+git rev-parse candidate/m13-foundation-final
+git rev-parse candidate/m13-foundation-final^{tree}
+#   -> 22205bec2d515d16b4952680ecbc4110c07caab5
+#   -> 599aeda3aa4dc7bfbfd64beadef97e1f85f3f6e6
+
+# the browser candidate
+git rev-parse candidate/m13-browser-final
+git rev-parse candidate/m13-browser-final^{tree}
+
+# the stage-1 checkpoint (before the documentation commit)
+git rev-parse 731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8^{tree}
+#   -> b08b79c9aef46773973800b836a25a0cfa86efa2
+
+# the ancestry the plan depends on
+git merge-base --is-ancestor 22205bec2d515d16b4952680ecbc4110c07caab5 candidate/m13-browser-final && echo "canonical R1 is reachable"
+git merge-base --is-ancestor 7447151acf38bfba39cd1e67fce9e3e4337ccb2e candidate/m13-browser-final && echo "documentation commit is reachable"
+git merge-base --is-ancestor 2a21a3a8b5870a58564abe9f45fa5e5eccf0960b candidate/m13-browser-final || echo "the alternative R1 commit is NOT an ancestor"
+```
+
+> The two documents in this handoff **do not contain the hash of their own
+> final tree**. A document cannot state the tree of the commit that
+> contains it, because that commit does not exist while the document is
+> being written. The tree to compare against is produced by
+> `git rev-parse candidate/m13-browser-final^{tree}` at the moment of the
+> merge, and the expectation is that it equals the tree of the stage-2
+> commit recorded in the evidence bundle - not a hash written into this
+> file.
+
+---
+
 ## 1. The snapshot this plan was built on
+
+> **Every SHA and every tree in this section is a HISTORICAL SNAPSHOT.**
+> They are the refs the plan was originally reasoned about. They are kept
+> here unchanged so that the reasoning can be audited, and they are
+> **not** the state of the candidates in §0, and **not** the state of the
+> integration after the two merges in section 6.
 
 | Ref | SHA | Notes |
 |---|---|---|
@@ -23,13 +172,20 @@ been changed, and neither `dev` nor `main` has been touched.
 | rehearsal fix SHA | `b53c197` | inside PR #22 — the three operating-instruction defects the rehearsal found, plus the handoff document |
 | current PR #22 head | `d3bb2c0` | inside PR #22 — the current head; only the handoff document and the acceptance matrix changed after the rehearsal fix |
 
-**Reference CI runs:**
+**Reference CI runs — HISTORICAL SNAPSHOTS:**
+
+> **These runs do NOT certify the final candidates.** They certified the
+> commits named in their "Head" column, and those commits are ancestors
+> of the candidates, not the candidates themselves. A CI run on an
+> ancestor certifies the ancestor's tree. The candidates' own evidence is
+> the local re-verification in §0.3, and — once the candidates are
+> published — the fresh CI runs on the published heads.
 
 | Run | Head | Result |
 |---|---|---|
 | `46155280710` | `a0976f9` | 5/5 jobs green — the F1–F4 baseline |
 | `46159379858` | `b53c197` | 5/5 jobs green — the code and the rehearsal fixes |
-| **`46159807240`** | **`d3bb2c0`** | **5/5 jobs green — the CURRENT head of PR #22; this is the run to quote** |
+| **`46159807240`** | **`d3bb2c0`** | **5/5 jobs green — the head of PR #22 at that time** |
 
 A commit that changes **only the documentation** carries the same code
 tree, so the regression evidence above applies to it unchanged.  The
@@ -81,6 +237,14 @@ given, and nothing blocks the merge.
 
 **Merge PR #21 into `dev` as a merge commit, then retarget PR #22's base
 to `dev` on GitHub and merge it as a merge commit as well.**
+
+This instruction is **preserved unchanged**. It is the integration
+strategy that was verified and simulated, and the R1 fix does not alter
+it: the R1 fix is a merge into the candidate branches (§0.2), not a
+rewrite of the integration procedure. The single canonical R1 propagation
+strategy — the fix travels on the foundation candidate and is **merged**
+into the browser candidate, never cherry-picked a second time and never
+rebased — is stated in §0.2.
 
 Why this method:
 
@@ -147,7 +311,15 @@ verified** — that run's head IS the current PR #22 head `d3bb2c0`, and
 its tree is the tree above. The integration introduces no change of its
 own, so there is nothing new to regress and no reason to re-run the
 full regression suite. The regression evidence already on record
-applies unchanged:
+applies unchanged.
+
+> **This paragraph describes a HISTORICAL snapshot.** CI run
+> `46159807240` certified the tree of the PR #22 head `d3bb2c0`. The
+> final candidates carry the canonical R1 fix on top of it, so their
+> trees are **different** from the tree above and they are **not**
+> certified by that run. Their own evidence is the zero-skip
+> re-verification in §0.3, measured on the candidate commits
+> themselves. Do not read the table below as certifying a candidate.
 
 | Suite | Result | Provenance |
 |---|---|---|
@@ -270,14 +442,20 @@ operator's databases and the operator's stack were not touched.
 | fixture guard + target guard + demo fixture + INET parity | `pytest tests/test_e2e_fixture_guards.py tests/test_e2e_fixture_target_guard.py tests/test_demo_fixtures.py tests/test_inet_driver_parity.py` | **199 passed, 0 skipped** — every DB-backed test ran; none was skipped |
 | CORS origin validation | `pytest tests/test_cors_origin_validation.py` | passed |
 | pre-token probe + hardening | `pytest tests/test_pre_token_probe.py tests/test_pre_token_probe_hardening.py` | passed |
-| the whole backend suite | `pytest` with the disposable databases | **1582 passed, 0 skipped, 4 failed** |
+| the whole backend suite | `pytest` with the disposable databases | **1582 passed, 0 skipped, 4 failed** — this figure is **HISTORICAL**; it predates the R1 fix, and the same suite on the candidates is **1277 / 1587 passed, 0 skipped, 0 failed** (§0.3) |
 | frontend unit | `npm test -- --run` | **265 passed** (18 files) |
 | frontend lint | `npm run lint` | clean |
 | frontend typecheck | `npm run typecheck` | clean |
 | frontend build | `npm run build` | built in 1.80 s |
 
 **The four backend failures are pre-existing and date-dependent — they
-are NOT caused by either PR.** They are the four `TestMlSource` cases in
+are NOT caused by either PR.**  **They are now FIXED** by the canonical
+R1 commit `22205be` (§0.2): the candidates report **zero** skipped and
+zero failed tests (§0.3).  The analysis below is kept as the record of
+*why* the failure happened, and as the evidence that it was not an M13
+defect — it is **not** a claim that the failure is still open.  The
+statement in §5.2 that describes it as an open limitation has been
+updated to say so. They are the four `TestMlSource` cases in
 `tests/test_manager_analytics.py` (`test_ml_stats_lists_every_version_with_its_window_count`,
 `test_ml_stats_inference_aggregate`, `test_ml_stats_by_status_is_zero_filled`,
 `test_ml_stats_reason_codes_are_top_n_descending`).
@@ -316,10 +494,14 @@ fixture dates were still inside the default 30-day window. **This is a
 latent time bomb in the M9 manager-analytics suite, not a defect of
 M13.** It will start failing on `dev` — and on any branch that carries
 the M9 code — on any run dated on or after `2026-11-29`. It is recorded
-in section 5.2 as a known limitation and it is **out of scope for this
-handoff**: fixing it means making the fixture relative to "now" (or
-pinning the window in the request), which is a change to a suite that
-neither PR touches.
+in section 5.2 as a known limitation. **It was out of scope for the two
+PRs themselves**, and it has since been **FIXED** by the canonical R1
+commit `22205bec2d515d16b4952680ecbc4110c07caab5` (see §0.2) — the fix pins
+the analytics clock for the `TestMlSource` class only. The candidates
+carry that fix and report **zero** skipped and zero failed tests (see
+§0.3). The analysis above is kept as the record of *why* the failure
+happened and of the fact that it was not an M13 defect; it is **not** a
+claim that the failure is still open.
 
 ### 3.3 What was verified, and how
 
@@ -465,7 +647,7 @@ does not already contain.
 
 | Limitation | What it means |
 |---|---|
-| **A date-dependent test in the M9 manager-analytics suite now fails** | The four `TestMlSource` cases in `tests/test_manager_analytics.py` write inference logs at fixed dates (`2026-10-30`, `2026-10-31`) and read them through `ml-stats`, whose **default** window is 30 days ending at `utc_now()`. From **2026-11-29 10:00Z** the earlier date falls out of that window and the assertions fail. This is **pre-existing** — it fails identically on the untouched `origin/dev` (`377e8c8`), and **neither PR #21 nor PR #22 touches `tests/test_manager_analytics.py` or `app/manager.py`**. The endpoint itself is correct: with an explicit window covering the fixture dates the aggregate matches the assertions exactly. CI run `46159807240` was green because it ran on **2026-11-28**, before the date rolled over. It is a latent failure in the M9 suite, **not an M13 defect**, and it is **out of scope here** — fixing it means making that fixture relative to "now". |
+| **A date-dependent test in the M9 manager-analytics suite — FIXED by `22205be`** | The four `TestMlSource` cases in `tests/test_manager_analytics.py` write inference logs at fixed dates (`2026-10-30`, `2026-10-31`) and read them through `ml-stats`, whose **default** window is 30 days ending at `utc_now()`. From **2026-11-29 10:00Z** the earlier date falls out of that window and the assertions fail. This is **pre-existing** — it fails identically on the untouched `origin/dev` (`377e8c8`), and **neither PR #21 nor PR #22 touches `tests/test_manager_analytics.py` or `app/manager.py`**. The endpoint itself is correct: with an explicit window covering the fixture dates the aggregate matches the assertions exactly. CI run `46159807240` was green because it ran on **2026-11-28**, before the date rolled over. It is a latent failure in the M9 suite, **not an M13 defect**. **It has since been fixed** by the canonical R1 commit `22205bec2d515d16b4952680ecbc4110c07caab5` (§0.2), which pins the analytics clock for the `TestMlSource` class only. The candidates carry that fix and report **zero** skipped and zero failed tests (§0.3). The fix was out of scope for the PRs themselves and **in** scope for the candidate preparation; it is recorded here so that the historical analysis above is not read as an open defect. |
 | The event-loop test is intermittent | `test_the_endpoint_does_not_block_the_event_loop_while_locked` failed in one CI run and passed on rerun; it also passed locally, ten times in a row. The root cause is **not confirmed**. The test and its threshold are unchanged. This is **not** a fixed bug, and the cause is **not** attributed to runner load — there is no evidence for that. |
 | The browser suite is Chromium-only | no other engine has been exercised |
 | The demo is local-only | no public deployment, no production data, no real users |
@@ -473,6 +655,63 @@ does not already contain.
 | The pre-token probe leaves real traffic behind | sessions, refresh tokens, MFA transactions and the two login attempts **remain**. The probe reports them; it does not hide them. |
 | `verify` and the scenarios need the demo stack running | they are not standalone checks |
 | The rehearsal used Podman, the CI used Docker | the container runtime differs; the compose overlay and the schema staging handle both |
+
+### 5.3 Pending product acceptance work (not blockers for the integration)
+
+Two product gaps are **open**. They are **not** M13 defects, they are
+**not** blockers for merging the candidates, and they are **not**
+implemented in this round. They are recorded here so that the handoff
+does not read as a claim that the product is complete.
+
+**GAP-1 — DE-12 automatic alert assignment is not implemented.**
+
+The requirement `DE-12: Alert Assignment`
+(`docs/04-bang-yeu-cau-chuc-nang-nghiep-vu-detection-engine.md`) is
+marked **Bắt buộc** (mandatory) and specifies:
+
+1. round-robin over the analysts who are **active**;
+2. a `max_alerts` capacity limit;
+3. **CRITICAL** alerts get higher priority;
+4. manual reassignment by a **Security Admin**.
+
+What exists today: the `soc_analysts` table with `is_active` and
+`max_alerts` (`app/models.py`), the `alerts.assigned_to_id` column, and
+the **manual** endpoint `POST /api/v1/alerts/{id}/assign` — which requires
+`SOC_ANALYST` or `SECURITY_MANAGER` and refuses an inactive analyst.
+**No automatic assignment exists**: an alert is created with
+`assigned_to_id = NULL` and stays that way until a human assigns it.
+
+**GAP-2 — real-time alert delivery is not implemented.**
+
+The alert queue (`GET /api/v1/alerts`) is a plain REST list. The frontend
+fetches it on mount and on manual refresh; there is **no polling and no
+push**. An alert raised by the detection pipeline therefore becomes
+visible to a SOC analyst only when the queue is re-fetched. The
+**selected design** is *interpretation A*: **bounded, focus-aware polling
+of the existing REST queue** — no WebSocket, no SSE, no email, no
+webhook. The engineering targets are a **5 s poll interval** and a
+**10 s local demo visibility target** under healthy conditions.
+
+> These two gaps are **pending product acceptance work** for a later
+> milestone. They are recorded as known open items, not as accepted
+> behaviour, and not as resolved.
+
+### 5.4 The planned follow-up scope — M14
+
+The two gaps above are assigned to a **separate planned milestone**. This
+is a **project-management decision**, not a newly discovered course
+requirement, and nothing in it changes M13's acceptance criteria.
+
+| Milestone | Scope | Origin |
+|---|---|---|
+| **M14.1** | **Automatic Alert Assignment** — the DE-12 gap above: round-robin over active analysts, capacity accounting, CRITICAL priority, no-analyst and all-at-capacity handling, retry of unassigned alerts, concurrent-assignment safety on PostgreSQL, system-authored assignment timeline evidence, and the manual-reassignment authorization question | GAP-1 |
+| **M14.2** | **Near-real-time Alert Delivery** — the GAP-2 above: queue-specific React Query polling at a 5 s interval, focus-aware behaviour, background-tab handling, resume/refetch, session cleanup, filter and pagination stability, stale-data and error handling, request overhead, and a real-browser E2E against a genuinely login-generated alert | GAP-2 |
+
+**Neither milestone is implemented in Task 02B.** The design
+investigation for both is recorded separately, outside the repository, as
+an evidence file. The poll interval and the visibility target are
+**Leader-proposed engineering targets**, not original course
+requirements, and are recorded as such.
 
 ---
 
@@ -496,6 +735,18 @@ simulation of section 2.2 against the new tips before going on. The
 simulation is cheap — it is two merges in a throw-away worktree — and
 it is the check that proves the candidate tree still equals the
 CI-verified tree.
+
+Also verify the **candidate** refs and their trees, executably:
+
+```bash
+git rev-parse candidate/m13-foundation-final^{tree}
+#   -> 599aeda3aa4dc7bfbfd64beadef97e1f85f3f6e6
+git rev-parse 731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8^{tree}
+#   -> b08b79c9aef46773973800b836a25a0cfa86efa2  (the stage-1 checkpoint)
+git merge-base --is-ancestor 2a21a3a8b5870a58564abe9f45fa5e5eccf0960b candidate/m13-browser-final \
+  && echo "STOP: the alternative R1 commit is an ancestor" \
+  || echo "OK: the alternative R1 commit is not integrated"
+```
 
 **2. Merge PR #21 with a merge commit.**
 
@@ -599,3 +850,33 @@ the merge must be investigated before anything else is done.
 **The local simulation in section 2.2 is not evidence that GitHub has
 merged anything, and it is not evidence that the target branch's CI has
 run.** Those are established by steps 2 to 6 and by nothing else.
+
+---
+
+## 7. The state of this handoff
+
+**This is not a statement that the project is complete.**
+
+What this handoff establishes: the two candidates exist, are retained
+locally, carry the canonical R1 fix, and were re-verified against a
+disposable PostgreSQL with **zero** failures, skips, errors and xfails
+(§0.3).
+
+What this handoff does **not** establish:
+
+* nothing has been merged on the remote — `dev` and `main` are untouched;
+* the candidates have **not** been published, and no fresh CI run exists
+  for them yet (the runs in §1 are historical snapshots of ancestor
+  commits, §1);
+* the two product gaps in §5.3 — DE-12 automatic assignment and
+  real-time alert delivery — are **open**, and are assigned to M14.1 and
+  M14.2 (§5.4);
+* every known limitation and every manual acceptance requirement in §3.3,
+  §5.2 and the acceptance matrix **still stands** — none of them was
+  closed by this round;
+* the manual defence walk-through (`docs/M13-DEFENSE-SCRIPT.md`) has
+  **not** been performed as a narrated live presentation;
+* the Python **3.11** leg of the CI matrix was **not** reproduced
+  locally (§0.4).
+
+The work is **ready for review**, and it is **not** finished.

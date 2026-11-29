@@ -14,6 +14,13 @@ The entries added by the FINAL hardening round (section 14) were run
 on 2026-11-28 against the head of `feature/m13-browser-e2e` — the SHA
 that section 14.2 names.
 
+**The final candidates are covered in section 16.** They carry the
+canonical R1 fix, they were re-verified against a disposable PostgreSQL
+with zero failures, zero skips, zero errors and zero xfails, and they
+are the commits proposed for publication. The figures of sections 1 to
+16 are the figures of the commits they were measured on; where a figure
+is historical it is labelled as such.
+
 ---
 
 ## 1. The summary
@@ -28,6 +35,16 @@ that section 14.2 names.
 | F | The browser E2E | 12 | 12 | `scripts/e2e_run.sh` |
 | G | The destination guard | 20 | 20 | `tests/test_e2e_fixture_target_guard.py`, `tests/test_pre_token_probe.py`, `scripts/demo_pre_token_probe.py` |
 | | **Total** | **99** | **99** | |
+
+**The total above is the M13 acceptance surface. It is not the whole
+project.** Two product gaps remain open and are **not** covered by any
+of the 99 criteria — they are recorded in section 16.4 and assigned to
+M14.1 and M14.2:
+
+| Gap | Requirement | Status |
+|---|---|---|
+| GAP-1 | **DE-12 automatic alert assignment** — mandatory (`Bắt buộc`) | **OPEN** — manual assignment only |
+| GAP-2 | **Real-time alert delivery** to the SOC queue | **OPEN** — REST list only, no polling or push |
 
 The six demo scenarios contribute **55 individual checks**, all passing,
 twice in a row — the second run proves they are re-runnable.
@@ -312,7 +329,7 @@ The only change to `.gitignore` is one line:
 
 | # | Criterion | Result |
 |---|---|---|
-| E1 | The full test suite passes | `1586 passed`, 0 failed, **0 skipped** (the `1543` baseline plus the 43 final-hardening tests) |
+| E1 | The full test suite passes | `1586 passed`, 0 failed, **0 skipped** (the `1543` baseline plus the 43 final-hardening tests) — **HISTORICAL**, measured on PR #22's head `d3bb2c0`; the final candidates' figures are in section 16 |
 | E2 | The M13 fixture tests pass | 26 passed |
 | E3 | `git diff --check` reports nothing | clean |
 | E4 | The new scripts compile | `python3 -m py_compile` clean, `bash -n` clean |
@@ -368,7 +385,7 @@ backend and the other half to another.
 
 | Suite | Baseline required | Result | Delta |
 |---|---|---|---|
-| Backend regression | ≥ 1199 passed | **1586 passed**, 0 failed, 0 skipped | +387 (26 fixture + 51 safety + 47 guard + 15 parity + 111 destination guard + 56 probe guard/restore/lifecycle + 43 probe final hardening + 38 the other M13 work) |
+| Backend regression | ≥ 1199 passed | **1586 passed**, 0 failed, 0 skipped (historical, head `d3bb2c0`) | +387 (26 fixture + 51 safety + 47 guard + 15 parity + 111 destination guard + 56 probe guard/restore/lifecycle + 43 probe final hardening + 38 the other M13 work) |
 | HTTP smoke | ≥ 79 passed | **79 passed**, 0 failed | — |
 | Frontend unit/component | ≥ 265 passed | **265 passed**, 0 failed | — |
 | Frontend integration | ≥ 50 passed | **50 passed**, 0 failed | — |
@@ -394,6 +411,12 @@ backend and the other half to another.
 ```
 collected=1586 passed=1586 failed=0 skipped=0 error=0 xfailed=0
 ```
+
+That is the **HISTORICAL** figure of PR #22's head `d3bb2c0`. The final
+candidates' figures — measured on the candidate commits themselves,
+after the canonical R1 fix — are in **section 16**: **1277 passed** on
+the foundation candidate and **1587 passed** on the browser candidate,
+both with **0 failed, 0 skipped, 0 error, 0 xfailed**.
 
 (The suite needs its own disposable databases. `scripts/ci_bootstrap_postgres.sh`
 creates `sentinel_core_test`, `sentinel_detection_test`,
@@ -712,6 +735,10 @@ them were violated at some point during this work:
 
 ### The current run — PR #22, head `2e3280d`
 
+> **HISTORICAL SNAPSHOT.** This run certified the commit `2e3280d`. It
+> does **not** certify the final candidates, whose commits are
+> descendants of it. The candidates' own evidence is in **section 16**.
+
 Run: <https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46149270445>
 (PR [#22](https://github.com/Albert-Tuan/sentinel-auth/pull/22), head
 `2e3280d`, started 2026-11-28
@@ -762,6 +789,9 @@ so a regression in the gate fails the build even though no browser
 scenario depends on it.
 
 ### The earlier run — PR #21
+
+> **HISTORICAL SNAPSHOT**, and **not** a certification of the final
+> candidates. The candidates' own evidence is in **section 16**.
 
 Run: <https://github.com/Albert-Tuan/sentinel-auth/actions/runs/45614884041>
 (PR [#21](https://github.com/Albert-Tuan/sentinel-auth/pull/21), head
@@ -1258,7 +1288,7 @@ against the OLD code first.
 | Command | `browser → probe → browser → probe`, twice, one stack, no reset | 18 + 18 browser scenarios and 13 + 13 probe checks, **0 flaky / 0 retry** |
 | CI run | [`46154841968`](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46154841968) | **5 of 5 jobs green**, head `0e4147d` — `collected=1586 passed=1586 failed=0 skipped=0`, HTTP smoke **79 passed**, frontend **265 + 50 passed**, browser E2E **18 passed**, pre-token probe **13 checks passed, 0 failed** |
 | CI run (the rehearsal fix) | [`46159379858`](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46159379858) | **5 of 5 jobs green**, head `b53c197` — the three operating-instruction defects of section 15.3, the corrected documentation and the handoff document |
-| **CI run (the current PR #22 head)** | [**`46159807240`**](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46159807240) | **5 of 5 jobs green**, head **`d3bb2c0`** — the current head of `feature/m13-browser-e2e`; backend `1586 passed, 0 skipped`, HTTP smoke **79 passed**, frontend **265 + 50 passed**, browser E2E **18 passed**, pre-token probe **13 checks passed** |
+| **CI run (a HISTORICAL snapshot of PR #22's head)** | [**`46159807240`**](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46159807240) | **5 of 5 jobs green**, head **`d3bb2c0`** — the head of `feature/m13-browser-e2e` **at that time**; backend `1586 passed, 0 skipped`, HTTP smoke **79 passed**, frontend **265 + 50 passed**, browser E2E **18 passed**, pre-token probe **13 checks passed** |
 | Integration tree (verified) | `9dc15c4fae306eecec49d86b3ea3496d3ede55b3` | the tree of PR #22's head — **equal** to the tree of the simulated two-step integration (`dev` + PR #21 + PR #22, both merges with merge commits); see `docs/M13-INTEGRATION-HANDOFF.md` §2.2 |
 
 The suite that proves the contract mirrors the application's own
@@ -1463,7 +1493,173 @@ the seed at it, rather than relying on exported variables alone.
 
 ---
 
-## 16. Related documents
+## 16. The final candidates — the figures that certify what is proposed for publication
+
+Sections 1 to 15 record the figures of the commits they were measured
+on. This section records the figures of the **final candidate commits**
+themselves — the commits proposed for publication.
+
+### 16.1 The candidates
+
+| Candidate | Branch | Commit | Tree |
+|---|---|---|---|
+| M13 foundation (PR #21) | `candidate/m13-foundation-final` | `22205bec2d515d16b4952680ecbc4110c07caab5` | `599aeda3aa4dc7bfbfd64beadef97e1f85f3f6e6` |
+| M13 browser (PR #22) | `candidate/m13-browser-final` | the documentation-reconciliation commit on top of the merge `731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8` | see §16.2 |
+
+The browser candidate's merge stage — merging the foundation candidate
+into PR #22's head with `--no-ff` — produces the **stage-1 checkpoint
+tree**:
+
+```
+731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8^{tree}
+  -> b08b79c9aef46773973800b836a25a0cfa86efa2
+```
+
+That is the tree **before** the documentation reconciliation commit. It
+was verified independently.
+
+### 16.2 The R1 fix — canonical, single strategy
+
+**R1** — the deterministic manager-analytics regression — **is fixed**.
+The canonical commit is:
+
+```
+22205bec2d515d16b4952680ecbc4110c07caab5
+test(m13): pin the analytics clock so the ML aggregate is deterministic
+```
+
+It pins `app.manager.utc_now` — the module-level name `resolve_window`
+actually calls — for the `TestMlSource` class only, through an
+`autouse` fixture. The fixture dates, the four original assertions and
+the production default window are all untouched.
+
+**The single canonical R1 propagation strategy** is:
+
+* the fix lives on the **foundation** candidate (`22205be`, on top of
+  PR #21's head);
+* the browser candidate **merges** it with `--no-ff` — no second
+  cherry-pick, no rebase;
+* the alternative commit `2a21a3a8b5870a58564abe9f45fa5e5eccf0960b`
+  (the same patch, parented on PR #22's head) is **not integrated**. It
+  is retained locally as evidence only, it is **not** an ancestor of
+  either candidate, and it must not be published.
+
+**The fix is test-only**: it changes `tests/test_manager_analytics.py`
+and nothing else.
+
+> This section **does not** contain the hash of its own final tree. The
+> tree to compare against is `git rev-parse candidate/m13-browser-final^{tree}`
+> at the moment of the merge — a document cannot state the tree of the
+> commit that contains it.
+
+### 16.3 The zero-skip figures, measured on the candidates
+
+The policy enforced by `scripts/ci_verify_tests.py` is **zero failures,
+zero skips, zero errors, zero xfails**.
+
+| Candidate | Commit tested | Backend suite | Failed | Skipped | Errors | Xfails | Driver exit |
+|---|---|---|---|---|---|---|---|
+| Foundation | `22205bec2d515d16b4952680ecbc4110c07caab5` | **1277 passed** | 0 | 0 | 0 | 0 | `0` |
+| Browser | `731cba1e1b7eae0dfc5dff265fbf0c475f11f0a8` | **1587 passed** | 0 | 0 | 0 | 0 | `0` |
+
+The browser candidate's additional verifications:
+
+| Check | Result |
+|---|---|
+| Database fixture safety regression (`tests/test_ci_demo_database_safety.py`) | **51 passed** |
+| Driver-level destination guard regression (`tests/test_e2e_fixture_guards.py`, `tests/test_e2e_fixture_target_guard.py`) | **158 passed** |
+| Demo fixture + INET driver parity (`tests/test_demo_fixtures.py`, `tests/test_inet_driver_parity.py`) | **41 passed** |
+| The R1 target module (`tests/test_manager_analytics.py`) | **199 passed** |
+| M10 real-HTTP smoke (`scripts/m10_http_smoke.py`) | **79 passed, 0 failed** |
+| Frontend lint | clean, exit `0` |
+| Frontend typecheck | clean, exit `0` |
+| Frontend unit tests | **265 passed** (18 files) |
+| Frontend production build | success, exit `0` |
+| E2E typecheck (`tsconfig.e2e.json`) | clean, exit `0` |
+
+The documentation reconciliation commit changes **two markdown files and
+no source file**, so the code-level figures carry over to the final
+commit unchanged. That is stated here rather than left to inference.
+
+**The Python versions are different things and are kept apart:**
+
+| | Python | Where |
+|---|---|---|
+| The GitHub Actions matrix | **3.11 and 3.12** | `.github/workflows/ci.yml`, `verify` job |
+| The local re-verification of the candidates | **3.12.16** (CPython, `uv`-managed) | an isolated interpreter; the operator's system 3.14.10 was **not** used for any figure |
+| The Python 3.11 leg | **not reproduced locally** | it exists only in CI |
+
+The local run reproduces the **3.12 leg**. It is **not** a complete
+runtime parity claim.
+
+**The CI runs quoted in section 10 are historical snapshots.** They
+certified ancestor commits, not these candidates. No fresh CI run exists
+for the candidates yet — that comes with publication.
+
+### 16.4 The open product gaps — not covered by the 99 criteria
+
+Two product gaps are **open**. They are not M13 defects, they are not
+blockers for the integration, and they are **not** implemented in this
+round.
+
+**GAP-1 — DE-12 automatic alert assignment is not implemented.**
+
+`DE-12: Alert Assignment` is marked **Bắt buộc** (mandatory) and
+specifies round-robin over **active** analysts, a `max_alerts` capacity
+limit, higher priority for **CRITICAL** alerts, and manual reassignment
+by a **Security Admin**.
+
+What exists: the `soc_analysts` table with `is_active` and
+`max_alerts`; the `alerts.assigned_to_id` column; the **manual**
+endpoint `POST /api/v1/alerts/{id}/assign`, which requires
+`SOC_ANALYST` or `SECURITY_MANAGER` and refuses an inactive analyst.
+What does **not** exist: any automatic assignment. An alert is created
+with `assigned_to_id = NULL` and stays that way until a human assigns
+it. **The requirement is therefore NOT satisfied.**
+
+**GAP-2 — real-time alert delivery is not implemented.**
+
+The alert queue is a plain REST list (`GET /api/v1/alerts`). The
+frontend fetches it on mount and on manual refresh; there is **no
+polling and no push**. The selected design is *interpretation A*:
+**bounded, focus-aware polling of the existing REST queue** — no
+WebSocket, no SSE, no email, no webhook. The engineering targets are a
+**5 s poll interval** and a **10 s local demo visibility target** under
+healthy conditions.
+
+**These gaps are pending product acceptance work.** They are recorded as
+open, not as accepted, and not as resolved.
+
+### 16.5 The planned follow-up scope — M14
+
+| Milestone | Scope | Origin |
+|---|---|---|
+| **M14.1** | **Automatic Alert Assignment** — the DE-12 gap: round-robin over active analysts, capacity accounting, CRITICAL priority, no-analyst and all-at-capacity handling, retry of unassigned alerts, concurrent-assignment safety on PostgreSQL, idempotence under detection retry/re-score, system-authored assignment timeline evidence, and the manual-reassignment authorization question | GAP-1 |
+| **M14.2** | **Near-real-time Alert Delivery** — the GAP-2: queue-specific React Query polling at 5 s, focus-aware behaviour, background-tab handling, resume/refetch, session/logout cleanup, filter and pagination stability, stale-data and error handling, request overhead, and a real-browser E2E against a genuinely login-generated alert | GAP-2 |
+
+M14 is a **project-management decision**, not a newly discovered course
+requirement. Neither milestone is implemented here. The poll interval
+and the visibility target are **Leader-proposed engineering targets**,
+not original course requirements.
+
+### 16.6 What this section does NOT prove
+
+* Nothing has been merged on the remote. `dev` and `main` are untouched,
+  no PR was merged, no base was retargeted.
+* The candidates have **not** been published; no fresh CI run exists for
+  them.
+* The two gaps in §16.4 are **open**.
+* Every known limitation and every manual acceptance requirement in this
+  matrix **still stands** — none was closed by this round.
+* The manual defence walk-through (`docs/M13-DEFENSE-SCRIPT.md`) has
+  **not** been performed as a narrated live presentation.
+* The Python **3.11** leg was **not** reproduced locally.
+
+**This matrix does not declare the project complete.**
+
+---
+
+## 17. Related documents
 
 * [M13-INTEGRATION-HANDOFF.md](M13-INTEGRATION-HANDOFF.md) — the integration plan and the handoff
 * [M13-FULLSTACK-DEPLOYMENT.md](M13-FULLSTACK-DEPLOYMENT.md) — the demo stack
