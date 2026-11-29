@@ -17,10 +17,11 @@ been changed, and neither `dev` nor `main` has been touched.
 |---|---|---|
 | `origin/dev` | `377e8c88a2b68f619c5ddc7512bdb398c66ee6f1` | `Merge PR #20: Stitch-first M12 frontend integration` |
 | PR #21 head | `dd352791807bcd1b9586220269d6b369b24840a3` | `feature/m13-demo-foundation` → `dev` |
-| PR #22 head | **the current head of `feature/m13-browser-e2e`** — resolve it with `gh pr view 22 --json headRefOid -q .headRefOid` | `feature/m13-browser-e2e` → `feature/m13-demo-foundation` |
+| PR #22 head | `d3bb2c0368ca2583b084cbe9fb8f88cbfec3091b` | `feature/m13-browser-e2e` → `feature/m13-demo-foundation` |
 | code SHA (F1–F4 closed) | `0e4147d` | inside PR #22 |
 | docs SHA | `a0976f9` | inside PR #22, acceptance matrix only |
 | rehearsal fix SHA | `b53c197` | inside PR #22 — the three operating-instruction defects the rehearsal found, plus the handoff document |
+| current PR #22 head | `d3bb2c0` | inside PR #22 — the current head; only the handoff document and the acceptance matrix changed after the rehearsal fix |
 
 **Reference CI runs:**
 
@@ -28,6 +29,7 @@ been changed, and neither `dev` nor `main` has been touched.
 |---|---|---|
 | `46155280710` | `a0976f9` | 5/5 jobs green — the F1–F4 baseline |
 | `46159379858` | `b53c197` | 5/5 jobs green — the code and the rehearsal fixes |
+| **`46159807240`** | **`d3bb2c0`** | **5/5 jobs green — the CURRENT head of PR #22; this is the run to quote** |
 
 A commit that changes **only the documentation** carries the same code
 tree, so the regression evidence above applies to it unchanged.  The
@@ -41,7 +43,7 @@ CI run for the exact head is the one to quote when the merge happens:
    │
    └─ dd35279  PR #21 head  (13 commits on top of dev)
          │
-         └─ <PR #22 head>  (24 commits on top of PR #21)
+         └─ d3bb2c0  PR #22 head  (26 commits on top of PR #21)
 ```
 
 * `git merge-base --is-ancestor origin/dev origin/feature/m13-demo-foundation` → **yes**.
@@ -77,12 +79,12 @@ given, and nothing blocks the merge.
 
 ### 2.1 The recommended method: `--no-ff` merge commit
 
-**Merge PR #21 into `dev` as a merge commit, then rebase PR #22 onto the
-new `dev` and merge it as a merge commit as well.**
+**Merge PR #21 into `dev` as a merge commit, then retarget PR #22's base
+to `dev` on GitHub and merge it as a merge commit as well.**
 
 Why this method:
 
-* It **preserves the ancestry**. PR #22's 23 commits stay on top of PR
+* It **preserves the ancestry**. PR #22's 26 commits stay on top of PR
   #21's 13 commits, exactly as they are today, so the history reads the
   way the work was actually done.
 * It keeps the tree of the integration **identical to the tree CI has
@@ -93,17 +95,27 @@ Why this method:
 The repository allows merge commits (`allow_merge_commit: true`), so
 this method is available.
 
+> **"Retarget the base" is NOT "git rebase".**  Step 3 of section 6 is
+> `gh pr edit 22 --base dev` — a GitHub-side operation that changes
+> which branch PR #22 is *compared against*.  It does **not** rewrite
+> any commit, does **not** change any SHA, and does **not** require the
+> contributor's branch to be pushed again.  The word "rebase" must not
+> appear as a description of this step; the two operations are not
+> interchangeable and the distinction is what makes the CI evidence
+> in section 2.2 valid.  A literal `git rebase` is examined — and
+> rejected — in section 2.3.
+
 ### 2.2 The evidence: the candidate tree is the verified tree
 
-The integration was simulated on a throw-away branch (`sim/final`, in a
+The integration was simulated on a throw-away branch (`sim/verify`, in a
 temporary worktree, `origin/dev` as its base). The simulation ran **on
 the local machine only** — no remote ref was changed, no PR was merged,
 and the branch was never pushed.
 
 ```
 git fetch origin
-git worktree add /tmp/m13-sim-final -b sim/final origin/dev
-cd /tmp/m13-sim-final
+git worktree add /tmp/m13-sim-verify -b sim/verify origin/dev
+cd /tmp/m13-sim-verify
 git merge --no-ff --no-edit origin/feature/m13-demo-foundation   # PR #21
 git merge --no-ff --no-edit origin/feature/m13-browser-e2e       # PR #22
 ```
@@ -112,8 +124,8 @@ git merge --no-ff --no-edit origin/feature/m13-browser-e2e       # PR #22
 
 | Tree | SHA |
 |---|---|
-| integration candidate (`sim/final`) | `2617e9b3531f6e22bcd1bb832c00afc099c2687e` |
-| PR #22 head | `2617e9b3531f6e22bcd1bb832c00afc099c2687e` |
+| integration candidate (`sim/verify`) | `9dc15c4fae306eecec49d86b3ea3496d3ede55b3` |
+| PR #22 head (`d3bb2c0`) | `9dc15c4fae306eecec49d86b3ea3496d3ede55b3` |
 
 > The two trees are equal **by construction**: merging PR #21 and then
 > PR #22 into `dev` cannot change PR #22's own files, and `dev` is
@@ -130,20 +142,20 @@ git diff --stat origin/feature/m13-browser-e2e HEAD
 # (no output — the trees are identical)
 ```
 
-**The candidate tree is byte-for-byte the tree that CI run `46159379858`
-verified** (the code tree is unchanged by the documentation-only commits
-that follow it). The integration introduces no change of its own, so
-there is nothing new to regress and no reason to re-run the full
-regression suite. The regression evidence already on record applies
-unchanged:
+**The candidate tree is byte-for-byte the tree that CI run `46159807240`
+verified** — that run's head IS the current PR #22 head `d3bb2c0`, and
+its tree is the tree above. The integration introduces no change of its
+own, so there is nothing new to regress and no reason to re-run the
+full regression suite. The regression evidence already on record
+applies unchanged:
 
 | Suite | Result | Provenance |
 |---|---|---|
-| Backend (pytest) | 1586 passed, 0 skipped | CI run `46159379858` |
-| Frontend unit / integration | 265 / 50 | CI run `46159379858` |
-| Browser E2E (Chromium) | 18 passed | CI run `46159379858` |
-| Pre-token probe | 13 checks passed | CI run `46159379858` |
-| HTTP smoke | 79 checks | CI run `46159379858` |
+| Backend (pytest) | 1586 passed, 0 skipped | CI run `46159807240` (head `d3bb2c0`) |
+| Frontend unit / integration | 265 / 50 | CI run `46159807240` (head `d3bb2c0`) |
+| Browser E2E (Chromium) | 18 passed | CI run `46159807240` (head `d3bb2c0`) |
+| Pre-token probe | 13 checks passed | CI run `46159807240` (head `d3bb2c0`) |
+| HTTP smoke | 79 checks | CI run `46159807240` (head `d3bb2c0`) |
 
 ### 2.3 The alternatives, and why they are worse
 
@@ -170,21 +182,25 @@ mechanical merge.
 files.
 
 **Rebase PR #22 onto PR #21.** Simulated; it **succeeded cleanly** and
-produced the **same tree** `5d1192f0`. It rewrites all 24 commits
-though, so every commit gets a new SHA and the comparison against the
-already-verified CI run becomes a diff between two histories rather than
-a comparison between two trees. The merge-commit method reaches the same
-tree with no rewrite and no ambiguity.
+produced the tree `5d1192f0` — the tree of the rehearsal-fix commit
+`b53c197`. It rewrites all 26 commits though, so every commit gets a
+new SHA and the comparison against the already-verified CI run becomes
+a diff between two histories rather than a comparison between two trees.
+The merge-commit method reaches the same tree with no rewrite and no
+ambiguity. This is why the recommended step 6.3 is **retargeting the
+base**, not rebasing the branch.
 
 **Merge PR #22 directly onto `dev` without merging PR #21 first.**
-Simulated; it also produced the same tree `5d1192f0`. It is *not*
+Simulated; it also produced the tree `5d1192f0`. It is *not*
 recommended: it would put PR #22's changes on `dev` while leaving PR #21
 unmerged, so `dev` would carry the browser suite and the probe without
 the demo foundation they are written against. It also leaves PR #21
 behind, still open, with a base that is now already contained in `dev`.
 
 **Recommendation: the `--no-ff` merge commit, PR #21 first, then PR #22
-re-based onto the new `dev`.**
+merged with a merge commit into the new `dev` — with PR #22's base
+retargeted to `dev` in between (a GitHub-side operation, not a
+`git rebase`).**
 
 ---
 
@@ -194,9 +210,10 @@ re-based onto the new `dev`.**
 
 A **separate worktree** was created from the integration candidate, at
 `/tmp/m13-rehearsal-clean`, checked out detached at the candidate commit
-`9bce86d` (the integration candidate at the time of the rehearsal).
-Nothing was copied into it from the working environment: no
-`.env`, no virtualenv, no `node_modules`, no configuration file.
+`9bce86d` (the integration candidate at the time of the rehearsal —
+its tree is `5d1192f0`). Nothing was copied into it from the working
+environment: no `.env`, no virtualenv, no `node_modules`, no
+configuration file.
 
 The environment was created from the **template**, as the documentation
 prescribes:
@@ -238,6 +255,71 @@ when the rehearsal started, and the rehearsal never touched them.
 | pre-token probe | `scripts/demo_pre_token_probe.py` | **13 of 13 checks passed** |
 | restart | `scripts/demo_stack.sh restart` | the stack came back up; the row counts were unchanged (`users=4 sessions=44 devices=4 alerts=14 attempts=70`) |
 | acceptance command | `scripts/demo_stack.sh verify` | **55 of 55 checks passed** |
+
+### 3.2a The final verification pass (integration preparation)
+
+After the rehearsal, a further verification pass was run against the
+**current** refs (`dev` `377e8c8`, PR #21 `dd35279`, PR #22 `d3bb2c0`).
+It used a **disposable PostgreSQL on its own port** (`55470`), with the
+three disposable CI demo databases and the four disposable test
+databases provisioned by the repository's own bootstrap scripts. The
+operator's databases and the operator's stack were not touched.
+
+| Check | Command | Result |
+|---|---|---|
+| fixture guard + target guard + demo fixture + INET parity | `pytest tests/test_e2e_fixture_guards.py tests/test_e2e_fixture_target_guard.py tests/test_demo_fixtures.py tests/test_inet_driver_parity.py` | **199 passed, 0 skipped** — every DB-backed test ran; none was skipped |
+| CORS origin validation | `pytest tests/test_cors_origin_validation.py` | passed |
+| pre-token probe + hardening | `pytest tests/test_pre_token_probe.py tests/test_pre_token_probe_hardening.py` | passed |
+| the whole backend suite | `pytest` with the disposable databases | **1582 passed, 0 skipped, 4 failed** |
+| frontend unit | `npm test -- --run` | **265 passed** (18 files) |
+| frontend lint | `npm run lint` | clean |
+| frontend typecheck | `npm run typecheck` | clean |
+| frontend build | `npm run build` | built in 1.80 s |
+
+**The four backend failures are pre-existing and date-dependent — they
+are NOT caused by either PR.** They are the four `TestMlSource` cases in
+`tests/test_manager_analytics.py` (`test_ml_stats_lists_every_version_with_its_window_count`,
+`test_ml_stats_inference_aggregate`, `test_ml_stats_by_status_is_zero_filled`,
+`test_ml_stats_reason_codes_are_top_n_descending`).
+
+The cause is a **fixed calendar date in the fixture**. The fixture writes
+inference logs at `2026-10-30 10:00Z` and `2026-10-31 10:00Z`; the
+`ml-stats` endpoint's **default** window is 30 days ending at
+`utc_now()`. From `2026-11-29 10:00Z` onwards the earlier day falls out
+of that window, the aggregate sees 2 inferences instead of 4, and the
+assertions fail.
+
+Three independent pieces of evidence:
+
+1. **The same four tests fail identically on the untouched baseline.**
+   `origin/dev` (`377e8c8`) was checked out into a separate worktree and
+   the same suite was run against the same disposable databases:
+   **4 failed, 1021 passed, 31 skipped** — the same four failures, with
+   none of PR #21's or PR #22's code present.
+2. **Neither PR touches the code involved.** `git log origin/dev..origin/feature/m13-browser-e2e`
+   reports **0 commits** for `tests/test_manager_analytics.py` and
+   **0 commits** for `app/manager.py`. The failing assertion and the
+   window logic are exactly as they were before M13.
+3. **The data and the endpoint are correct; only the window anchor
+   moved.** Calling the *same* endpoint with an *explicit*
+   `from=2026-10-01T00:00:00Z&to=2026-11-30T00:00:00Z` — a window that
+   covers the fixture dates — reproduces the test's expected values
+   **exactly**: `total=4`, `anomalies=1`, `errors=1`, `degraded=1`,
+   `avg_processing_ms=7.0`, `by_status={ready: 2, degraded: 1, error: 1}`
+   and the reason codes in the asserted order
+   (`high_fail_count`, `new_device`, `unusual_hour`). The default
+   window on the same data returns 2 of 4. Nothing about the fixture or
+   the endpoint changed — only the anchor.
+
+Why CI is green: run `46159807240` executed on **2026-11-28**, when the
+fixture dates were still inside the default 30-day window. **This is a
+latent time bomb in the M9 manager-analytics suite, not a defect of
+M13.** It will start failing on `dev` — and on any branch that carries
+the M9 code — on any run dated on or after `2026-11-29`. It is recorded
+in section 5.2 as a known limitation and it is **out of scope for this
+handoff**: fixing it means making the fixture relative to "now" (or
+pinning the window in the request), which is a change to a suite that
+neither PR touches.
 
 ### 3.3 What was verified, and how
 
@@ -383,6 +465,7 @@ does not already contain.
 
 | Limitation | What it means |
 |---|---|
+| **A date-dependent test in the M9 manager-analytics suite now fails** | The four `TestMlSource` cases in `tests/test_manager_analytics.py` write inference logs at fixed dates (`2026-10-30`, `2026-10-31`) and read them through `ml-stats`, whose **default** window is 30 days ending at `utc_now()`. From **2026-11-29 10:00Z** the earlier date falls out of that window and the assertions fail. This is **pre-existing** — it fails identically on the untouched `origin/dev` (`377e8c8`), and **neither PR #21 nor PR #22 touches `tests/test_manager_analytics.py` or `app/manager.py`**. The endpoint itself is correct: with an explicit window covering the fixture dates the aggregate matches the assertions exactly. CI run `46159807240` was green because it ran on **2026-11-28**, before the date rolled over. It is a latent failure in the M9 suite, **not an M13 defect**, and it is **out of scope here** — fixing it means making that fixture relative to "now". |
 | The event-loop test is intermittent | `test_the_endpoint_does_not_block_the_event_loop_while_locked` failed in one CI run and passed on rerun; it also passed locally, ten times in a row. The root cause is **not confirmed**. The test and its threshold are unchanged. This is **not** a fixed bug, and the cause is **not** attributed to runner load — there is no evidence for that. |
 | The browser suite is Chromium-only | no other engine has been exercised |
 | The demo is local-only | no public deployment, no production data, no real users |
@@ -426,6 +509,10 @@ gh pr merge 21 --merge --repo Albert-Tuan/sentinel-auth
 gh pr edit 22 --base dev --repo Albert-Tuan/sentinel-auth
 ```
 
+This is a **GitHub-side retarget**, not a `git rebase`: it changes which
+branch PR #22 is compared against. No commit is rewritten, no SHA
+changes, and the contributor's branch is not pushed again.
+
 **4. Check the diff, the conflicts and the checks in the new state.**
 
 ```bash
@@ -437,6 +524,21 @@ The diff of PR #22 against the new `dev` must contain only PR #22's own
 files — the browser suite, the probe, the fixture guards and the M13
 documentation. Anything from PR #21 appearing in that diff would mean
 the base did not move as intended.
+
+The expected file list was checked against the simulation of section 2.2
+and is exactly **51 files**: **33 added** (`frontend/e2e/**`,
+`frontend/playwright.config.ts`, `frontend/tsconfig.e2e.json`,
+`scripts/cors_origins.sh`, `scripts/demo_pre_token_probe.py`,
+`scripts/e2e_fixtures*.py`, `scripts/e2e_run.sh`, **six** new
+`tests/test_*` modules and the three M13 documents) and **18 modified**.
+None of the modified files was touched by PR #21 — each was changed by
+PR #22 alone, so none of PR #21's own work can leak into this diff.
+
+The simulation also proved that the retarget does not change the diff:
+the file list of the simulated retargeted PR (#22 against the new `dev`)
+is **byte-identical** to the file list of PR #22 against its current
+base. Retargeting the base therefore cannot introduce a file that was
+not already reviewed.
 
 **5. Merge PR #22 only if every condition holds.**
 
@@ -458,6 +560,41 @@ git rev-parse origin/dev
 
 The final integration SHA — the commit `dev` points at after both merges
 — is the SHA to record in the acceptance matrix.
+
+**7. The checks to run after EACH merge, not only at the end.**
+
+After **step 2** (PR #21 merged, PR #22 still stacked):
+
+```bash
+gh pr view 22 --json baseRefName,mergeable,mergeStateStatus
+gh run list --branch dev --limit 3
+```
+
+Expect: PR #22's base is still `feature/m13-demo-foundation`, the state
+is still `CLEAN` / `MERGEABLE`, and `dev`'s CI has run on the merge
+commit.
+
+After **step 3** (base retargeted):
+
+```bash
+gh pr view 22 --json baseRefName,mergeable,mergeStateStatus
+gh pr diff 22 --name-only | wc -l   # must be 51
+```
+
+Expect: the base is `dev`, the state is still `CLEAN`, and the diff is
+exactly the 51 files listed in step 4.
+
+After **step 5** (PR #22 merged):
+
+```bash
+gh run list --branch dev --limit 3
+git rev-parse origin/dev^{tree}
+```
+
+Expect: `dev`'s CI is green, and `origin/dev^{tree}` equals
+`9dc15c4fae306eecec49d86b3ea3496d3ede55b3` — the tree of PR #22's head.
+If it does not, the integration did not land the tree CI verified, and
+the merge must be investigated before anything else is done.
 
 **The local simulation in section 2.2 is not evidence that GitHub has
 merged anything, and it is not evidence that the target branch's CI has
