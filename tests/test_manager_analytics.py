@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import ast
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 from uuid import uuid4
 
@@ -865,12 +865,74 @@ class TestTrends:
 class TestMlSource:
     """The direct, read-only ML aggregate."""
 
+    @pytest.fixture(autouse=True)
+    def frozen_analytics_clock(self, monkeypatch):
+        """Pin the clock the analytics window is resolved against.
+
+        The ML fixture writes its inferences at FIXED calendar dates
+        (``2026-10-30`` and ``2026-10-31``), but ``/ml-stats`` resolves
+        its DEFAULT window as "the last 30 days ending at ``utc_now()``"
+        — a window that MOVES with the wall clock.
+
+        Without a pinned clock the two drift apart: once the real clock
+        passes ``2026-11-29 10:00Z`` the ``2026-10-30 10:00Z``
+        inference leaves the 30-day window, the aggregate sees 2
+        inferences instead of 4, and these assertions start failing —
+        for no reason that has anything to do with the code under
+        test.  That is exactly what happened: the suite was green in
+        CI on 2026-11-28 and red from 2026-11-29 on, on ``dev`` as well
+        as on the M13 branches.
+
+        The clock is pinned to a moment that is well INSIDE the window
+        that covers the fixture, so the assertions describe the
+        aggregate over the fixture — not the aggregate over whatever
+        the last 30 days happen to be on the day the suite runs.
+
+        The patch is deliberately NARROW:
+
+        * it targets ``app.manager.utc_now`` — the module-level name
+          that ``resolve_window`` actually calls — and not
+          ``app.time_utils.utc_now``, so no other module and no
+          unrelated test is affected;
+        * it is ``autouse`` for THIS CLASS only, so the
+          authentication, session and OTP tests elsewhere in the suite
+          keep the real clock;
+        * it is restored by ``monkeypatch`` when the test ends.
+
+        The production default window is untouched: the code still
+        resolves "the last 30 days", and
+        ``test_the_default_window_is_the_last_thirty_days`` below
+        verifies that resolution against the pinned clock.
+        """
+        import app.manager as manager_mod
+
+        pinned = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+        monkeypatch.setattr(manager_mod, "utc_now", lambda: pinned)
+        return pinned
+
     def test_ml_stats_reads_the_registry(self, client, as_manager, providers, ml_rows):
         body = client.get("/api/v1/manager/ml-stats").json()
         assert body["model"]["active_version"] == "v1.0-isolation-forest"
         assert body["model"]["status"] == "active"
         assert body["model"]["is_production"] is True
         assert body["model"]["algorithm"] == "IsolationForest"
+
+    def test_the_default_window_is_the_last_thirty_days(self, client, as_manager, providers, ml_rows, frozen_analytics_clock):
+        """The DEFAULT window is still the rolling 30-day window.
+
+        This is the coverage the pinned clock must not replace: the
+        endpoint resolves "the last 30 days ending now" when the
+        caller sends no ``from``/``to``, and the fixture's inferences
+        fall inside it.  The assertion is on the RESOLVED window, so
+        it holds whatever the clock is — it is the resolution rule
+        that is being pinned down, not a calendar date.
+        """
+        body = client.get("/api/v1/manager/ml-stats").json()
+        window = body["window"]
+        assert window["to"] == frozen_analytics_clock.isoformat()
+        assert window["from"] == (
+            frozen_analytics_clock - timedelta(hours=30 * 24)
+        ).isoformat()
 
     def test_ml_stats_lists_every_version_with_its_window_count(self, client, as_manager, providers, ml_rows):
         body = client.get("/api/v1/manager/ml-stats").json()
