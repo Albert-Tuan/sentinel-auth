@@ -343,7 +343,7 @@ it('establishes a trusted-device session after StrictMode replays effects', asyn
   mock.onPost(ENDPOINTS.devices.pending).reply(202, {
     request_id: DEVICE_A,
     status: 'pending',
-    expires_at: '2026-12-20T10:00:00Z',
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
   })
   mock.onPost(ENDPOINTS.devices.pendingComplete(DEVICE_A)).reply(200, {
     access_token: 'test-access',
@@ -371,4 +371,24 @@ it('establishes a trusted-device session after StrictMode replays effects', asyn
   await user.click(screen.getByRole('button', { name: 'Gửi yêu cầu phê duyệt' }))
   expect(await screen.findByRole('heading', { name: 'Phiên fixture' }, { timeout: 5_000 }))
     .toBeInTheDocument()
+}, 7_000)
+
+it('stops waiting when the server-provided device approval deadline has passed', async () => {
+  mock.onPost(ENDPOINTS.devices.pending).reply(202, {
+    request_id: DEVICE_A,
+    status: 'pending',
+    expires_at: '2000-01-01T00:00:00Z',
+  })
+  const completeUrl = ENDPOINTS.devices.pendingComplete(DEVICE_A)
+  mock.onPost(completeUrl).reply(409, {
+    detail: 'Trusted-device approval is still pending',
+  })
+  const user = userEvent.setup()
+  renderWithProviders(<TrustedDeviceLoginPage />)
+  await user.type(screen.getByLabelText('Tên đăng nhập'), 'fixture')
+  await user.type(screen.getByLabelText('Mật khẩu'), 'test-only')
+  await user.click(screen.getByRole('button', { name: 'Gửi yêu cầu phê duyệt' }))
+  expect(await screen.findByText(/phê duyệt đã hết hạn/i, {}, { timeout: 5_000 }))
+    .toBeInTheDocument()
+  expect(mock.history.post.some((request) => request.url === completeUrl)).toBe(false)
 }, 7_000)

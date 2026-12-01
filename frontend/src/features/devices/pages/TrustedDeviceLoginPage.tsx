@@ -35,6 +35,7 @@ import { PATHS } from '@/app/router/paths'
 
 /** How often the pending approval is polled, in milliseconds. */
 const POLL_INTERVAL_MS = 3000
+const EXPIRED_MESSAGE = 'Yêu cầu phê duyệt đã hết hạn. Vui lòng thử lại.'
 
 type Phase =
   | { kind: 'form' }
@@ -71,7 +72,13 @@ export function TrustedDeviceLoginPage() {
    * schedules the next poll. Every other failure stops the flow.
    */
   const pollComplete = useCallback(
-    async (requestId: string) => {
+    async (requestId: string, expiresAt: string) => {
+      if (cancelledRef.current) return
+      if (Date.parse(expiresAt) <= Date.now()) {
+        setPhase({ kind: 'failed', message: EXPIRED_MESSAGE })
+        return
+      }
+
       try {
         const response = await completeTrustedDeviceLogin(requestId)
         if (cancelledRef.current) return
@@ -115,7 +122,7 @@ export function TrustedDeviceLoginPage() {
 
         if (stillPending) {
           timerRef.current = setTimeout(() => {
-            void pollComplete(requestId)
+            void pollComplete(requestId, expiresAt)
           }, POLL_INTERVAL_MS)
           return
         }
@@ -140,7 +147,7 @@ export function TrustedDeviceLoginPage() {
         if (apiError.status === 410) {
           setPhase({
             kind: 'failed',
-            message: 'Yêu cầu phê duyệt đã hết hạn. Vui lòng thử lại.',
+            message: EXPIRED_MESSAGE,
           })
           return
         }
@@ -178,7 +185,7 @@ export function TrustedDeviceLoginPage() {
         expiresAt: response.expires_at,
       })
       timerRef.current = setTimeout(() => {
-        void pollComplete(response.request_id)
+        void pollComplete(response.request_id, response.expires_at)
       }, POLL_INTERVAL_MS)
     } catch (caught) {
       const apiError = toApiError(caught)
