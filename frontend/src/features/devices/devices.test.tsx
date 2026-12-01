@@ -10,6 +10,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
+import { Route, Routes } from 'react-router-dom'
 import MockAdapter from 'axios-mock-adapter'
 
 import { apiClient, __resetClientState } from '@/lib/api/client'
@@ -18,6 +20,7 @@ import { ENDPOINTS } from '@/lib/api/endpoints'
 import { renderWithProviders } from '@/test/renderApp'
 
 import { SessionsPage } from '@/features/sessions/pages/SessionsPage'
+import { TrustedDeviceLoginPage } from '@/features/devices/pages/TrustedDeviceLoginPage'
 import { TrustedDevicesPage } from '@/features/devices/pages/TrustedDevicesPage'
 
 const SESSION_A = 'aaaaaaaa-0000-0000-0000-000000000001'
@@ -334,3 +337,38 @@ describe('logout fallbacks', () => {
     ).not.toBeInTheDocument()
   })
 })
+
+
+it('establishes a trusted-device session after StrictMode replays effects', async () => {
+  mock.onPost(ENDPOINTS.devices.pending).reply(202, {
+    request_id: DEVICE_A,
+    status: 'pending',
+    expires_at: '2026-12-20T10:00:00Z',
+  })
+  mock.onPost(ENDPOINTS.devices.pendingComplete(DEVICE_A)).reply(200, {
+    access_token: 'test-access',
+    refresh_token: 'test-refresh',
+    session_id: SESSION_A,
+  })
+  mock.onGet(ENDPOINTS.auth.me).reply(200, {
+    id: SESSION_B,
+    username: 'fixture',
+    roles: ['USER'],
+  })
+
+  const user = userEvent.setup()
+  renderWithProviders(
+    <StrictMode>
+      <Routes>
+        <Route path="/trusted-device" element={<TrustedDeviceLoginPage />} />
+        <Route path="/sessions" element={<h1>Phiên fixture</h1>} />
+      </Routes>
+    </StrictMode>,
+    { initialEntries: ['/trusted-device'] },
+  )
+  await user.type(screen.getByLabelText('Tên đăng nhập'), 'fixture')
+  await user.type(screen.getByLabelText('Mật khẩu'), 'test-only')
+  await user.click(screen.getByRole('button', { name: 'Gửi yêu cầu phê duyệt' }))
+  expect(await screen.findByRole('heading', { name: 'Phiên fixture' }, { timeout: 5_000 }))
+    .toBeInTheDocument()
+}, 7_000)

@@ -18,7 +18,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 
 import { Button } from '@/shared/components/Button'
 import { ErrorState } from '@/shared/components/ErrorState'
@@ -57,6 +57,7 @@ export function TrustedDeviceLoginPage() {
   const cancelledRef = useRef(false)
 
   useEffect(() => {
+    cancelledRef.current = false
     return () => {
       cancelledRef.current = true
       if (timerRef.current) clearTimeout(timerRef.current)
@@ -102,7 +103,6 @@ export function TrustedDeviceLoginPage() {
           })
           return
         }
-        navigate(auth.landingPath, { replace: true })
       } catch (caught) {
         if (cancelledRef.current) return
 
@@ -148,7 +148,7 @@ export function TrustedDeviceLoginPage() {
         setPhase({ kind: 'failed', message: errorMessage(apiError) })
       }
     },
-    [auth, navigate],
+    [auth],
   )
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -163,6 +163,7 @@ export function TrustedDeviceLoginPage() {
         device_name: deviceName.trim() || null,
       })
 
+      if (cancelledRef.current) return
       if (response.status === 'already_trusted') {
         setPhase({
           kind: 'failed',
@@ -204,6 +205,8 @@ export function TrustedDeviceLoginPage() {
     if (timerRef.current) clearTimeout(timerRef.current)
     navigate(PATHS.login, { replace: true })
   }
+
+  if (auth.isAuthenticated) return <Navigate to={auth.landingPath} replace />
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-surface px-4">
