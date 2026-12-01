@@ -729,3 +729,18 @@ def test_login_history_reads_only_the_detection_database():
             assert "get_core_db" not in names, (
                 "login_history.py must not depend on get_core_db"
             )
+
+
+@pytest.mark.parametrize(("risk", "expected"), [("high", None), ("critical", "REVOKE_SESSIONS")])
+async def test_verified_mfa_completion_preserves_only_the_satisfied_challenge(
+    db, user, monkeypatch, risk, expected,
+):
+    calls = []
+    _stub_core(monkeypatch, calls)
+    attempt = _attempt(db, user_id=user.id, outcome="mfa_success")
+    attempt.mfa_used = True
+    db.commit()
+
+    await det_mod.enforce_action_in_core(attempt, risk, db=db)
+
+    assert [call["json"]["action"] for call in calls] == ([expected] if expected else [])

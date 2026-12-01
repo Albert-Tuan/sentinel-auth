@@ -888,6 +888,9 @@ async def enforce_action_in_core(
     action = RISK_ACTION_MAP.get(risk_level)
     if action is None or attempt.user_id is None:
         return False
+    # Core already verified this challenge. Critical revocation still applies.
+    if action == "REQUIRE_MFA" and attempt.outcome == "mfa_success" and attempt.mfa_used:
+        return False
 
     # Idempotency key ties the action to this exact login attempt, so a
     # redelivery after a timeout is a no-op rather than a second revoke.
