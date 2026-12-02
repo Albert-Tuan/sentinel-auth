@@ -36,6 +36,7 @@ beforeEach(() => {
   __resetClientState()
   mock = new MockAdapter(apiClient)
   vi.useFakeTimers({ shouldAdvanceTime: true })
+  vi.setSystemTime(new Date('2026-11-11T23:20:00Z'))
 })
 
 describe('S-04 trusted-device login', () => {

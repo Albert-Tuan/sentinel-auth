@@ -27,6 +27,14 @@ import type {
   TrustedDeviceList,
 } from '@/types/api'
 
+type PendingDeviceApproval = Pick<PendingTrustedDeviceResponse, 'request_id' | 'expires_at'> & {
+  device_name: string | null
+}
+
+export function fetchPendingDeviceApprovals(): Promise<PendingDeviceApproval[]> {
+  return apiGet<PendingDeviceApproval[]>(ENDPOINTS.devices.pending)
+}
+
 /** `GET /devices` — the current user's trusted devices. */
 export async function fetchTrustedDevices(): Promise<TrustedDeviceList> {
   return apiGet<TrustedDeviceList>(ENDPOINTS.devices.list)
