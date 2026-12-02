@@ -1,232 +1,226 @@
-# Sentinel Auth — ML Service
-```bash
-“Thu đi để lại lá vàng,
-em đi để lại muôn vàn nhớ thương.
-Model đi để lại log đường,
-request lưu dấu, vô thường cũng tra.”
-```
+# Sentinel Auth v3.3
 
-## Phạm Vi — Cương Giới
+**Hệ thống xác thực thích ứng theo rủi ro và quản lý cảnh báo đăng nhập bất thường.**
 
-**KhangCute** phụ trách **ML inference, vòng đời mô hình và analytics phía ML** trên nhánh `ml-service`. Detection Engine vẫn nắm quyền dựng đặc trưng và hợp nhất điểm rủi ro; mô hình hiện tại chỉ là **thực nghiệm chi vật**, chưa nhập Production điện.
+[![CI](https://github.com/Albert-Tuan/sentinel-auth/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Albert-Tuan/sentinel-auth/actions/workflows/ci.yml)
 
-## Kiến Trúc — Lôi Trận
+Sentinel Auth là đồ án xây dựng hệ thống xác thực, phát hiện rủi ro đăng nhập và hỗ trợ điều tra an ninh. Phiên bản này tích hợp M13, ML-DEMO-FINAL và SESSION-LITE. Hệ thống đã được kiểm thử cho môi trường demo cục bộ; **chưa được chứng nhận production-ready**.
 
-`Core/Auth → Detection → build_features() → POST /api/v1/internal/ml/score → ML Service → sentinel_ml`
+## 1. Chức năng
 
-Detection triệu ML trong thời hạn **5 giây**, sau đó tự định điểm rủi ro cuối. Nếu ML lỗi hoặc quá hạn, hệ thống **thoái thủ an toàn** về chấm điểm thuần rule.
-
-
-## Lục Đại Đặc Trưng — Canonical Six Features
-
-- `hour_of_day`: giờ UTC của lần đăng nhập hiện tại, từ 0 đến 23.
-- `fail_count_24h`: số lần thất bại của cùng người dùng trong 24 giờ trước sự kiện hiện tại.
-- `ip_change_rate_7d`: độ mới của IP hiện tại so với lịch sử 7 ngày trước đó.
-- `new_device`: thiết bị/user-agent hiện tại chưa xuất hiện trong lịch sử 30 ngày.
-- `average_login_interval_seconds`: khoảng cách trung bình giữa tối đa 10 lần đăng nhập lịch sử gần nhất.
-- `deviation_score`: độ lệch đã chuẩn hóa của khoảng cách hiện tại so với khoảng cách lịch sử trung bình.
-
-Mọi truy vấn lịch sử chỉ xét sự kiện có `timestamp < timestamp` của lần đăng nhập đang chấm điểm — **hậu sự bất khả nghịch tiền nhân**.
-
-## ML API — Lôi Môn
-
-- `POST /api/v1/internal/ml/score`
-- `GET /api/v1/internal/ml/health`
-- `GET /api/v1/internal/ml/features`
-
-Implementation đặt tại `app/ml.py`; caller là `app/detection.py::call_ml_service()`. URL lấy từ `ML_SERVICE_URL` (mặc định `http://localhost:8002`), timeout 5 giây và xác thực nội bộ bằng header `X-Internal-Secret`. **Mật lệnh bất khả lưu nhập Git.**
-
-## Database — Huyền Khố
-
-ML Service dùng database `sentinel_ml`:
-
-- schema: `infra/postgres/schema-ml-service-v3.3.sql`
-- ORM: `app/models.py`
-- kết nối: `app/db.py`
-- `model_versions`: registry phiên bản, trạng thái và metadata của mô hình.
-- `inference_logs`: nhật ký kết quả suy luận phục vụ kiểm tra và giám sát.
-- `feature_statistics`: thống kê phân phối feature theo thời gian.
-- `local_ml_stats`: view tổng hợp số liệu suy luận cục bộ.
-- hạ tầng local: `docker-compose.yml`
-
-> *“Kiếm có danh, chiêu có phổ; mỗi lần xuất thủ đều phải lưu dấu.”*
-
-## Luyện Mô Hình — Training / Research
-
-- Notebook: `research/kaggle/sentinel_rba_isolation_forest.ipynb`
-- Kaggle: `lebaokhang/sentinel-auth-train`
-- Benchmark **10 triệu dòng** đã hoàn tất.
-- Isolation Forest hiện là baseline thực nghiệm; artifact giữ `is_production=false` và **không được phong vương Production**.
-
-## Thí Luyện — Tests
-
-```powershell
-pytest tests/test_ml.py -q
-pytest tests/test_runtime_feature_parity.py -q
-pytest tests/test_ml_runtime.py -q
-pytest -q
-```
-
-Các test PostgreSQL cần database/driver và biến môi trường tương ứng; thiếu các điều kiện này là **environment blocker**. Baseline hiện còn lỗi ngoài phạm vi ML tại `app/auth.py` do thiếu `datetime`; nhánh này **bất can thiệp Core**.
-
-## Kiểm Chứng — Verification
-
-Bộ kiểm chứng dùng chung cho local và CI. Nó cung cấp PostgreSQL dùng một lần với **ba database rời rạc**, nạp mỗi database từ schema canonical của nó, rồi chạy toàn bộ pytest suite và script smoke HTTP thật.
-
-### Yêu cầu
-
-- PostgreSQL client (`psql`, `pg_isready`) trên `PATH`.
-- Python 3.11+ với các dependency trong `requirements.txt`:
-  ```bash
-  python -m pip install -r requirements.txt
-  ```
-
-### Local — dùng PostgreSQL sẵn có
-
-```bash
-export POSTGRES_HOST=127.0.0.1
-export POSTGRES_PORT=5432
-export POSTGRES_USER=sentinel
-export POSTGRES_PASSWORD=<mật khẩu disposable>
-
-# 1. Dựng ba database rời rạc từ schema canonical + ghim múi giờ server về UTC
-bash scripts/ci_bootstrap_postgres.sh
-
-# 2. Xuất các URL kết nối mà suite đọc
-export CORE_DETECTION_TEST_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/sentinel_core_test"
-export CORE_ANALYTICS_TEST_URL="$CORE_DETECTION_TEST_URL"
-export DETECTION_TEST_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/sentinel_detection_test"
-export ML_TEST_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/sentinel_ml_test"
-
-# 3. Chạy suite dưới chính sách nghiêm ngặt của CI
-python scripts/ci_verify_tests.py
-
-# 4. Chạy smoke HTTP thật (uvicorn thật, socket thật)
-python scripts/m10_http_smoke.py
-```
-
-> **Lưu ý múi giờ.** Múi giờ máy không được dùng làm chuẩn. Script bootstrap ghim `timezone` của **server** về UTC bằng `ALTER SYSTEM` và kiểm tra lại offset phải bằng `0`. Không đặt `PGTZ` trong môi trường: libpq gửi nó như startup parameter và nó **ghi đè** override `options="-c timezone=…"` mà các test cách ly múi giờ dùng để ép một zone lạ — làm vô hiệu hoá âm thầm các test đó.
-
-> **Lưu ý biến môi trường.** Không export `INTERNAL_SECRET` trước khi chạy `pytest`. `tests/conftest.py` tự cài secret của phiên test; một giá trị ambient sẽ ghi đè nó và làm hỏng các test khẳng định ranh giới internal-auth.
-
-### Local — mô phỏng toàn bộ workflow
-
-`scripts/ci_local_simulation.sh` chạy lại **đúng thứ tự từng step** của `.github/workflows/ci.yml` trên một PostgreSQL sẵn có, rồi dọn dẹp. Dùng script này để tái hiện CI không cần push:
-
-```bash
-# PostgreSQL sẵn có, user `sentinel` có quyền tạo database
-bash scripts/ci_local_simulation.sh <port> <mật khẩu>
-```
-
-> **Lưu ý phiên bản FastAPI.** `requirements.txt` cho phép `fastapi>=0.115.0`. Từ FastAPI 0.162, `app.routes` chứa một wrapper `_IncludedRouter` không có thuộc tính `path`, nên code dò route table phải đi xuống router được include. `tests/conftest.py` cung cấp helper `iter_routes()` xử lý cả hai hình dạng, nên suite cho kết quả như nhau trên mọi phiên bản được phép.
-
-### CI — GitHub Actions
-
-Workflow: `.github/workflows/ci.yml`.
-
-- **Kích hoạt**: pull request nhắm vào `dev` hoặc `main`; push lên `dev`; chạy tay qua `workflow_dispatch`.
-- **Ma trận Python**: 3.11 và 3.12, chạy song song (`fail-fast: false`) để thấy rõ phiên bản nào vỡ.
-- **Hạ tầng**: một service container `postgres:16-alpine` sinh ra trong chính job, cùng mật khẩu disposable hard-code (`sentinel_ci_disposable`) chỉ dùng cho container sống cùng job.
-- **Ba database rời rạc**: `sentinel_core_test`, `sentinel_detection_test`, `sentinel_ml_test` — mỗi database nạp đúng một schema canonical:
-  - `sentinel_core_test` ← `infra/postgres/schema-core-v3.3.sql` (13 bảng gốc)
-  - `sentinel_detection_test` ← `infra/postgres/schema-detection-v3.3.sql` (7 bảng gốc)
-  - `sentinel_ml_test` ← `infra/postgres/schema-ml-service-v3.3.sql` (3 bảng gốc + 1 view)
-- **Database legacy**: `sentinel_legacy_test` là target của `POSTGRES_DB`, dành cho các module cũ áp **cả ba** schema vào một database (layout single-database lịch sử). Tách riêng để chúng không nạp bảng của context khác vào ba database canonical.
-- **Secret nội bộ**: sinh ngẫu nhiên trong runner (`secrets.token_urlsafe(32)`), được mask bằng `::add-mask::`, **không** lưu trong GitHub, và chỉ được truyền cho step smoke (step pytest dùng secret riêng của `tests/conftest.py`).
-- **Chính sách nghiêm ngặt**: `scripts/ci_verify_tests.py` fail khi có test fail, **test skip**, xfail, hoặc khi số test thu thập dưới ngưỡng 1.035; nó cũng kiểm tra dependency và biến môi trường bắt buộc trước, để lỗi báo ra đúng nguyên nhân.
-- **Không chạy song song trên cùng server**: vài module PostgreSQL cũ dựng lại schema bằng `DROP SCHEMA public CASCADE`. Nếu hai suite cùng trỏ vào một server, chúng sẽ phá schema của nhau và báo ra một loạt lỗi không liên quan. `scripts/ci_verify_tests.py` dùng một file lock (`.ci/pytest-suite.lock`) để buộc lần chạy thứ hai chờ. Trong CI, mỗi job của matrix có service container riêng nên không xung đột; lock chỉ là lưới an toàn cho việc chạy local.
-- **Múi giờ**: server ghim UTC qua `ALTER SYSTEM`; `TZ=UTC` cho tiến trình Python. Không dựa vào múi giờ mặc định của runner.
-- **Chẩn đoán khi lỗi**: job summary ghi phiên bản Python/PostgreSQL, danh sách database và timezone server — **không** in bất kỳ credential nào.
-- **Dọn dẹp**: bốn database disposable bị `DROP` ở step cuối (`if: always()`); service container bị hủy cùng job.
-
-## Triển Khai Tái Lập — Reproducible Deployment
-
-Bộ triển khai local/demo dựng được từ một bản clone sạch bằng **một lệnh**. Hạ tầng (PostgreSQL + Redis) chạy trong container; FastAPI monolith chạy trên host.
-
-Hướng dẫn đầy đủ: [`docs/DEPLOYMENT-v3.3.md`](docs/DEPLOYMENT-v3.3.md).
-
-### Khởi động nhanh
-
-```bash
-cp .env.example .env
-# điền POSTGRES_PASSWORD và INTERNAL_SECRET (>= 32 ký tự) vào .env
-bash scripts/deploy_local.sh up
-```
-
-`up` kiểm tra cấu hình → dựng hạ tầng → chờ PostgreSQL → **kiểm tra topology ba database** → khởi động app → chờ `/ready`.
-
-### Các lệnh
-
-| Lệnh | Ý nghĩa |
+| Vai trò | Chức năng |
 | --- | --- |
-| `scripts/deploy_local.sh up` | Dựng và khởi động toàn bộ deployment |
-| `scripts/deploy_local.sh status` | Xem đang chạy gì |
-| `scripts/deploy_local.sh verify` | Chạy bộ kiểm chứng deployment (9 nhóm check) |
-| `scripts/deploy_local.sh down` | Dừng app + hạ tầng — **giữ nguyên volume** |
-| `scripts/deploy_local.sh reset` | Dừng và **xoá volume** — yêu cầu gõ `reset` để xác nhận |
-| `scripts/deploy_local.sh logs` | Theo dõi log của app (`.ci/deploy-app.log`) |
+| USER | Đăng ký, đăng nhập, MFA email OTP, quản lý hồ sơ, phiên và thiết bị tin cậy |
+| SOC_ANALYST | Theo dõi cảnh báo, lịch sử đăng nhập, bằng chứng, timeline, phân công và xử lý cảnh báo; thực hiện protective actions |
+| SECURITY_ADMIN | Quản lý người dùng, vai trò, khóa/mở khóa tài khoản, MFA, audit log và security policy |
+| SECURITY_MANAGER | Dashboard, xu hướng rủi ro, thống kê cảnh báo, SOC KPI và ML Stats; truy cập SOC/policy theo RBAC |
 
-### Điểm an toàn đã cài
+Các quyền được kiểm tra tại backend. Trusted Device không bỏ qua MFA bắt buộc. SESSION-LITE giữ phiên qua F5 bằng refresh token trong sessionStorage; access token chỉ ở RAM. Phiên bị thu hồi hoặc hết hạn không được khôi phục.
 
-- PostgreSQL dùng **`scram-sha-256`**, không `trust` (kết nối không mật khẩu bị từ chối). Cùng thiết lập được áp dụng cho CI service container, nên CI và demo deployment enforce **giống hệt** nhau.
-- ⚠️ `POSTGRES_INITDB_ARGS` chỉ có tác dụng với **volume mới** — `initdb` đọc nó đúng một lần lúc khởi tạo data directory. Volume tạo trước khi có thiết lập này vẫn giữ cấu hình `trust` cũ; cần `reset` để áp dụng lại.
-- Không secret production nào nằm trong Git: `.env` bị gitignore, `.env.example` chỉ chứa placeholder.
-- Ba URL database phải trỏ tới **ba database khác nhau** — nếu không, lệnh khởi động từ chối chạy.
-- `CORE_APP_URL` và `DETECTION_URL` phải cùng trỏ về monolith (cổng của app) — nếu để mặc định split-service 8000/8001, mọi login event và analytics fetch sẽ đi vào cổng không có gì lắng nghe.
-- **Chỉ `reset` mới xoá được volume** — `up` / `verify` / `status` / `logs` / `down` không bao giờ phá huỷ dữ liệu. Bộ kiểm chứng *chứng minh* điều này bằng cách parse thân từng subcommand và từng câu SQL thực thi.
-- Không tự động xoá dữ liệu, không `create_all` lúc khởi động, không recreate schema trên database đã có dữ liệu.
-- `/health` = liveness, `/ready` = readiness (**trả về tĩnh**, không tra dependency), `sources` của Manager facade = trạng thái từng dependency (degrade thay vì crash). Kiểm chứng dependency thực sự nằm ở bộ check deployment, không phải ở `/ready`.
-- Thiếu ML artifact ≠ ML database không khả dụng: cả hai được phân biệt rõ (xem doc §7).
+## 2. Kiến trúc
 
-### Kiểm chứng deployment
+Backend là **FastAPI modular monolith**, gồm ba bounded context, không phải ba tiến trình microservice độc lập.
 
-```bash
-bash scripts/deploy_local.sh verify
+```mermaid
+flowchart TD
+    UI["React / TypeScript / Vite"] --> API["FastAPI modular monolith"]
+    subgraph API["FastAPI modular monolith"]
+      C["Core: Auth, IAM, MFA, Sessions"]
+      D["Detection: Rules, Risk, SOC"]
+      M["ML: Inference, Model Registry"]
+      A["Manager Analytics"]
+      C -->|Pre-token check / login event| D
+      D -->|Protective actions| C
+      D -->|Six features| M
+      A --> C
+      A --> D
+      A --> M
+    end
+    C --> CD[("Core PostgreSQL")]
+    D --> DD[("Detection PostgreSQL")]
+    M --> MD[("ML PostgreSQL")]
+    C --> SMTP["SMTP sink / Email OTP"]
+    MODEL["Optional verified ML artifact"] --> M
 ```
 
-Bộ kiểm chứng kiểm tra: ba database đúng schema canonical và cách ly chéo context; app trả lời; ngữ nghĩa `/health` + `/ready` (kèm xác nhận `/ready` là static); Core auth (register/login/me/sai mật khẩu); Detection nhận login event, ML báo trạng thái artifact **và** chứng minh ML database vẫn reachable độc lập với thiếu artifact; Manager facade đọc được từ cả ba nguồn; dependency chết thì **degrade** (200 + `degraded: true`, nguồn `unavailable` với reason code đóng); dữ liệu sống sót qua restart; **chỉ `reset` mới phá huỷ volume** (chứng minh bằng AST + phân tích thân hàm).
-
-### Tương thích runtime
-
-Đã kiểm chứng trên **Docker Engine 29.9.3** (API 1.56, rootless, `fuse-overlayfs`) với **Docker Compose v5.4.0** thật, và trên **Podman 5.8.9** rootless. Cả hai đều chạy trọn vẹn: `reset` → `up` → 62 check → restart container (volume giữ nguyên, dữ liệu sống sót) → 1035 test → 79 smoke, đều xanh.
-
-Lưu ý khi dùng rootless Podman: cần chạy `podman system service` và trỏ `DOCKER_HOST` về socket của nó.
-
-### Các bước kiểm chứng trong CI
-
-| Bước | Lệnh | Ý nghĩa |
+| Context | Database demo | Schema |
 | --- | --- | --- |
-| Cài dependency | `pip install -r requirements.txt` + `pip check` | Dùng đúng file dependency của repo; mâu thuẫn dependency là lỗi môi trường, fail sớm |
-| Dựng hạ tầng | `bash scripts/ci_bootstrap_postgres.sh` | Tạo + nạp 3 DB rời rạc và 1 DB legacy; kiểm tra số bảng và cách ly chéo context |
-| Chạy suite | `python scripts/ci_verify_tests.py` | 1.035 test, 0 fail, 0 skip, 0 xfail |
-| Smoke HTTP | `python scripts/m10_http_smoke.py` | 79 check qua uvicorn thật trên socket thật |
+| Core | sentinel_core_demo | [13 bảng](infra/postgres/schema-core-v3.3.sql) |
+| Detection | sentinel_detection_demo | [7 bảng](infra/postgres/schema-detection-v3.3.sql) |
+| ML | sentinel_ml_demo | [3 bảng và view](infra/postgres/schema-ml-service-v3.3.sql) |
 
-## Bản Đồ Tàng Kinh — Repository Map
+Các context giao tiếp qua internal HTTP contracts có xác thực bằng `X-Internal-Secret`; không dùng cross-database foreign key. PostgreSQL quản lý phiên và dữ liệu nghiệp vụ. Redis được provision trong hạ tầng, chưa thay thế session store hay rate limiter.
+
+**Stack:** Python 3.11/3.12, FastAPI, SQLAlchemy, PostgreSQL 16, React, TypeScript, Vite, TanStack Query, Docker Compose, pytest, Vitest và Playwright.
+
+## 3. Quick start — local demo
+
+Yêu cầu Linux hoặc WSL2, Python 3.11/3.12, Node.js 22, npm, Docker Compose (hoặc Podman được cấu hình tương thích). PostgreSQL client hữu ích để kiểm tra kết nối.
+
+```bash
+git clone https://github.com/Albert-Tuan/sentinel-auth.git
+cd sentinel-auth
+git switch main
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+(cd frontend && npm ci)
+cp .env.demo.example .env.demo
+```
+
+Tạo hai secret riêng bằng `python -c 'import secrets; print(secrets.token_urlsafe(32))'`. Chỉnh `.env.demo`: thay INTERNAL_SECRET, POSTGRES_PASSWORD và mật khẩu trong **cả ba DATABASE_URL** cho khớp. Giữ ba database khác nhau, không sử dụng database có dữ liệu thật. Giữ ML_MODEL_PATH trống cho demo rule-only; ML_SERVICE_URL trống sẽ dùng DETECTION_URL. Mặc định DEMO_API_MODE=proxy.
+
+```bash
+bash scripts/demo_stack.sh start
+bash scripts/demo_stack.sh status
+```
+
+| Thành phần | Địa chỉ mặc định |
+| --- | --- |
+| Frontend | http://127.0.0.1:55173 |
+| API | http://127.0.0.1:58000 |
+| Swagger | http://127.0.0.1:58000/docs |
+| Liveness | http://127.0.0.1:58000/health |
+| Readiness | http://127.0.0.1:58000/ready |
+| PostgreSQL | 127.0.0.1:55432 |
+| Redis | 127.0.0.1:56379 |
+| SMTP sink | 127.0.0.1:51025 |
+
+/health kiểm tra tiến trình; /ready kiểm tra các database và trạng thái dependency. Thiếu artifact ML có thể degraded nhưng vẫn ready, trong khi database bắt buộc không khả dụng sẽ trả 503.
+
+### Dữ liệu demo (chỉ trên stack mới, dùng một lần)
+
+**Cảnh báo:** seed, cleanup, scenarios, verify và E2E có thể thay đổi dữ liệu. Seed lại có thể ghi đè trạng thái fixture cũ. Hậu tố _demo không đủ chứng minh database thuộc stack được phép ghi. Trước khi chạy, kiểm tra file cấu hình tuyệt đối, cả ba DSN, host, port, driver destination, libpq overrides, database name thực tế và container/volume riêng; tuyệt đối không trỏ vào stack đang sử dụng.
+
+Sau khi xác minh đúng stack mới:
+
+```bash
+DEMO_ENV_FILE="$PWD/.env.demo" python scripts/demo_seed_demo.py --seed --manifest-out .ci/demo/fixture-manifest.json
+```
+
+| Tài khoản fixture | Vai trò |
+| --- | --- |
+| demo_user | USER |
+| demo_analyst | SOC_ANALYST + USER |
+| demo_admin | SECURITY_ADMIN + USER |
+| demo_manager | SECURITY_MANAGER + USER |
+
+Mật khẩu fixture mặc định: `DemoPass!2026` (chỉ dành cho local demo, không dùng ở nơi khác). Admin luôn cần OTP khi đăng nhập mới; các vai trò khác có thể bị challenge theo risk policy. Đọc OTP cục bộ:
+
+```bash
+tail -n 30 "$(cat .ci/demo/otp-log.path)"
+```
+
+Không chia sẻ log chứa OTP hoặc token. Dùng profile/tab đăng nhập độc lập khi demo nhiều vai trò; tab duplicate có thể gặp refresh rotation conflict.
+
+### Lifecycle
+
+```bash
+bash scripts/demo_stack.sh status
+bash scripts/demo_stack.sh logs
+bash scripts/demo_stack.sh logs-all
+bash scripts/demo_stack.sh stop
+bash scripts/demo_stack.sh restart
+```
+
+stop giữ volume. reset phá hủy volume và không nên dùng trên môi trường đang sử dụng. Backend-only deployment sử dụng scripts/deploy_local.sh và .env riêng; xem [hướng dẫn deployment](docs/DEPLOYMENT-v3.3.md).
+
+## 4. Risk-based authentication
+
+Core xác thực mật khẩu, gọi pre-token risk gate khi được bật, thực hiện MFA nếu cần và gửi login event để Detection lưu assessment. Detection dựng feature từ lịch sử, chấm rule, gọi ML nếu khả dụng, hợp nhất điểm, tạo cảnh báo và áp dụng protective actions theo policy.
+
+Với policy demo mặc định: combined = 0.4 × rule_score + 0.6 × ml_score. Khi ML không khả dụng, combined = rule_score, ML score không được bịa hoặc thay bằng zero.
+
+| Điểm mặc định | Risk | Decision label |
+| --- | --- | --- |
+| 0 đến dưới 0.25 | LOW | ALLOW |
+| 0.25 đến dưới 0.50 | MEDIUM | ALLOW_LOG |
+| 0.50 đến dưới 0.75 | HIGH | REQUIRE_MFA |
+| 0.75 đến 1 | CRITICAL | BLOCK_ALERT |
+
+Nhãn decision không đồng nghĩa khóa tài khoản vĩnh viễn. Pre-token gate có thể giữ token chờ MFA; enforcement tự động HIGH yêu cầu MFA và CRITICAL thu hồi phiên. MFA đã hoàn thành không bị yêu cầu lặp lại chỉ vì HIGH. SOC có thể yêu cầu MFA, thu hồi phiên, buộc đăng xuất hoặc khóa tài khoản thông qua action; Admin có thể mở khóa tài khoản. Policy có thể cấu hình lại trọng số/ngưỡng.
+
+## 5. Machine learning — experimental
+
+Isolation Forest V2 dùng sáu feature: hour_of_day, fail_count_24h, ip_change_rate_7d, new_device, average_login_interval_seconds, deviation_score. Nghiên cứu trên 10 triệu dòng [RBA v1.0.0](https://zenodo.org/records/6782156), chia theo thời gian 64/16/20; user agent là proxy cho device fingerprint.
+
+| Model | ROC-AUC | Recall ATO | TP / FP |
+| --- | ---: | ---: | ---: |
+| Isolation Forest V1 | 0.4483 | 28.57% | 4 / 759212 |
+| Isolation Forest V2 | 0.4535 | 14.29% | 2 / 89615 |
+| XGBoost | 0.7545 | 0% | 0 / 3092 |
+
+V2 giảm số false positive offline 88.2% so với kết quả tham chiếu V1 nhưng giảm recall; chỉ 14 ATO trong test và chưa xác minh từng dòng V1/V2 giống nhau. Không diễn giải thành giảm 88.2% cảnh báo của pipeline thực tế. ML có thể làm tăng hoặc giảm điểm hợp nhất so với rule-only. XGBoost chỉ dùng đối chứng, không tích hợp runtime.
+
+### Demo với model thật
+
+Artifact không nằm trong Git. Nhận bundle tin cậy từ nhóm hoặc tái lập notebook; kiểm tra SHA-256 trước khi deserialize joblib.
 
 ```text
-app/                  dịch vụ và tích hợp runtime
-infra/postgres/       schema PostgreSQL
-research/kaggle/      notebook benchmark
-tests/                test ML và parity
-scripts/              công cụ hỗ trợ dự án
-docs/                 tài liệu dự án kế thừa từ dev
-.github/workflows/    pipeline CI
-docker-compose.yml    hạ tầng local
+v2-isolation-forest-rba-experimental.joblib
+6d264898289e700d94666bed97fb391ad33a9d2e15bbebeedb68dea716bb7037
 ```
 
-Tài liệu nội bộ, báo cáo làm việc và ảnh nghiệm thu cục bộ nằm trong `docs/ml/`, được loại khỏi Git bằng `.git/info/exclude`.
+Tạo checkout, venv, compose project, cache, ports, DB và .env.demo riêng. Dùng các dependency ghi trong metrics (Python 3.12, scikit-learn 1.9.1, numpy 2.5.5, scipy 1.18.1, joblib 1.6.0). Đặt ML_MODEL_PATH tới đường dẫn tuyệt đối của bundle và ML_SERVICE_URL tới API sandbox. Không nâng cấp môi trường canonical để chạy model.
 
-## Hiện Trạng — Chiến Tuyến
+Kiểm tra /api/v1/internal/ml/health và /api/v1/internal/ml/score với internal secret của sandbox; đối chiếu request_id, model version và normalized score giữa Detection và ML database. Mở /manager/ml-stats bằng Security Manager. Artifact chạy trong sandbox không đồng nghĩa registry đã promote production model. Khi không có artifact, inference trả lỗi và Detection dùng rule-only.
 
-- Feature parity đã được hiệu chỉnh; runtime và model registry đã được triển khai.
-- Benchmark 10M cho thấy Isolation Forest có tín hiệu ATO yếu/không ổn định; **chưa vượt acceptance gate** để nhập Production.
-- Không promote artifact, không tuning thêm và không thay đổi Detection trước khi có quyết định của owner.
-- PR hiện vẫn chờ human review.
-- `dev` là baseline chỉ đọc; mọi công việc ML thực hiện tại `sentinel-auth-ml-service-worktree`.
+Chi tiết: [ML Final Report](docs/ml/ML_FINAL_REPORT.md) · [Notebook V2](research/kaggle/sentinel_rba_isolation_forest_v2.ipynb) · [Metrics và checksum](research/kaggle/metrics_v2.json).
+
+## 6. Kiểm thử
+
+Frontend unit/build không cần live database:
 
 ```bash
-Lấy thực chứng làm cương.
-Lấy nhân quả làm giới.
-Lấy reproducibility làm kiếm.
-Lấy sự thật của số liệu định thiên hạ.
+cd frontend
+npm test
+npm run typecheck
+npm run lint
+npm run build
 ```
+
+Backend CI chạy Python 3.11 và 3.12 với PostgreSQL disposable và chính sách zero failure/skip/xfail. Dùng [CI workflow](.github/workflows/ci.yml) làm chuẩn cấu hình. Không chạy bootstrap, smoke, integration hoặc browser tests vào database của người dùng.
+
+Trên stack test độc lập đã xác minh đúng target, cài Chromium bằng `npx playwright install chromium` trong frontend và dùng [M13 browser E2E guide](docs/M13-BROWSER-E2E-REPORT.md) cùng [demo scenarios](docs/M13-DEMO-SCENARIOS.md). Bộ E2E bao gồm bốn vai trò, MFA, RBAC, protective actions, policy, analytics và reload/session revocation.
+
+Baseline chức năng đã nghiệm thu: [4c429af](https://github.com/Albert-Tuan/sentinel-auth/commit/4c429afcf66de33164bb464b2c69f4b0c1a61b59). [Post-merge CI](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/46892471347): 5/5 jobs PASS. ML sandbox với model thật được báo cáo 24/24 Chromium E2E PASS.
+
+## 7. Repository map
+
+```text
+app/                  FastAPI contexts và internal contracts
+frontend/             React UI, unit/integration/browser tests
+infra/postgres/       Canonical schemas và bootstrap
+scripts/              Deployment, CI, demo, fixtures và research helpers
+tests/                Backend regression và PostgreSQL tests
+research/kaggle/      Notebook, benchmark, metrics
+docs/                 Đặc tả, thiết kế, audit, tài liệu demo
+.github/workflows/    CI
+```
+
+## 8. Tài liệu
+
+- [Full-stack deployment](docs/M13-FULLSTACK-DEPLOYMENT.md)
+- [Demo fixtures](docs/M13-DEMO-FIXTURES.md) và [demo scenarios](docs/M13-DEMO-SCENARIOS.md)
+- [Kịch bản bảo vệ](docs/M13-DEFENSE-SCRIPT.md)
+- [Frontend architecture](docs/frontend/M12-ARCHITECTURE.md) và [API inventory](docs/frontend/M12-API-INVENTORY.md)
+- [Detection Engine](docs/GUIDE-DETECTION-ENGINE.md)
+- [ERD](docs/diagrams/ERD_v3.3.md) và [workflow diagrams](docs/diagrams/README.md)
+- [ML research](docs/ml/ML_FINAL_REPORT.md)
+
+Các tài liệu milestone/diagram cũ được giữ để truy vết thiết kế; nếu có khác biệt, source, canonical schema và README hiện tại là chuẩn mô tả bản release.
+
+## 9. Giới hạn và an toàn
+
+- Local demo, không dùng tài khoản thật hoặc expose ra Internet.
+- Refresh token trong sessionStorage có rủi ro XSS; không phải HttpOnly-cookie authentication.
+- Redis chưa tích hợp nghiệp vụ. Transactional outbox, poller và recovery scheduler chưa hoàn thiện.
+- Model V2 experimental, không có chứng nhận hiệu quả production; chưa promote.
+- Các thao tác khóa tài khoản, MFA, revoke và rate limiting phải được kiểm tra khi mở rộng triển khai; chưa chứng nhận load test hoặc cross-browser.
+- Không commit .env, secrets, OTP logs, tokens, database dumps hoặc model artifact không tin cậy.
+
+## 10. Phát triển
+
+`main` là bản ổn định phục vụ đồ án; `dev` là nhánh tích hợp. Thay đổi mới qua PR và CI; không merge lại các nhánh milestone cũ đã tích hợp. Giữ lịch sử và tài liệu nghiên cứu để truy vết đóng góp của nhóm.
+
+**Sentinel Auth — đồ án hệ thống xác thực và quản lý cảnh báo đăng nhập bất thường.**
