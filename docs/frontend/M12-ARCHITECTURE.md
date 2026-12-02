@@ -162,8 +162,8 @@ Vì `axios` interceptor là code không thuộc React — nó cần đọc token
 |---|---|---|
 | T1 | **Không decode token.** Không `jwtDecode`, không `atob`, không parse payload. | Token là opaque random; không có payload. Mọi thông tin đọc từ `/auth/me`. |
 | T2 | **`INTERNAL_SECRET` không bao giờ vào browser.** Không đặt trong `.env` Vite, không đặt trong `VITE_*`. | `VITE_*` được bundle vào JS, ai cũng đọc được. Internal secret là service-to-service trust boundary. |
-| T3 | **Không dùng `localStorage`/`sessionStorage`/`document.cookie` cho token.** | Demo bản demo không có cơ chế refresh-token an toàn (không có cookie `HttpOnly`, không có rotating refresh trên server-side storage). Lưu token vào storage ⇒ XSS ⇒ chiếm session. |
-| T4 | **Sau reload → yêu cầu đăng nhập lại.** Đây là hành vi **được chấp nhận** cho bản demo theo yêu cầu đặc biệt. UI phải hiển thị thông báo thân thiện thay vì lỗi trống. | Token không còn trong memory ⇒ không còn phiên. |
+| T3 | **SESSION-LITE (local demo): Access Token chỉ trong RAM; Refresh Token và session ID trong `sessionStorage`. Không dùng `localStorage` hoặc cookie JS.** | Giữ phiên qua F5, chấp nhận rủi ro XSS đọc refresh token. Không phải production hardening. |
+| T4 | **Sau reload: chờ `/auth/refresh` và `/auth/me`; giữ route nếu được phép.** Nếu refresh thất bại, xóa client state và yêu cầu đăng nhập lại. | Chỉ tiếp tục session hợp lệ, không tạo session mới hoặc bỏ qua MFA khi đăng nhập mới. |
 | T5 | **Refresh token phải được thay thế sau mỗi lần refresh.** Backend rotate refresh token; token cũ không dùng lại được (→ 401). | Token rotation chống replay. |
 | T6 | **Chỉ gọi `/internal/*` từ server-side.** Frontend **không** có endpoint nào gọi internal. | Ranh giới bảo mật. |
 
@@ -762,7 +762,7 @@ VITE_API_BASE_URL=http://localhost:8000
 |---|---|---|
 | 1 | Decode token như JWT | Token opaque, không có payload |
 | 2 | Đưa `INTERNAL_SECRET` vào bất kỳ biến `VITE_*` nào | Bị bundle vào JS, lộ |
-| 3 | Lưu token vào `localStorage`/`sessionStorage`/cookie JS | XSS ⇒ chiếm phiên |
+| 3 | Lưu Access Token vào storage, hoặc lưu Refresh Token ngoài `sessionStorage` | SESSION-LITE chỉ chấp nhận ngoại lệ refresh token trong tab demo; XSS vẫn là rủi ro |
 | 4 | Parse `updated_at` qua `new Date()` rồi gửi lại | Mất microsecond ⇒ 409 |
 | 5 | Tự động ghi đè khi gặp 409 | Mất dữ liệu người khác |
 | 6 | Gọi `/api/v1/internal/*` từ browser | Sai ranh giới trust |

@@ -102,9 +102,8 @@ test.describe('E2E-07 — RBAC', () => {
     // --- and the URL is refused too ----------------------------------
     //
     // A hidden link is not a guard.  The URL is opened from INSIDE the
-    // document — a reload would drop the in-memory session and the
-    // authentication guard would catch the visitor first — and the ROLE
-    // guard has to send the user to the forbidden screen.
+    // document, so this exercises the ROLE guard independently of the
+    // SESSION-LITE restoration flow.
     for (const section of ROLE_SECTIONS) {
       await navigateClientSide(page, section.path)
 

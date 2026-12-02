@@ -3,6 +3,7 @@
  *
  * States
  * ------
+ *   restoring        validate a saved refresh token after reload
  *   anonymous        no session, no MFA challenge in progress
  *   authenticating   a login request is in flight
  *   mfa_required     login succeeded but MFA must be completed
@@ -35,10 +36,13 @@ import {
   login as loginRequest,
   verifyMfa as verifyMfaRequest,
 } from '@/lib/api/auth.api'
-import { onSessionExpired } from '@/lib/api/client'
+import { onSessionExpired, performRefresh } from '@/lib/api/client'
 import {
   clearSession,
+  beginLogout,
+  getAccessToken,
   getEpoch,
+  readPersistedSession,
   getSession,
   isExpiredSessionCurrent,
   setSession,
@@ -48,6 +52,7 @@ import { ApiError, toApiError } from '@/lib/errors'
 import type { CurrentUser, UserRole } from '@/types/api'
 
 export type AuthStatus =
+  | 'restoring'
   | 'anonymous'
   | 'authenticating'
   | 'mfa_required'
@@ -138,8 +143,12 @@ export function authReducer(state: AuthState, action: AuthAction): AuthState {
       // Stay on the MFA screen so the user can retype the code.
       return { ...state, status: 'mfa_required', error: action.error }
 
-    case 'LOGOUT':
     case 'SESSION_EXPIRED':
+      // Bootstrap owns its own error/anonymous transition.
+      if (state.status === 'restoring') return state
+      return { ...initialAuthState }
+
+    case 'LOGOUT':
       return {
         status: 'anonymous',
         user: null,
@@ -191,7 +200,41 @@ export interface UseAuthOptions {
  */
 export function useAuth(options: UseAuthOptions = {}) {
   const api = options.api ?? defaultAuthApi
-  const [state, dispatch] = useReducer(authReducer, initialAuthState)
+  const [state, dispatch] = useReducer(authReducer, initialAuthState, (initial) =>
+    !getAccessToken() && readPersistedSession()
+      ? { ...initial, status: 'restoring' as const }
+      : initial,
+  )
+
+  // The transport's epoch-bound single flight also handles StrictMode's
+  // setup/cleanup/setup: never abort a rotation merely because an effect
+  // was cleaned up, and only the live effect may publish the user.
+  useEffect(() => {
+    if (state.status !== 'restoring') return
+    let active = true
+    const startEpoch = getEpoch()
+
+    void (async () => {
+      try {
+        await performRefresh()
+        if (!active || getEpoch() !== startEpoch) return
+        const user = await api.fetchCurrentUser()
+        if (!active || getEpoch() !== startEpoch || !getAccessToken()) return
+        dispatch({ type: 'LOGIN_SUCCESS', user })
+      } catch (error) {
+        if (!active) return
+        // A failed refresh may already have cleared the store exactly once.
+        // Never tear down a login that superseded this bootstrap.
+        if (getEpoch() === startEpoch) clearSession()
+        else if (!isExpiredSessionCurrent(startEpoch)) return
+        const failure = toApiError(error)
+        if (failure.isRetryable || failure.kind === 'cancelled' || failure.kind === 'unknown') {
+          dispatch({ type: 'LOGIN_FAILURE', error: failure })
+        } else dispatch({ type: 'LOGOUT' })
+      }
+    })()
+    return () => { active = false }
+  }, [api, state.status])
 
   /**
    * React to a session that died in the transport layer.
@@ -268,9 +311,12 @@ export function useAuth(options: UseAuthOptions = {}) {
 
   const login = useCallback(
     async (username: string, password: string): Promise<boolean> => {
+      clearSession()
+      const startEpoch = getEpoch()
       dispatch({ type: 'LOGIN_START' })
       try {
         const response = await api.login({ username, password })
+        if (getEpoch() !== startEpoch) return false
 
         if (response.mfa_required) {
           // The backend issued NO tokens. The `session_id` here is an
@@ -303,6 +349,7 @@ export function useAuth(options: UseAuthOptions = {}) {
           (error) => ({ type: 'LOGIN_FAILURE', error }),
         )
       } catch (error) {
+        if (getEpoch() !== startEpoch) return false
         dispatch({ type: 'LOGIN_FAILURE', error: toApiError(error) })
         return false
       }
@@ -325,12 +372,14 @@ export function useAuth(options: UseAuthOptions = {}) {
         return false
       }
 
+      const startEpoch = getEpoch()
       dispatch({ type: 'MFA_START' })
       try {
         const response = await api.verifyMfa({
           session_id: transactionId,
           mfa_code: code,
         })
+        if (getEpoch() !== startEpoch) return false
         if (!response.access_token || !response.refresh_token) {
           dispatch({
             type: 'MFA_FAILURE',
@@ -349,6 +398,7 @@ export function useAuth(options: UseAuthOptions = {}) {
           (error) => ({ type: 'MFA_FAILURE', error }),
         )
       } catch (error) {
+        if (getEpoch() !== startEpoch) return false
         dispatch({ type: 'MFA_FAILURE', error: toApiError(error) })
         return false
       }
@@ -405,8 +455,15 @@ export function useAuth(options: UseAuthOptions = {}) {
   const logout = useCallback(async () => {
     // Revoke server-side first, but never let a failure block the local
     // teardown: the user must end up logged out either way.
-    await api.bestEffortLogout()
-    clearSession()
+    beginLogout()
+    const startEpoch = getEpoch()
+    try {
+      await api.bestEffortLogout()
+    } catch {
+      // Preserve the existing best-effort server logout contract.
+    }
+    if (getEpoch() === startEpoch) clearSession()
+    else if (!isExpiredSessionCurrent(startEpoch)) return
     dispatch({ type: 'LOGOUT' })
   }, [api])
 
@@ -430,7 +487,7 @@ export function useAuth(options: UseAuthOptions = {}) {
   const isMfaPending =
     state.status === 'mfa_required' || state.status === 'verifying_mfa'
   const isLoading =
-    state.status === 'authenticating' || state.status === 'verifying_mfa'
+    state.status === 'restoring' || state.status === 'authenticating' || state.status === 'verifying_mfa'
 
   const landingPath = useMemo(() => landingPathFor(roles), [roles])
 

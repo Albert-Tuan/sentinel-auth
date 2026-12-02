@@ -1,31 +1,71 @@
 /**
- * In-memory session store.
- *
- * Tokens live in a module-scoped object and NOWHERE else:
- *  - not localStorage
- *  - not sessionStorage
- *  - not cookies
- *  - not a query string
- *
- * Consequence: a full page reload clears the session and the user must log in
- * again. That is the accepted trade-off for the M12 demo, and it is the
- * behaviour the security review asked for.
- *
- * The store also carries a monotonically increasing `sessionEpoch`. Every
- * login/logout bumps it, which lets in-flight refresh responses detect that
- * they belong to a stale session and drop their tokens instead of
- * overwriting the new session's tokens.
+ * SESSION-LITE (local demo): access tokens remain in memory. Only the
+ * rotating refresh token and its non-authorizing session ID are persisted
+ * in sessionStorage, so a reload can restore the same server session.
+ * Never use localStorage, cookies or URLs for these credentials.
+ * sessionStorage is readable by same-origin JavaScript (XSS risk).
+ * Epoch checks keep late responses from overwriting a replacement session.
  */
 
 export interface StoredSession {
   accessToken: string
   refreshToken: string
-  /** The authenticated session id returned by `/auth/me` or MFA verify. */
+  /** The authenticated session id returned by login, MFA verify or trusted-device completion. */
   sessionId: string | null
 }
 
 let current: StoredSession | null = null
 let epoch = 0
+let persistenceEnabled = true
+
+export const SESSION_STORAGE_KEY = 'sentinel-auth.session-lite.v1'
+
+type PersistedSession = Pick<StoredSession, 'refreshToken' | 'sessionId'>
+
+export function readPersistedSession(): PersistedSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const value = JSON.parse(raw) as Partial<PersistedSession> | null
+    if (value && typeof value.refreshToken === 'string' && value.refreshToken &&
+        (value.sessionId === null || typeof value.sessionId === 'string')) {
+      return { refreshToken: value.refreshToken, sessionId: value.sessionId }
+    }
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY)
+  } catch {
+    // Storage can be disabled, unavailable or corrupt. Fall back to RAM.
+    try { window.sessionStorage.removeItem(SESSION_STORAGE_KEY) } catch { /* unavailable */ }
+  }
+  return null
+}
+
+function persistRefresh(): void {
+  if (!persistenceEnabled) return
+  if (!current?.refreshToken) {
+    forgetPersistedSession()
+    return
+  }
+  try {
+    const { refreshToken, sessionId } = current
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ refreshToken, sessionId }))
+  } catch {
+    // Never leave an older refresh token after a failed rotation write.
+    try { window.sessionStorage.removeItem(SESSION_STORAGE_KEY) } catch { /* unavailable */ }
+  }
+}
+
+/** Stop persisting immediately at logout, including in-flight rotations. */
+function forgetPersistedSession(): void {
+  persistenceEnabled = false
+  try { window.sessionStorage.removeItem(SESSION_STORAGE_KEY) } catch { /* unavailable */ }
+}
+
+/** Keep credentials in RAM for the existing best-effort server revoke,
+ * but invalidate older responses and prevent any further storage writes. */
+export function beginLogout(): void {
+  forgetPersistedSession()
+  epoch += 1
+}
 
 /** The current epoch. Increments on every session boundary change. */
 export function getEpoch(): number {
@@ -44,7 +84,7 @@ export function getAccessToken(): string | null {
 
 /** The current refresh token, or null. */
 export function getRefreshToken(): string | null {
-  return current?.refreshToken ?? null
+  return current?.refreshToken ?? (persistenceEnabled ? readPersistedSession()?.refreshToken : null) ?? null
 }
 
 /** True when a session with a non-empty access token exists. */
@@ -67,6 +107,8 @@ export function setSession(
 ): void {
   current = { accessToken, refreshToken, sessionId }
   if (bumpEpoch) epoch += 1
+  persistenceEnabled = true
+  persistRefresh()
 }
 
 /**
@@ -75,18 +117,21 @@ export function setSession(
  */
 export function updateTokens(accessToken: string, refreshToken: string): void {
   if (!current) {
-    current = { accessToken, refreshToken, sessionId: null }
-    return
+    current = { accessToken, refreshToken, sessionId: readPersistedSession()?.sessionId ?? null }
+  } else {
+    current = { ...current, accessToken, refreshToken }
   }
-  current = { ...current, accessToken, refreshToken }
+  persistRefresh()
 }
 
 /**
  * Clear the session and bump the epoch.
  */
 export function clearSession(): void {
+  forgetPersistedSession()
   current = null
   epoch += 1
+  persistenceEnabled = true
 }
 
 /**
@@ -110,7 +155,9 @@ export function isExpiredSessionCurrent(expiredEpoch: number): boolean {
 /**
  * Test helper: reset the store to a pristine state.
  */
-export function __resetStore(): void {
+export function __resetStore(keepPersisted = false): void {
+  if (!keepPersisted) forgetPersistedSession()
   current = null
   epoch = 0
+  persistenceEnabled = true
 }

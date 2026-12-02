@@ -6,9 +6,13 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { StrictMode } from 'react'
+import MockAdapter from 'axios-mock-adapter'
+import { apiClient, __resetClientState } from '@/lib/api/client'
+import { ENDPOINTS } from '@/lib/api/endpoints'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { useAuth, landingPathFor, authReducer, initialAuthState } from '@/features/auth/useAuth'
-import { getAccessToken, getRefreshToken, __resetStore } from '@/lib/api/tokenStore'
+import { getAccessToken, getRefreshToken, readPersistedSession, setSession, __resetStore } from '@/lib/api/tokenStore'
 import { ApiError } from '@/lib/errors'
 import {
   FAKE_ACCESS_TOKEN,
@@ -35,7 +39,7 @@ function makeApi(overrides: Partial<AuthApi> = {}): AuthApi {
 }
 
 describe('useAuth — login', () => {
-  it('authenticates on valid credentials and stores the tokens in memory', async () => {
+  it('authenticates on valid credentials and keeps access in memory and persists refresh', async () => {
     const api = makeApi({
       login: vi.fn().mockResolvedValue({
         access_token: FAKE_ACCESS_TOKEN,
@@ -57,11 +61,11 @@ describe('useAuth — login', () => {
     })
     expect(result.current.status).toBe('authenticated')
     expect(result.current.user?.username).toBe('analyst')
-    // The tokens live in the in-memory store, and nowhere else.
+    // The access token lives only in memory; refresh survives in this tab.
     expect(getAccessToken()).toBe(FAKE_ACCESS_TOKEN)
     expect(getRefreshToken()).toBe(FAKE_REFRESH_TOKEN)
     expect(window.localStorage.length).toBe(0)
-    expect(window.sessionStorage.length).toBe(0)
+    expect(readPersistedSession()).toEqual({ refreshToken: FAKE_REFRESH_TOKEN, sessionId: FAKE_SESSION_ID })
   })
 
   it('surfaces a failure and stays anonymous on invalid credentials', async () => {
@@ -138,6 +142,7 @@ describe('useAuth — MFA', () => {
     expect(result.current.state.mfaTransactionId).toBe(FAKE_MFA_TRANSACTION_ID)
     expect(getAccessToken()).toBeNull()
     expect(getRefreshToken()).toBeNull()
+    expect(readPersistedSession()).toBeNull()
     // /auth/me must not have been called yet.
     expect(api.fetchCurrentUser).not.toHaveBeenCalled()
   })
@@ -454,5 +459,90 @@ describe('authReducer', () => {
     )
     expect(next.status).toBe('mfa_required')
     expect(next.mfaTransactionId).toBe(FAKE_MFA_TRANSACTION_ID)
+  })
+})
+
+
+describe('SESSION-LITE bootstrap', () => {
+  function simulateReload() {
+    setSession(FAKE_ACCESS_TOKEN, FAKE_REFRESH_TOKEN, FAKE_SESSION_ID)
+    __resetStore(true)
+    __resetClientState()
+  }
+
+  it('rotates only once under StrictMode and gets roles from the server', async () => {
+    simulateReload()
+    const mock = new MockAdapter(apiClient)
+    mock.onPost(ENDPOINTS.auth.refresh).reply(200, {
+      access_token: 'restored-access', refresh_token: 'rotated-refresh',
+    })
+    const api = makeApi({ fetchCurrentUser: vi.fn().mockResolvedValue(makeUser({ roles: ['SECURITY_ADMIN'] })) })
+    try {
+      const { result } = renderHook(() => useAuth({ api }), { wrapper: StrictMode })
+      await waitFor(() => expect(result.current.isAuthenticated).toBe(true))
+      expect(result.current.roles).toEqual(['SECURITY_ADMIN'])
+      expect(result.current.sessionId).toBe(FAKE_SESSION_ID)
+      expect(api.login).not.toHaveBeenCalled()
+      expect(api.verifyMfa).not.toHaveBeenCalled()
+      expect(mock.history.post).toHaveLength(1)
+      expect(JSON.parse(mock.history.post[0].data)).toEqual({ refresh_token: FAKE_REFRESH_TOKEN })
+      expect(readPersistedSession()).toEqual({ refreshToken: 'rotated-refresh', sessionId: FAKE_SESSION_ID })
+    } finally {
+      mock.restore()
+    }
+  })
+
+  it('rejects an invalid, expired or revoked saved credential and clears storage', async () => {
+    simulateReload()
+    const mock = new MockAdapter(apiClient)
+    mock.onPost(ENDPOINTS.auth.refresh).reply(401, { detail: 'Invalid refresh token' })
+    const api = makeApi()
+    try {
+      const { result } = renderHook(() => useAuth({ api }))
+      await waitFor(() => expect(result.current.status).toBe('anonymous'))
+      expect(result.current.isAuthenticated).toBe(false)
+      expect(api.fetchCurrentUser).not.toHaveBeenCalled()
+      expect(readPersistedSession()).toBeNull()
+      expect(mock.history.post).toHaveLength(1)
+    } finally {
+      mock.restore()
+    }
+  })
+
+  it('does not loop or leave a protected UI on a network failure', async () => {
+    simulateReload()
+    const mock = new MockAdapter(apiClient)
+    mock.onPost(ENDPOINTS.auth.refresh).networkError()
+    try {
+      const api = makeApi()
+      const { result } = renderHook(() => useAuth({ api }))
+      await waitFor(() => expect(result.current.status).toBe('error'))
+      expect(result.current.error?.kind).toBe('network')
+      expect(readPersistedSession()).toBeNull()
+      expect(mock.history.post).toHaveLength(1)
+    } finally {
+      mock.restore()
+    }
+  })
+
+  it('does not persist a restore result that arrives after logout', async () => {
+    simulateReload()
+    const mock = new MockAdapter(apiClient)
+    let release: (() => void) | undefined
+    mock.onPost(ENDPOINTS.auth.refresh).reply(() => new Promise<[number, object]>((resolve) => {
+      release = () => resolve([200, { access_token: 'late-access', refresh_token: 'late-refresh' }])
+    }))
+    try {
+      const api = makeApi()
+      const { result } = renderHook(() => useAuth({ api }))
+      await waitFor(() => expect(release).toBeDefined())
+      await act(async () => { await result.current.logout() })
+      await act(async () => { release?.() })
+      expect(result.current.status).toBe('anonymous')
+      expect(getAccessToken()).toBeNull()
+      expect(readPersistedSession()).toBeNull()
+    } finally {
+      mock.restore()
+    }
   })
 })

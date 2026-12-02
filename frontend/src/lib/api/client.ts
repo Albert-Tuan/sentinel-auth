@@ -173,7 +173,7 @@ let refreshEpoch: number | null = null
  *
  * @returns the new access token
  */
-function performRefresh(): Promise<string> {
+export function performRefresh(): Promise<string> {
   const epochAtStart = getEpoch()
 
   // Reuse the in-flight refresh ONLY when it belongs to the current

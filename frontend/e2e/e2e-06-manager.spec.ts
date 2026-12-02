@@ -210,11 +210,10 @@ test.describe('E2E-06 — SECURITY_MANAGER analytics', () => {
     // 30 seconds, so a screen that was already open would keep showing
     // the healthy numbers — and the test would then prove nothing.
     //
-    // A reload drops the in-memory session, so the manager signs in
-    // again.  That is not a workaround: it is the same journey a user
-    // takes when the dashboard has to be re-read.
+    // Reload restores the existing session through the refresh endpoint;
+    // do not log in again or mask a restoration failure.
     await page.reload()
-    await loginAndWait(page, manifest, 'manager')
+    await expect(page.getByText(manifest.core.users.manager.username).first()).toBeVisible({ timeout: 20_000 })
 
     await expect(
       page.getByRole('heading', { name: 'Bảng điều khiển quản lý' }),
@@ -243,7 +242,7 @@ test.describe('E2E-06 — SECURITY_MANAGER analytics', () => {
     // application holds a successful payload for 30 seconds, so the
     // screen has to be re-read rather than re-rendered.
     await page.reload()
-    await loginAndWait(page, manifest, 'manager')
+    await expect(page.getByText(manifest.core.users.manager.username).first()).toBeVisible({ timeout: 20_000 })
     await navigateTo(page, '/manager/ml-stats')
 
     await expect(
