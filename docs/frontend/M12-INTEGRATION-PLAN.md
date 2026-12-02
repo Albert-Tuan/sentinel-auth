@@ -161,6 +161,8 @@ retry request gốc với Authorization: Bearer NEW
 
 ### 2.5 Hậu quả của việc reload
 
+> Ghi chú SESSION-LITE: phần mô tả M12 lịch sử bên dưới (và AC-05 cũ) đã được thay thế cho local demo bởi T3/T4 trong M12-ARCHITECTURE.md. Access Token vẫn chỉ nằm trong RAM; refresh token và session ID nằm trong sessionStorage, được xoay vòng khi khôi phục.
+
 Do token nằm **trong memory** (T3/T4 trong [M12-ARCHITECTURE.md §3.2](./M12-ARCHITECTURE.md)):
 
 > **Reload trang ⇒ mất session ⇒ phải đăng nhập lại.**

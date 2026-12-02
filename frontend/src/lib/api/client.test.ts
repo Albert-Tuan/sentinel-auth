@@ -3,7 +3,7 @@
  *
  * Covers: concurrent 401 -> exactly one refresh, refresh token rotation,
  * refresh failure, retry-once behaviour, no refresh on the auth endpoints,
- * the logout/refresh race, and the "reload requires login again" rule.
+ * the logout/refresh race, and the tab-scoped refresh persistence rule.
  *
  * The "stale refresh" block is the regression suite for the M12 review
  * blockers: a refresh that fails for a SUPERSEDED session must never clear
@@ -22,6 +22,9 @@ import {
   getAccessToken,
   getRefreshToken,
   setSession,
+  SESSION_STORAGE_KEY,
+  readPersistedSession,
+  clearSession,
 } from '@/lib/api/tokenStore'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import { ApiError } from '@/lib/errors'
@@ -980,21 +983,25 @@ describe('error normalisation', () => {  it('maps status codes to the right erro
 })
 
 describe('token storage', () => {
-  it('never writes tokens to localStorage or sessionStorage', () => {
+  it('persists only refresh token and session ID in sessionStorage', () => {
     setSession(FAKE_ACCESS_TOKEN, FAKE_REFRESH_TOKEN)
     expect(window.localStorage.length).toBe(0)
-    expect(window.sessionStorage.length).toBe(0)
+    expect(readPersistedSession()).toEqual({ refreshToken: FAKE_REFRESH_TOKEN, sessionId: null })
+    expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).not.toContain(FAKE_ACCESS_TOKEN)
     expect(document.cookie).not.toContain(FAKE_ACCESS_TOKEN)
     expect(document.cookie).not.toContain(FAKE_REFRESH_TOKEN)
   })
 
-  it('does not survive a reload — the store starts empty', async () => {
+  it('reload discards access token, not refresh token; clear removes both', () => {
     setSession(FAKE_ACCESS_TOKEN, FAKE_REFRESH_TOKEN)
     expect(getAccessToken()).toBe(FAKE_ACCESS_TOKEN)
 
     // Simulate a page reload: a fresh module state.
-    __resetStore()
+    __resetStore(true)
     expect(getAccessToken()).toBeNull()
+    expect(getRefreshToken()).toBe(FAKE_REFRESH_TOKEN)
+    clearSession()
     expect(getRefreshToken()).toBeNull()
+    expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBeNull()
   })
 })

@@ -22,6 +22,7 @@ import {
   type UseAuthReturn,
 } from '@/features/auth/useAuth'
 import { AuthContext } from '@/app/providers/useAuthContext'
+import { Spinner } from '@/shared/components/Spinner'
 
 export interface AuthProviderProps {
   children: ReactNode
@@ -65,5 +66,13 @@ export function AuthProvider({ children, api }: AuthProviderProps) {
     [auth, logout],
   )
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  return (
+    <AuthContext.Provider value={value}>
+      {auth.status === 'restoring' ? (
+        <main className="flex min-h-screen items-center justify-center bg-surface">
+          <Spinner label="Đang khôi phục phiên đăng nhập..." />
+        </main>
+      ) : children}
+    </AuthContext.Provider>
+  )
 }

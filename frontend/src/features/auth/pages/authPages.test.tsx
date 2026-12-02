@@ -2,14 +2,17 @@
  * Component tests for the login and MFA screens.
  *
  * Covers: the login form, the MFA challenge screen, and the reload rule
- * (a page reload clears the in-memory session and requires a new login).
+ * (reload restores only a server-validated session).
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { screen, waitFor } from '@testing-library/react'
+import MockAdapter from 'axios-mock-adapter'
+import { apiClient, __resetClientState } from '@/lib/api/client'
+import { ENDPOINTS } from '@/lib/api/endpoints'
 import userEvent from '@testing-library/user-event'
 import { renderRouter } from '@/test/renderApp'
-import { __resetStore, getAccessToken } from '@/lib/api/tokenStore'
+import { __resetStore, getAccessToken, readPersistedSession } from '@/lib/api/tokenStore'
 import { ApiError } from '@/lib/errors'
 import type { AuthApi } from '@/features/auth/useAuth'
 import {
@@ -244,7 +247,7 @@ describe('MfaVerifyPage', () => {
 })
 
 describe('reload behaviour', () => {
-  it('requires a new login after a page reload, because the session is memory-only', async () => {
+  it('restores the session after reload and rotates its saved refresh token', async () => {
     const user = userEvent.setup()
     const api = makeApi()
     const { unmount } = renderRouter({ api, initialEntries: ['/login'] })
@@ -258,14 +261,24 @@ describe('reload behaviour', () => {
 
     // Simulate the reload: the module state is discarded.
     unmount()
-    __resetStore()
+    __resetStore(true)
+    __resetClientState()
     expect(getAccessToken()).toBeNull()
-
-    // A fresh render starts at the login form again.
-    renderRouter({ api, initialEntries: ['/login'] })
-    expect(screen.getByLabelText('Tên đăng nhập')).toBeInTheDocument()
-    expect(
-      screen.queryByText('Xác thực hai yếu tố'),
-    ).not.toBeInTheDocument()
+    const mock = new MockAdapter(apiClient)
+    mock.onPost(ENDPOINTS.auth.refresh).reply(200, {
+      access_token: 'restored-access', refresh_token: 'rotated-refresh',
+    })
+    try {
+      const { router } = renderRouter({ api, initialEntries: ['/sessions'] })
+      await waitFor(() => expect(getAccessToken()).toBe('restored-access'))
+      await waitFor(() => expect(screen.queryByText('Đang khôi phục phiên đăng nhập...')).not.toBeInTheDocument())
+      expect(router.state.location.pathname).toBe('/sessions')
+      expect(api.login).toHaveBeenCalledTimes(1)
+      expect(mock.history.post.filter((r) => r.url === ENDPOINTS.auth.refresh)).toHaveLength(1)
+      expect(readPersistedSession()).toEqual({ refreshToken: 'rotated-refresh', sessionId: 'session-1' })
+      expect(screen.queryByLabelText('Tên đăng nhập')).not.toBeInTheDocument()
+    } finally {
+      mock.restore()
+    }
   })
 })
