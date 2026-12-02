@@ -1,0 +1,1569 @@
+# Sentinel Auth v3.3 — Continuous Integration
+#
+# The pipeline provisions three disposable PostgreSQL databases, loads each
+# one from its canonical schema, and runs the whole pytest suite plus the
+# M10 real-HTTP smoke script against them.
+#
+# Triggers:
+#   - pull requests targeting `dev` or `main`
+#   - pull requests targeting a branch that another open pull request
+#     targets (a "stacked" pull request)
+#   - pushes to `dev`
+#
+# The stacked case exists because M13.2 is built on the M13.0-M13.1
+# branch, which is itself an open pull request.  Without this trigger
+# the browser E2E job would never run for that pull request, and a
+# job that never runs proves nothing.
+#
+# Every secret used here is generated *inside* the runner from a throwaway
+# value.  No production credential is stored in GitHub, and no credential is
+# printed to the log.
+
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+      - feature/m13-demo-foundation
+  push:
+    branches:
+      - dev
+  # Allow a manual run from the Actions tab.
+  workflow_dispatch:
+
+# A new push to the same branch cancels the previous run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test & Smoke (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      # Fail fast, but still show which Python version broke.
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    env:
+      # --- Timezone isolation -------------------------------------------
+      # The runner's default timezone is never relied upon.  The PostgreSQL
+      # server is pinned to UTC by the bootstrap script (``ALTER SYSTEM SET
+      # timezone``), which is the authoritative pin, and the Python process
+      # is pinned to UTC here so the two agree.
+      #
+      # ``PGTZ`` is deliberately NOT set: libpq would send it as a startup
+      # parameter, and it takes precedence over the ``options="-c timezone=…"``
+      # override that the timezone-isolation tests use to force a foreign
+      # zone.  Setting it would silently neuter those tests.
+      TZ: UTC
+      PYTHONHASHSEED: "0"
+
+      # --- Disposable PostgreSQL ----------------------------------------
+      # These are throwaway values for a container that lives and dies with
+      # the job.  They are not secrets and are not reused anywhere.
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_ci_disposable
+      # libpq reads the password from ``PGPASSWORD``, not from
+      # ``POSTGRES_PASSWORD``.  Without this the ``psql`` calls in the
+      # diagnostics and teardown steps fail with "no password supplied" -
+      # and, because those steps tolerate failures, the teardown would
+      # report success while dropping nothing.
+      PGPASSWORD: sentinel_ci_disposable
+
+      # The three disposable databases.
+      CORE_DB: sentinel_core_test
+      DETECTION_DB: sentinel_detection_test
+      ML_DB: sentinel_ml_test
+
+      # The three disposable DEMO databases, used by the M13 fixture tests.
+      #
+      # They carry the `_ci_demo` marker, which is DISTINCT from the
+      # `_demo` marker of the local demo stack's persistent databases and
+      # from the `_test` marker of the databases above.  Three disjoint
+      # vocabularies, three different safety boundaries:
+      #
+      #   *_test     the regression suite's disposable databases
+      #   *_demo     the local demo stack's PERSISTENT databases
+      #   *_ci_demo  the CI fixture tests' disposable demo databases
+      #
+      # The CI bootstrap DROPS and recreates its databases, so it must
+      # never be able to reach the persistent ones — hence the separate
+      # names, plus the script's own fail-closed guards.
+      DEMO_CORE_DB: sentinel_core_ci_demo
+      DEMO_DETECTION_DB: sentinel_detection_ci_demo
+      DEMO_ML_DB: sentinel_ml_ci_demo
+
+      # The acknowledgement that lets `scripts/ci_bootstrap_demo_databases.sh`
+      # run non-interactively.  It must name exactly the databases the
+      # script touches, so a stale acknowledgement cannot authorise a
+      # different set.  The CI environment is disposable by construction,
+      # so declaring it is accurate, not a bypass.
+      DEMO_CI_DISPOSABLE_SERVER: "true"
+      DEMO_CI_ACK: >-
+        sentinel_core_ci_demo sentinel_detection_ci_demo sentinel_ml_ci_demo
+
+      # The legacy single-database layout used by the older PostgreSQL
+      # modules.  It points at a *fourth* disposable database so those
+      # modules - which apply all three schemas into one database - cannot
+      # contaminate the three-database topology the live suite proves.
+      POSTGRES_DB: sentinel_legacy_test
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: sentinel_ci_disposable
+          POSTGRES_DB: postgres
+          # The server timezone is pinned by the bootstrap script's
+          # ``ALTER SYSTEM SET timezone``, which also verifies the result.
+          TZ: UTC
+          # Authentication parity with the local/demo deployment
+          # (``docker-compose.yml``): the loopback "trust" lines that
+          # ``initdb`` writes by default are removed, so every connection
+          # must present a password.
+          #
+          # ``initdb`` only reads these arguments when it initialises a
+          # FRESH data directory.  The service container starts with an
+          # empty one on every run, so the setting always takes effect
+          # here - but the same caveat applies to any long-lived volume:
+          # changing this later does NOT re-initialise an existing
+          # cluster.
+          POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinel"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      # -------------------------------------------------------------------
+      # 1. Check out the code
+      # -------------------------------------------------------------------
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      # -------------------------------------------------------------------
+      # 2. Set up Python with a dependency cache
+      # -------------------------------------------------------------------
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # -------------------------------------------------------------------
+      # 3. Generate the test-only internal secret
+      #
+      # The value is generated inside the runner, masked so that even an
+      # accidental echo cannot leak it, and stored in the job's environment
+      # only for the steps that need it.  It is never committed and never
+      # stored in GitHub.
+      #
+      # It is deliberately NOT exported to the pytest step: the suite's own
+      # ``tests/conftest.py`` installs its own session-scoped secret, and an
+      # ambient value would override it and break the tests that assert the
+      # internal-auth boundary.  The smoke script is the only step that
+      # needs a runner-generated secret, because it starts a real server.
+      # -------------------------------------------------------------------
+      - name: Generate the test-only internal secret
+        run: |
+          set -euo pipefail
+          secret="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          if [ "${#secret}" -lt 32 ]; then
+            echo "the generated internal secret is shorter than 32 characters" >&2
+            exit 1
+          fi
+          echo "::add-mask::${secret}"
+          {
+            echo "CI_INTERNAL_SECRET=${secret}"
+          } >> "${GITHUB_ENV}"
+          echo "the test-only internal secret was generated and masked"
+
+      # -------------------------------------------------------------------
+      # 4. Install the dependencies from the repository's own files
+      # -------------------------------------------------------------------
+      - name: Install the Python dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          # A dependency conflict in the resolved tree is a broken
+          # environment, not a test failure - fail loudly and early.
+          #
+          # ``pip check`` inspects the WHOLE interpreter, and the hosted
+          # runner ships pre-installed packages whose own dependencies may be
+          # broken.  Only a conflict that involves one of OUR declared
+          # distributions is a CI failure; the rest is printed for context
+          # and ignored.
+          python -m pip check > /tmp/pip-check.txt 2>&1 || true
+          if grep -E '^(fastapi|uvicorn|httpx|pydantic|sqlalchemy|psycopg|psycopg2|psycopg2-binary|argon2-cffi|pytest|pytest-asyncio|joblib|numpy|scikit-learn) ' /tmp/pip-check.txt; then
+            echo "a declared dependency of this repository is broken" >&2
+            exit 1
+          fi
+          echo "the declared dependency tree is consistent"
+
+      # -------------------------------------------------------------------
+      # 5. Verify the disposable PostgreSQL is reachable
+      # -------------------------------------------------------------------
+      - name: Verify the PostgreSQL service is reachable
+        run: |
+          set -euo pipefail
+          # The hosted image ships the PostgreSQL client, but the script must
+          # not depend on that: install it if it is missing.
+          if ! command -v psql >/dev/null 2>&1; then
+            echo "the PostgreSQL client is missing - installing it"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          fi
+          for attempt in $(seq 1 30); do
+            if pg_isready -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}"; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "PostgreSQL did not become ready" >&2
+          exit 1
+
+      # -------------------------------------------------------------------
+      # 6. Verify the PostgreSQL authentication is SCRAM, not trust
+      #
+      # The service container pins ``POSTGRES_INITDB_ARGS`` so the
+      # loopback "trust" lines that ``initdb`` writes by default are
+      # removed.  This step PROVES the resulting configuration:
+      #
+      #   * the correct password is accepted;
+      #   * a TCP connection WITHOUT a password is rejected;
+      #   * a TCP connection with a WRONG password is rejected;
+      #   * the effective ``pg_hba`` rules contain no "trust" entry for a
+      #     host connection;
+      #   * the stored password is a SCRAM verifier.
+      #
+      # A "trust" server would accept every one of the rejected attempts,
+      # so this step fails loudly instead of letting the CI run against a
+      # password-less database.
+      #
+      # Every ``psql`` call passes ``PGPASSWORD`` explicitly.  The job
+      # environment also defines it, but an explicit value keeps the step
+      # independent of an ambient variable that could carry a stale
+      # password.
+      # -------------------------------------------------------------------
+      - name: Verify the PostgreSQL authentication is SCRAM, not trust
+        run: |
+          set -euo pipefail
+          failed=0
+
+          # --- 1. the correct password is accepted ------------------------
+          if PGPASSWORD="${POSTGRES_PASSWORD}" psql -w \
+            -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+            -d postgres -Atc "SELECT 'connected with the correct password';"; then
+            echo "OK: the correct password was accepted"
+          else
+            echo "ERROR: the correct password was rejected" >&2
+            failed=1
+          fi
+
+          # --- 2. a TCP connection without a password is rejected --------
+          # ``-w`` makes psql never prompt, so the attempt fails fast
+          # instead of hanging on an interactive prompt.
+          if PGPASSWORD="" psql -w \
+            -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+            -d postgres -Atc "SELECT 1;" > /tmp/no-password.out 2>&1; then
+            echo "ERROR: a TCP connection without a password was ACCEPTED - the server is not enforcing SCRAM" >&2
+            cat /tmp/no-password.out >&2
+            failed=1
+          else
+            echo "OK: the TCP connection without a password was rejected"
+            # The message names the authentication method, so a log reader
+            # can tell a password rejection from a network failure.
+            if grep -q "no password supplied" /tmp/no-password.out \
+              || grep -qi "password authentication failed" /tmp/no-password.out; then
+              echo "OK: the rejection was an authentication failure"
+            else
+              echo "ERROR: the rejection was not an authentication failure" >&2
+              cat /tmp/no-password.out >&2
+              failed=1
+            fi
+          fi
+
+          # --- 3. a TCP connection with a WRONG password is rejected ------
+          # This is the check a "trust" server can never pass: trust
+          # accepts the connection before the password is ever examined.
+          if PGPASSWORD="definitely-not-the-right-password" psql -w \
+            -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+            -d postgres -Atc "SELECT 1;" > /tmp/wrong-password.out 2>&1; then
+            echo "ERROR: a TCP connection with a wrong password was ACCEPTED - the server is not enforcing SCRAM" >&2
+            cat /tmp/wrong-password.out >&2
+            failed=1
+          else
+            echo "OK: the TCP connection with a wrong password was rejected"
+            if grep -qi "password authentication failed" /tmp/wrong-password.out; then
+              echo "OK: the rejection named the authentication failure"
+            else
+              echo "ERROR: the rejection was not an authentication failure" >&2
+              cat /tmp/wrong-password.out >&2
+              failed=1
+            fi
+          fi
+
+          # --- 4. the effective pg_hba rules contain no host "trust" ------
+          trust_rules="$(PGPASSWORD="${POSTGRES_PASSWORD}" psql -w \
+            -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+            -d postgres -Atc \
+            "SELECT count(*) FROM pg_hba_file_rules
+              WHERE type = 'host' AND auth_method = 'trust';" 2>&1 || echo "unknown")"
+          if [ "${trust_rules}" = "0" ]; then
+            echo "OK: no host connection trusts an unauthenticated client"
+          else
+            echo "ERROR: pg_hba_file_rules reports ${trust_rules} host 'trust' entr(y/ies)" >&2
+            failed=1
+          fi
+
+          # --- 5. the stored password is a SCRAM verifier ------------------
+          scram_stored="$(PGPASSWORD="${POSTGRES_PASSWORD}" psql -w \
+            -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+            -d postgres -Atc \
+            "SELECT count(*) FROM pg_authid
+              WHERE rolname = '${POSTGRES_USER}'
+                AND rolpassword LIKE 'SCRAM-SHA-256\$%';" 2>&1 || echo "0")"
+          if [ "${scram_stored}" = "1" ]; then
+            echo "OK: the role's password is stored as a SCRAM-SHA-256 verifier"
+          else
+            echo "ERROR: the role's password is not stored as a SCRAM verifier" >&2
+            failed=1
+          fi
+
+          if [ "${failed}" -ne 0 ]; then
+            echo "the PostgreSQL authentication is not SCRAM-enforced" >&2
+            exit 1
+          fi
+          echo "the PostgreSQL authentication is SCRAM-enforced"
+
+      # -------------------------------------------------------------------
+      # 7. Provision the three disposable databases from the canonical
+      #    schema files
+      # -------------------------------------------------------------------
+      - name: Provision the three disposable databases
+        run: |
+          set -euo pipefail
+          bash scripts/ci_bootstrap_postgres.sh
+
+      # -------------------------------------------------------------------
+      # 7b. Provision the three disposable DEMO databases
+      #
+      # The M13 fixture tests (`tests/test_demo_fixtures.py`) exercise the
+      # demo seed and the demo cleanup against the real demo databases.
+      # They skip themselves when those databases are absent, and the CI
+      # acceptance policy treats a skip as a failure - so the databases
+      # have to be provisioned here, or the suite fails for the wrong
+      # reason.
+      #
+      # The demo databases are provisioned by their OWN script, with their
+      # OWN guard: `scripts/ci_bootstrap_postgres.sh` refuses to touch
+      # anything whose name lacks the `_test` marker, while the demo seed
+      # refuses to write to anything whose name lacks the `_demo` marker.
+      # The two marker vocabularies stay disjoint on purpose.
+      # -------------------------------------------------------------------
+      - name: Provision the three disposable demo databases
+        run: |
+          set -euo pipefail
+          bash scripts/ci_bootstrap_demo_databases.sh
+
+      # -------------------------------------------------------------------
+      # 8. Export the connection URLs the suite reads
+      #
+      # The URLs are assembled from the disposable container's own
+      # coordinates.  The password is the throwaway value declared above.
+      #
+      # Only the ``*_TEST_URL`` variables are exported globally.  The
+      # application's own ``*_DATABASE_URL`` variables are set per step:
+      # the unit tests override every session dependency, and exporting a
+      # real database URL globally would let a test reach the disposable
+      # PostgreSQL instead of its own SQLite session.
+      #
+      # The ``DEMO_*_DATABASE_URL`` variables point at the three demo
+      # databases provisioned above.  They are consumed ONLY by the M13
+      # fixture tests, which pass them to the seed script as the
+      # application's own ``*_DATABASE_URL`` variables.
+      # -------------------------------------------------------------------
+      - name: Export the disposable connection URLs
+        run: |
+          set -euo pipefail
+          {
+            echo "CORE_DETECTION_TEST_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${CORE_DB}"
+            echo "CORE_ANALYTICS_TEST_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${CORE_DB}"
+            echo "DETECTION_TEST_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DETECTION_DB}"
+            echo "ML_TEST_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${ML_DB}"
+            echo "DEMO_CORE_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_CORE_DB}"
+            echo "DEMO_DETECTION_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_DETECTION_DB}"
+            echo "DEMO_ML_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_ML_DB}"
+          } >> "${GITHUB_ENV}"
+          # Print the targets, never the credentials.
+          echo "the disposable connection URLs were exported (credentials withheld)"
+
+      # -------------------------------------------------------------------
+      # 9. Run the full test suite under the acceptance policy
+      # -------------------------------------------------------------------
+      - name: Run the full pytest suite (zero failures, zero skips)
+        run: |
+          set -euo pipefail
+          python scripts/ci_verify_tests.py
+
+      # -------------------------------------------------------------------
+      # 10. Run the M10 real-HTTP smoke script
+      #
+      # The script starts a real uvicorn socket, seeds the three databases
+      # and exercises the Manager facade over HTTP.  It runs against the
+      # same disposable infrastructure as the test suite.
+      #
+      # This is the only step that receives the runner-generated internal
+      # secret: the script starts a real server, so the server and the
+      # client must agree on one throwaway value.
+      # -------------------------------------------------------------------
+      - name: Run the M10 real-HTTP smoke script
+        env:
+          INTERNAL_SECRET: ${{ env.CI_INTERNAL_SECRET }}
+        run: |
+          set -euo pipefail
+          python scripts/m10_http_smoke.py
+
+      # -------------------------------------------------------------------
+      # 11. Publish the JUnit report
+      # -------------------------------------------------------------------
+      - name: Publish the test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report-py${{ matrix.python-version }}
+          path: .ci/pytest-report.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # -------------------------------------------------------------------
+      # 12. Failure diagnostics
+      #
+      # The diagnostics describe the environment (versions, database
+      # inventory) without printing a single credential.
+      # -------------------------------------------------------------------
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Sentinel Auth CI diagnostics"
+            echo
+            echo "#### Python"
+            python --version
+            python -m pip list --format=freeze 2>/dev/null | sort
+            echo
+            echo "#### PostgreSQL"
+            echo "server version:"
+            psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -Atc "SELECT version();" 2>&1 || true
+            echo "server timezone:"
+            psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -Atc "SELECT setting FROM pg_settings WHERE name = 'TimeZone';" 2>&1 || true
+            echo "databases:"
+            psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -Atc "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY 1;" 2>&1 || true
+            echo
+            echo "#### pytest summary"
+            if [ -f .ci/pytest-report.xml ]; then
+              grep -oE '<testsuite [^>]*' .ci/pytest-report.xml | head -5 || true
+            else
+              echo "no JUnit report was produced"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}" 2>&1 || true
+          echo "the diagnostics were written to the job summary"
+
+      # -------------------------------------------------------------------
+      # 13. Clean teardown
+      #
+      # The service container is destroyed with the job.  This step drops
+      # the disposable databases explicitly so a reused runner never keeps
+      # a stale schema, and it never touches anything outside the three
+      # ``*_test`` databases.
+      #
+      # The drops are verified, not assumed: the step drops each database
+      # and then checks that it is really gone.  A silent failure here
+      # would let a stale schema survive on a reused runner while the log
+      # claimed a clean teardown.
+      # -------------------------------------------------------------------
+      - name: Tear down the disposable databases
+        if: always()
+        run: |
+          set -uo pipefail
+          failed=0
+          for db_name in "${CORE_DB}" "${DETECTION_DB}" "${ML_DB}" "${POSTGRES_DB}"; do
+            case "${db_name}" in
+              *_test) ;;
+              *) echo "skipping ${db_name}: not a disposable test database"; continue ;;
+            esac
+            if ! psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -c "DROP DATABASE IF EXISTS \"${db_name}\";" 2>&1; then
+              echo "ERROR: could not drop ${db_name}" >&2
+              failed=1
+              continue
+            fi
+            remaining="$(psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -Atc "SELECT count(*) FROM pg_database WHERE datname = '${db_name}';" 2>&1)"
+            if [ "${remaining}" != "0" ]; then
+              echo "ERROR: ${db_name} still exists after the drop (count=${remaining})" >&2
+              failed=1
+            else
+              echo "dropped ${db_name}"
+            fi
+          done
+          # The CI demo databases carry the OTHER marker, so they are
+          # dropped by their own rule.  The guard is inverted on purpose:
+          # this teardown only ever drops a database that carries
+          # `_ci_demo` — never the local demo stack's persistent `_demo`
+          # databases, and never the `*_test` ones above.
+          for db_name in "${DEMO_CORE_DB}" "${DEMO_DETECTION_DB}" "${DEMO_ML_DB}"; do
+            case "${db_name}" in
+              *_ci_demo) ;;
+              *) echo "skipping ${db_name}: not a disposable CI demo database"; continue ;;
+            esac
+            if ! psql -h "${POSTGRES_HOST}" -p "${POSTGRES_PORT}" -U "${POSTGRES_USER}" \
+              -d postgres -c "DROP DATABASE IF EXISTS \"${db_name}\";" 2>&1; then
+              echo "ERROR: could not drop ${db_name}" >&2
+              failed=1
+              continue
+            fi
+            echo "dropped ${db_name}"
+          done
+          if [ "${failed}" -ne 0 ]; then
+            echo "the teardown did not drop every disposable database" >&2
+            exit 1
+          fi
+          echo "the disposable databases were dropped"
+
+  # ---------------------------------------------------------------------------
+  # Frontend — hermetic unit/component pass
+  # ---------------------------------------------------------------------------
+  # This job is deliberately independent of the backend job: it needs no
+  # database, no network and no credential, so a frontend regression is
+  # reported as a frontend regression instead of being buried in a backend
+  # failure.
+  #
+  # The job proves, in this order:
+  #   1. `npm ci`          — the lockfile installs reproducibly
+  #   2. `tsc -b`          — a strict TypeScript check (no emit)
+  #   3. `eslint .`        — lint
+  #   4. `vitest run`      — unit/component tests, hermetic (no backend)
+  #   5. `npm run build`   — the production bundle
+  frontend:
+    name: Frontend (unit & build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # -------------------------------------------------------------------
+      # `npm ci` installs exactly what the lockfile pins — it never resolves
+      # a range, so a drifting dependency cannot enter the build.
+      # -------------------------------------------------------------------
+      - name: Install the frontend dependencies
+        run: npm ci
+
+      # -------------------------------------------------------------------
+      # The strict typecheck.  `tsc -b` uses the project references
+      # (tsconfig.app.json + tsconfig.node.json), so BOTH the application
+      # and the build configuration are checked.
+      # -------------------------------------------------------------------
+      - name: Type-check (strict TypeScript)
+        run: npx tsc -b --force
+
+      - name: Lint
+        run: npm run lint
+
+      # -------------------------------------------------------------------
+      # The hermetic unit/component suite.  `vitest.config.ts` excludes
+      # `src/test/integration/**`, so nothing here talks to a backend.
+      # -------------------------------------------------------------------
+      - name: Run the unit/component tests
+        run: npm run test
+
+      # -------------------------------------------------------------------
+      # The production build.  `npm run build` runs `tsc -b` itself, so the
+      # bundle can only be produced from a type-correct tree.
+      # -------------------------------------------------------------------
+      - name: Build the production bundle
+        run: npm run build
+
+      - name: Publish the build summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Frontend build summary"
+            echo
+            echo "- node: $(node --version)"
+            echo "- npm: $(npm --version)"
+            if [ -d dist ]; then
+              echo "- bundle:"
+              du -sh dist
+              ls -1 dist/assets 2>/dev/null | sed 's/^/  - /' || true
+            else
+              echo "- no \`dist/\` directory was produced"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}" 2>&1 || true
+
+  # ---------------------------------------------------------------------------
+  # Frontend — real HTTP integration pass
+  # ---------------------------------------------------------------------------
+  # This job runs the frontend's REAL integration suite: the tests under
+  # `frontend/src/test/integration` talk to a live FastAPI server over real
+  # HTTP, with no mock and no MSW.  They exercise the real axios client
+  # (including the refresh interceptor), the real in-memory token store and
+  # the real auth state machine.
+  #
+  # It is a SEPARATE job on purpose: the unit/component suite above must
+  # never be presented as integration coverage.  The evidence this job
+  # produces is a real server, a real database and a real SMTP hop.
+  frontend-integration:
+    name: Frontend (real HTTP integration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      TZ: UTC
+      PYTHONHASHSEED: "0"
+
+      # --- Disposable PostgreSQL ------------------------------------------
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_ci_disposable
+      PGPASSWORD: sentinel_ci_disposable
+
+      CORE_DB: sentinel_core_test
+      DETECTION_DB: sentinel_detection_test
+      ML_DB: sentinel_ml_test
+      POSTGRES_DB: sentinel_legacy_test
+
+      # --- The live backend -----------------------------------------------
+      M12_API_ORIGIN: http://127.0.0.1:8000
+      M12_API_ROOT: http://127.0.0.1:8000/api/v1
+      M12_OTP_LOG: /tmp/m12_otp_capture.log
+      # The integration suite talks to the database directly for its
+      # rate-limiter housekeeping.  This URL makes the `psql` client run
+      # directly instead of going through a container runtime.
+      M12_DATABASE_URL: postgresql://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_core_test
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: sentinel_ci_disposable
+          POSTGRES_DB: postgres
+          TZ: UTC
+          POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinel"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install the dependencies
+        run: |
+          set -euo pipefail
+          npm --prefix frontend ci
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # -------------------------------------------------------------------
+      # The throwaway internal secret.  It is generated inside the runner,
+      # masked, and never stored in GitHub.
+      # -------------------------------------------------------------------
+      - name: Generate the test-only internal secret and the fixture passwords
+        run: |
+          set -euo pipefail
+          secret="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::${secret}"
+          {
+            echo "CI_INTERNAL_SECRET=${secret}"
+            echo "M12_USER_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(18))')"
+            echo "M12_ADMIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(18))')"
+            echo "M12_MANAGER_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(18))')"
+            echo "M12_PLAIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(18))')"
+          } >> "${GITHUB_ENV}"
+
+      - name: Provision the disposable databases
+        run: bash scripts/ci_bootstrap_postgres.sh
+
+      - name: Seed the frontend integration fixtures
+        env:
+          CORE_DATABASE_URL: postgresql+psycopg2://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_core_test
+          M12_USER_PASSWORD: ${{ env.M12_USER_PASSWORD }}
+          M12_ADMIN_PASSWORD: ${{ env.M12_ADMIN_PASSWORD }}
+          M12_MANAGER_PASSWORD: ${{ env.M12_MANAGER_PASSWORD }}
+          M12_PLAIN_PASSWORD: ${{ env.M12_PLAIN_PASSWORD }}
+        run: python scripts/ci_seed_frontend_users.py
+
+      # -------------------------------------------------------------------
+      # The SOC alert fixtures (Stage 4).
+      #
+      # They live in the DETECTION database, because that is where the
+      # alerts, the login attempts, the risk assessments, the detection
+      # logs and the timeline live.  The fixture set deliberately covers
+      # the three states the frontend must render: a fully scored alert,
+      # a rule-only fallback (a NULL ``ml_score``) and a low-risk alert
+      # that is already acknowledged.
+      # -------------------------------------------------------------------
+      - name: Seed the SOC alert fixtures
+        env:
+          DETECTION_DATABASE_URL: postgresql+psycopg2://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_detection_test
+        run: python scripts/ci_seed_frontend_alerts.py
+
+      # -------------------------------------------------------------------
+      # The SMTP sink.  The MFA handshake has to deliver a REAL OTP through
+      # a real SMTP hop — the suite reads it back from the capture file.
+      # -------------------------------------------------------------------
+      - name: Start the SMTP capture sink
+        run: |
+          set -euo pipefail
+          nohup python scripts/ci_smtp_sink.py \
+            --host 127.0.0.1 --port 1025 --log "${M12_OTP_LOG}" \
+            > /tmp/smtp_sink.log 2>&1 &
+          echo "SMTP_SINK_PID=$!" >> "${GITHUB_ENV}"
+          for attempt in $(seq 1 30); do
+            if python -c "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',1025)); s.close()"; then
+              echo "the SMTP sink is accepting connections"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "the SMTP sink did not start" >&2
+          cat /tmp/smtp_sink.log >&2 || true
+          exit 1
+
+      # -------------------------------------------------------------------
+      # The live backend.  It runs against the SAME disposable databases the
+      # suite inspects, and it is the real application — the real router,
+      # the real RBAC layer, the real token rotation.
+      #
+      # `DETECTION_URL` is empty on purpose: the Detection Engine is a
+      # separate bounded context with its own CI coverage, and the frontend
+      # contract under test is the Core/Auth API.  With Detection absent,
+      # Core takes its documented fail-open path.
+      # -------------------------------------------------------------------
+      - name: Verify the INET column is a string under EVERY driver
+        run: |
+          set -euo pipefail
+          # The backend's response models declare the ``INET`` columns as
+          # strings.  psycopg2 returns ``str``; psycopg3 returns
+          # ``ipaddress.IPv4Address``.  A driver mismatch therefore breaks
+          # the endpoints that serialise those columns — ``GET /devices``
+          # answers 500 — long after the backend has started successfully.
+          #
+          # This step asserts the contract at the DATABASE boundary, under
+          # BOTH drivers, and it goes through the ORM rather than through
+          # a raw ``SELECT ...::inet``: a raw query would only prove that
+          # the database returns a string, not that the COLUMN TYPE the
+          # application declares returns one — and the column type is the
+          # thing that actually broke.
+          #
+          # It also proves the DRIVERS really do differ, so the assertion
+          # above cannot pass by accident on a driver that happens to be
+          # the forgiving one.
+          python - <<'PY'
+          import sys
+          import uuid
+
+          from sqlalchemy import Column, MetaData, String, Table, create_engine, select
+          from sqlalchemy.dialects.postgresql import INET
+          from sqlalchemy.orm import sessionmaker
+
+          from app.models import User, UserTrustedDevice
+
+          BASE = (
+              "postgresql://sentinel:sentinel_ci_disposable"
+              "@127.0.0.1:5432/sentinel_core_test"
+          )
+
+          def url_for(driver):
+              return f"postgresql+{driver}://" + BASE.split("://", 1)[1]
+
+          observed = {}
+
+          for driver in ("psycopg2", "psycopg"):
+              engine = create_engine(url_for(driver), pool_pre_ping=True)
+              maker = sessionmaker(bind=engine)
+              session = maker()
+              try:
+                  user = User(
+                      id=uuid.uuid4(),
+                      username=f"inet_{uuid.uuid4().hex[:12]}",
+                      password_hash="x",
+                      email=f"inet_{uuid.uuid4().hex[:12]}@example.com",
+                      status="active",
+                  )
+                  session.add(user)
+                  session.commit()
+
+                  device = UserTrustedDevice(
+                      id=uuid.uuid4(),
+                      user_id=user.id,
+                      device_fingerprint=f"fp_{uuid.uuid4().hex[:16]}",
+                      device_name="the CI INET probe",
+                      last_ip="203.0.113.77",
+                  )
+                  session.add(device)
+                  session.commit()
+
+                  # Expire so the value is re-read from the DATABASE
+                  # rather than served from the identity map.
+                  session.expire_all()
+                  value = session.get(UserTrustedDevice, device.id).last_ip
+
+                  if not isinstance(value, str):
+                      print(
+                          f"ERROR: under {driver} the INET column came back "
+                          f"as {type(value).__name__}, not str. The response "
+                          f"models require a string, and GET /devices would "
+                          f"answer 500.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+                  observed[driver] = type(value).__name__
+                  print(f"OK: under {driver} the INET column is a string")
+              finally:
+                  session.close()
+                  engine.dispose()
+
+          # Prove the two drivers really differ, using a PLAIN INET
+          # column that does NOT use the application's normalising type.
+          # If this ever fails, the parity check above is no longer
+          # proving that the application's column type does anything.
+          metadata = MetaData()
+          table = Table(
+              "inet_driver_parity_probe",
+              metadata,
+              Column("id", String, primary_key=True),
+              Column("addr", INET),
+          )
+
+          plain = {}
+          for driver in ("psycopg2", "psycopg"):
+              engine = create_engine(url_for(driver), pool_pre_ping=True)
+              try:
+                  metadata.drop_all(engine)
+                  metadata.create_all(engine)
+                  with engine.begin() as connection:
+                      connection.execute(
+                          table.insert().values(id="1", addr="203.0.113.77")
+                      )
+                  with engine.connect() as connection:
+                      plain[driver] = type(
+                          connection.execute(select(table.c.addr)).scalar_one()
+                      ).__name__
+              finally:
+                  engine.dispose()
+
+          if plain["psycopg2"] != "str" or plain["psycopg"] == "str":
+              print(
+                  f"ERROR: the two drivers no longer read a plain INET "
+                  f"column differently ({plain}). The parity assertion "
+                  f"above would then pass by accident.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"OK: the drivers differ on a plain INET column ({plain})")
+          PY
+
+      - name: Start the backend
+        env:
+          INTERNAL_SECRET: ${{ env.CI_INTERNAL_SECRET }}
+        run: |
+          set -euo pipefail
+          # The driver is pinned explicitly to psycopg2.
+          #
+          # SQLAlchemy 2.1 changed the default driver of a bare
+          # ``postgresql://`` URL from psycopg2 to psycopg3, and the two
+          # drivers do not return the same Python types for an ``INET``
+          # column: psycopg2 yields ``str``, psycopg3 yields
+          # ``ipaddress.IPv4Address``.  ``GET /devices`` declares
+          # ``last_ip`` as a string, so under psycopg3 the response model
+          # rejects the row and the endpoint answers 500.
+          #
+          # The backend's own PostgreSQL test modules already pin
+          # ``postgresql+psycopg2://`` for exactly this reason; this job
+          # uses the same convention so the deployed application and the
+          # test suite speak the same dialect.
+          export CORE_DATABASE_URL="postgresql+psycopg2://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_core_test"
+          export DETECTION_DATABASE_URL="postgresql+psycopg2://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_detection_test"
+          export ML_DATABASE_URL="postgresql+psycopg2://sentinel:sentinel_ci_disposable@127.0.0.1:5432/sentinel_ml_test"
+          export DETECTION_URL=""
+          export RUN_PRE_TOKEN_CHECK="0"
+          export MFA_SMTP_HOST="127.0.0.1"
+          export MFA_SMTP_PORT="1025"
+          export CORS_ALLOWED_ORIGINS="http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000"
+          nohup python -m uvicorn app.main:app \
+            --host 127.0.0.1 --port 8000 --log-level warning \
+            > /tmp/backend.log 2>&1 &
+          echo "BACKEND_PID=$!" >> "${GITHUB_ENV}"
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health > /dev/null 2>&1; then
+              echo "the backend is answering on 127.0.0.1:8000"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "the backend did not start" >&2
+          cat /tmp/backend.log >&2 || true
+          exit 1
+
+      # -------------------------------------------------------------------
+      # The real HTTP integration suite.
+      # -------------------------------------------------------------------
+      - name: Run the real HTTP integration tests
+        working-directory: frontend
+        env:
+          M12_PASSWORD: ${{ env.M12_USER_PASSWORD }}
+          M12_MFA_PASSWORD: ${{ env.M12_ADMIN_PASSWORD }}
+          # The Stage 4 alert suite verifies the RBAC contract with the
+          # real roles: an analyst and a manager are allowed, an admin
+          # and a plain user are denied.
+          M12_MANAGER_PASSWORD: ${{ env.M12_MANAGER_PASSWORD }}
+          M12_ADMIN_PASSWORD: ${{ env.M12_ADMIN_PASSWORD }}
+          M12_PLAIN_PASSWORD: ${{ env.M12_PLAIN_PASSWORD }}
+        run: npm run test:integration
+
+      - name: Publish the integration summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Frontend real HTTP integration"
+            echo
+            echo "- API origin: ${M12_API_ORIGIN}"
+            echo "- OTP capture file: ${M12_OTP_LOG}"
+            echo
+            if [ -f "${M12_OTP_LOG}" ]; then
+              echo "captured OTP messages: $(grep -c '^TO=' "${M12_OTP_LOG}" || echo 0)"
+            else
+              echo "no OTP capture file was produced"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}" 2>&1 || true
+
+      # -------------------------------------------------------------------
+      # Failure diagnostics — environment only, never a credential.
+      # -------------------------------------------------------------------
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Frontend integration diagnostics"
+            echo
+            echo "#### backend log"
+            tail -100 /tmp/backend.log 2>/dev/null || true
+            echo
+            echo "#### SMTP sink log"
+            tail -50 /tmp/smtp_sink.log 2>/dev/null || true
+            echo
+            echo "#### node"
+            node --version
+          } >> "${GITHUB_STEP_SUMMARY}" 2>&1 || true
+
+      - name: Stop the backend and the SMTP sink
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -n "${BACKEND_PID:-}" ]; then
+            kill "${BACKEND_PID}" 2>/dev/null || true
+          fi
+          if [ -n "${SMTP_SINK_PID:-}" ]; then
+            kill "${SMTP_SINK_PID}" 2>/dev/null || true
+          fi
+          echo "the backend and the SMTP sink were stopped"
+
+  # ---------------------------------------------------------------------------
+  # Browser E2E — real Chromium against the real demo stack
+  # ---------------------------------------------------------------------------
+  # This job runs the M13.2 Playwright suite: a REAL Chromium drives the
+  # REAL FastAPI monolith, the REAL PostgreSQL databases and the REAL
+  # Redis.  No request is intercepted, no route is stubbed, no business
+  # response is mocked — the only synthetic input is the MFA OTP, which
+  # is captured from a real SMTP hop.
+  #
+  # It is a SEPARATE job on purpose:
+  #   - the unit/component job must never be presented as browser
+  #     coverage, and the browser coverage must never be presented as
+  #     unit coverage;
+  #   - the browser suite MUTATES shared state, so it needs its own
+  #     disposable databases and its own seed;
+  #   - a browser regression is then reported as a browser regression.
+  #
+  # The suite runs with ONE worker, because the scenarios acknowledge and
+  # resolve alerts, activate policies and revoke sessions.  Running them
+  # in parallel would make the outcome depend on the scheduling order.
+  browser-e2e:
+    name: Browser E2E (real Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      TZ: UTC
+      PYTHONHASHSEED: "0"
+
+      # --- Disposable PostgreSQL ------------------------------------------
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_ci_disposable
+      PGPASSWORD: sentinel_ci_disposable
+
+      # The three disposable DEMO databases.
+      #
+      # They carry the `_ci_demo` marker, which is DISJOINT from the
+      # `_demo` marker of the local demo stack's persistent databases and
+      # from the `_test` marker of the regression suite's databases.  The
+      # demo seed refuses to write to anything that does not carry
+      # `_demo`, so the CI databases are named to satisfy that guard
+      # while never being reachable from a local run.
+      DEMO_CORE_DB: sentinel_core_ci_demo
+      DEMO_DETECTION_DB: sentinel_detection_ci_demo
+      DEMO_ML_DB: sentinel_ml_ci_demo
+
+      DEMO_CI_DISPOSABLE_SERVER: "true"
+      DEMO_CI_ACK: >-
+        sentinel_core_ci_demo sentinel_detection_ci_demo sentinel_ml_ci_demo
+
+      # --- The demo stack's own coordinates -------------------------------
+      # The demo stack owns its ports and its `.env.demo`; the browser
+      # suite reads both through the same script a developer uses, so the
+      # CI run and the local run exercise the SAME code path.
+      APP_HOST: 127.0.0.1
+      APP_PORT: "58000"
+      VITE_DEV_PORT: "55173"
+      REDIS_PORT: "56379"
+      MFA_SMTP_PORT: "52525"
+
+      # --- The demo environment file -------------------------------------
+      # The demo stack reads `.env.demo`.  The CI job writes its own, from
+      # the disposable container's coordinates, so the canonical
+      # deployment's `.env` is never touched.
+      DEMO_ENV_FILE: /tmp/e2e-demo.env
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: sentinel_ci_disposable
+          POSTGRES_DB: postgres
+          TZ: UTC
+          POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinel"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 56379:6379
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install the dependencies
+        run: |
+          set -euo pipefail
+          npm --prefix frontend ci
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # -------------------------------------------------------------------
+      # The Chromium build.  Playwright downloads its own browser, so the
+      # runner's browsers are irrelevant.
+      # -------------------------------------------------------------------
+      - name: Install the Chromium build
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      # -------------------------------------------------------------------
+      # The strict typecheck of the browser suite.
+      #
+      # The suite has its own tsconfig, because it is checked against
+      # Node's types rather than the browser's, and because it must not
+      # be folded into the application's own project references.
+      # -------------------------------------------------------------------
+      - name: Typecheck the browser suite
+        working-directory: frontend
+        run: npx tsc -p tsconfig.e2e.json
+
+      # -------------------------------------------------------------------
+      # The disposable demo databases.
+      # -------------------------------------------------------------------
+      - name: Provision the disposable demo databases
+        run: bash scripts/ci_bootstrap_demo_databases.sh
+
+      # -------------------------------------------------------------------
+      # The INET contract.
+      #
+      # The same check the `frontend-integration` job runs, for the same
+      # reason.  The response models declare the ``INET`` columns as
+      # strings; psycopg2 returns ``str`` and psycopg3 returns
+      # ``ipaddress.IPv4Address``.  A driver mismatch breaks the
+      # endpoints that serialise those columns - ``GET /devices`` answers
+      # 500 - long after the backend has started successfully, and the
+      # browser scenario that trips over it fails on a symptom
+      # ("the trusted device is not on the screen") that says nothing
+      # about the cause.
+      #
+      # Asserting the contract at the database boundary turns that into
+      # a failure with a clear message.
+      # -------------------------------------------------------------------
+      - name: Verify the INET column is a string under EVERY driver
+        run: |
+          set -euo pipefail
+          # The check goes through the ORM, under BOTH drivers, and it
+          # also proves the two drivers really do read a PLAIN INET
+          # column differently — so the assertion cannot pass by
+          # accident on whichever driver happens to be the forgiving one.
+          python - <<'PY'
+          import sys
+          import uuid
+
+          from sqlalchemy import Column, MetaData, String, Table, create_engine, select
+          from sqlalchemy.dialects.postgresql import INET
+          from sqlalchemy.orm import sessionmaker
+
+          from app.models import User, UserTrustedDevice
+
+          BASE = (
+              "postgresql://sentinel:sentinel_ci_disposable"
+              "@127.0.0.1:5432/sentinel_core_ci_demo"
+          )
+
+          def url_for(driver):
+              return f"postgresql+{driver}://" + BASE.split("://", 1)[1]
+
+          for driver in ("psycopg2", "psycopg"):
+              engine = create_engine(url_for(driver), pool_pre_ping=True)
+              maker = sessionmaker(bind=engine)
+              session = maker()
+              try:
+                  user = User(
+                      id=uuid.uuid4(),
+                      username=f"inet_{uuid.uuid4().hex[:12]}",
+                      password_hash="x",
+                      email=f"inet_{uuid.uuid4().hex[:12]}@example.com",
+                      status="active",
+                  )
+                  session.add(user)
+                  session.commit()
+
+                  device = UserTrustedDevice(
+                      id=uuid.uuid4(),
+                      user_id=user.id,
+                      device_fingerprint=f"fp_{uuid.uuid4().hex[:16]}",
+                      device_name="the CI INET probe",
+                      last_ip="203.0.113.77",
+                  )
+                  session.add(device)
+                  session.commit()
+
+                  # Expire so the value is re-read from the DATABASE.
+                  session.expire_all()
+                  value = session.get(UserTrustedDevice, device.id).last_ip
+
+                  if not isinstance(value, str):
+                      print(
+                          f"ERROR: under {driver} the INET column came back "
+                          f"as {type(value).__name__}, not str. The response "
+                          f"models require a string, and GET /devices would "
+                          f"answer 500.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+                  print(f"OK: under {driver} the INET column is a string")
+              finally:
+                  session.close()
+                  engine.dispose()
+
+          metadata = MetaData()
+          table = Table(
+              "inet_driver_parity_probe",
+              metadata,
+              Column("id", String, primary_key=True),
+              Column("addr", INET),
+          )
+
+          plain = {}
+          for driver in ("psycopg2", "psycopg"):
+              engine = create_engine(url_for(driver), pool_pre_ping=True)
+              try:
+                  metadata.drop_all(engine)
+                  metadata.create_all(engine)
+                  with engine.begin() as connection:
+                      connection.execute(
+                          table.insert().values(id="1", addr="203.0.113.77")
+                      )
+                  with engine.connect() as connection:
+                      plain[driver] = type(
+                          connection.execute(select(table.c.addr)).scalar_one()
+                      ).__name__
+              finally:
+                  engine.dispose()
+
+          if plain["psycopg2"] != "str" or plain["psycopg"] == "str":
+              print(
+                  f"ERROR: the two drivers no longer read a plain INET "
+                  f"column differently ({plain}). The parity assertion "
+                  f"above would then pass by accident.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"OK: the drivers differ on a plain INET column ({plain})")
+          PY
+
+      # -------------------------------------------------------------------
+      # The demo environment file.
+      #
+      # It is written from the disposable container's coordinates and the
+      # runner-generated secret.  The secret is generated here, masked,
+      # and never stored in GitHub.
+      # -------------------------------------------------------------------
+      - name: Generate the throwaway internal secret
+        run: |
+          set -euo pipefail
+          secret="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::${secret}"
+          {
+            echo "CI_INTERNAL_SECRET=${secret}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Write the demo environment file
+        env:
+          INTERNAL_SECRET: ${{ env.CI_INTERNAL_SECRET }}
+        run: |
+          set -euo pipefail
+          cat > "${DEMO_ENV_FILE}" <<EOF
+          POSTGRES_USER=${POSTGRES_USER}
+          POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+          POSTGRES_PORT=${POSTGRES_PORT}
+          CORE_DB=${DEMO_CORE_DB}
+          DETECTION_DB=${DEMO_DETECTION_DB}
+          ML_DB=${DEMO_ML_DB}
+          CORE_DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_CORE_DB}
+          DETECTION_DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_DETECTION_DB}
+          ML_DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${DEMO_ML_DB}
+          INTERNAL_SECRET=${INTERNAL_SECRET}
+          APP_HOST=${APP_HOST}
+          APP_PORT=${APP_PORT}
+          CORE_APP_URL=http://${APP_HOST}:${APP_PORT}
+          DETECTION_URL=http://${APP_HOST}:${APP_PORT}
+          REDIS_URL=redis://127.0.0.1:${REDIS_PORT}/0
+          VITE_DEV_PORT=${VITE_DEV_PORT}
+          POSTGRES_PORT=${POSTGRES_PORT}
+          REDIS_PORT=${REDIS_PORT}
+          MFA_SMTP_PORT=${MFA_SMTP_PORT}
+          MFA_SMTP_HOST=127.0.0.1
+          MFA_SMTP_LOG=${GITHUB_WORKSPACE}/.ci/demo/demo-otp.log
+          FORWARDED_ALLOW_IPS=127.0.0.1
+          CORS_ALLOWED_ORIGINS=http://127.0.0.1:${VITE_DEV_PORT}
+          EOF
+          # The credentials are never printed.
+          echo "the demo environment file was written (credentials withheld)"
+      # -------------------------------------------------------------------
+      # The demo stack.
+      #
+      # The stack starts its own infrastructure.  In CI the PostgreSQL and
+      # Redis are provided by the job's `services`, so the compose layer
+      # is bypassed: the API, the SMTP sink and the Vite dev server are
+      # started directly, against the disposable databases.
+      # -------------------------------------------------------------------
+      - name: Start the demo stack processes
+        run: |
+          set -euo pipefail
+          set -a
+          . "${DEMO_ENV_FILE}"
+          set +a
+          mkdir -p .ci/demo
+
+          # The OTP log path is made ABSOLUTE, for the same reason the
+          # local demo stack makes it absolute: the sink and the reader
+          # must never disagree about which file holds the codes.
+          #
+          # The path is also written to the pointer file the reader
+          # consults, so the reader does not have to guess it.
+          otp_log="${GITHUB_WORKSPACE}/.ci/demo/demo-otp.log"
+          printf '%s\n' "${otp_log}" > .ci/demo/otp-log.path
+
+          # The SMTP sink.  The MFA handshake has to deliver a REAL OTP
+          # through a real SMTP hop — the suite reads it back from the
+          # capture file.
+          #
+          # The sink truncates the log at startup, so the directory has
+          # to exist BEFORE it is started.
+          nohup python scripts/ci_smtp_sink.py \
+            --host 127.0.0.1 --port "${MFA_SMTP_PORT}" --log "${otp_log}" \
+            > /tmp/smtp_sink.log 2>&1 &
+          echo "SMTP_SINK_PID=$!" >> "${GITHUB_ENV}"
+
+          # The sink must be LISTENING before the API is started: a
+          # login that arrives before the sink is up would deliver its
+          # OTP into the void.
+          for attempt in $(seq 1 30); do
+            if python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',${MFA_SMTP_PORT})); s.close()" 2>/dev/null; then
+              echo "the SMTP sink is listening"
+              break
+            fi
+            if [ "${attempt}" = "30" ]; then
+              echo "the SMTP sink did not start" >&2
+              cat /tmp/smtp_sink.log >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # The API.  It is the real application: the real router, the
+          # real RBAC layer, the real token rotation.
+          #
+          # The access log is KEPT (`info`): it is the only record of
+          # which request the browser actually made and what the
+          # backend actually answered.  At `warning` the log holds only
+          # the application's own warnings, and a scenario that fails on
+          # a 403 leaves NO trace of the request that caused it - which
+          # is how a defect can survive a CI run unnoticed.
+          nohup python -m uvicorn app.main:app \
+            --host "${APP_HOST}" --port "${APP_PORT}" --log-level info \
+            > /tmp/api.log 2>&1 &
+          echo "API_PID=$!" >> "${GITHUB_ENV}"
+
+          for attempt in $(seq 1 60); do
+            if curl -fsS "http://${APP_HOST}:${APP_PORT}/health" > /dev/null 2>&1; then
+              echo "the API is answering"
+              break
+            fi
+            if [ "${attempt}" = "60" ]; then
+              echo "the API did not start" >&2
+              cat /tmp/api.log >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # The frontend.  It runs in PROXY mode: the browser makes a
+          # same-origin request and Vite proxies /api to the API.
+          (
+            cd frontend
+            VITE_DEV_PORT="${VITE_DEV_PORT}" \
+            VITE_DEV_API_TARGET="http://${APP_HOST}:${APP_PORT}" \
+            VITE_API_BASE_URL="" \
+            setsid ./node_modules/.bin/vite \
+              --host 127.0.0.1 --port "${VITE_DEV_PORT}" \
+              > /tmp/frontend.log 2>&1 &
+            echo $! > /tmp/frontend.pid
+          )
+
+          for attempt in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${VITE_DEV_PORT}/" > /dev/null 2>&1; then
+              echo "the frontend is serving"
+              exit 0
+            fi
+            if [ "${attempt}" = "60" ]; then
+              echo "the frontend did not start" >&2
+              cat /tmp/frontend.log >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+      # -------------------------------------------------------------------
+      # The demo fixtures.
+      #
+      # The seed is deterministic and idempotent: the suite reuses the
+      # same rows, so the run is reproducible and the fixtures never pile
+      # up.
+      # -------------------------------------------------------------------
+      - name: Seed the demo fixtures
+        run: |
+          set -euo pipefail
+          set -a
+          . "${DEMO_ENV_FILE}"
+          set +a
+          mkdir -p .ci/demo
+          python scripts/demo_seed_demo.py --seed \
+            --manifest-out .ci/demo/fixture-manifest.json
+
+      # -------------------------------------------------------------------
+      # The browser suite.
+      #
+      # `scripts/e2e_run.sh --no-start` is used because the stack is
+      # already up: the CI job started it above, with the disposable
+      # coordinates, and the script would otherwise start a second one
+      # against the compose layer.
+      #
+      # The script is invoked through `bash` rather than directly: the
+      # repository does not track the executable bit, so a direct
+      # invocation would fail with "Permission denied".
+      # -------------------------------------------------------------------
+      - name: Run the browser E2E suite
+        run: |
+          set -euo pipefail
+          bash scripts/e2e_run.sh --no-start
+
+      # -------------------------------------------------------------------
+      # The pre-token detection gate.
+      #
+      # The browser suite proves that the UI behaves; it does NOT prove
+      # that the Detection Engine decides the login outcome, because the
+      # browser scenarios never create a risky login.
+      #
+      # This probe proves it, on THIS stack, with THIS policy: it makes
+      # the SAME risky login twice — once with the gate ON and once with
+      # it OFF — and shows that only the gated run withholds the token.
+      # The two runs share the databases, the policy and the seeded
+      # history, so the gate is the only variable.
+      #
+      # The probe uses the SAME hardened guard as the browser suite
+      # (`scripts/e2e_fixtures_guard.py`): it validates every database
+      # URL before it opens a connection, and it refuses a target whose
+      # query string, host or context could move the destination.  The
+      # write declaration is the one the browser suite already made —
+      # the two suites touch the same two disposable demo databases, and
+      # the declaration names them BY NAME.
+      # -------------------------------------------------------------------
+      - name: Prove the pre-token detection gate decides the login
+        env:
+          E2E_ALLOW_WRITE_TO: ${{ env.DEMO_CORE_DB }} ${{ env.DEMO_DETECTION_DB }}
+        run: |
+          set -euo pipefail
+          set -a
+          . "${DEMO_ENV_FILE}"
+          set +a
+          python scripts/demo_pre_token_probe.py
+
+      # -------------------------------------------------------------------
+      # The report.
+      #
+      # The artefacts contain bearer tokens, passwords and OTP codes —
+      # they are NEVER published as a public artifact.  The JUnit XML is
+      # the exception: it holds test names and outcomes only, so it is
+      # safe to publish and is what a reviewer reads.
+      # -------------------------------------------------------------------
+      - name: Publish the JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-e2e-junit
+          path: .ci/e2e/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish the failure diagnostics
+        if: failure()
+        run: |
+          set -uo pipefail
+          {
+            echo "### Browser E2E diagnostics"
+            echo
+            echo "#### API log"
+            tail -100 /tmp/api.log 2>/dev/null || true
+            echo
+            echo "#### frontend log"
+            tail -50 /tmp/frontend.log 2>/dev/null || true
+            echo
+            echo "#### SMTP sink log"
+            tail -30 /tmp/smtp_sink.log 2>/dev/null || true
+            echo
+            echo "#### suite summary"
+            if [ -f .ci/e2e/junit.xml ]; then
+              grep -oE '<testsuite [^>]*' .ci/e2e/junit.xml | head -5 || true
+            else
+              echo "no JUnit report was produced"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}" 2>&1 || true
+          echo "the diagnostics were written to the job summary"
+
+      - name: Stop the demo stack processes
+        if: always()
+        run: |
+          set -uo pipefail
+          for name in SMTP_SINK_PID API_PID; do
+            pid="${!name:-}"
+            if [ -n "${pid}" ]; then
+              kill "${pid}" 2>/dev/null || true
+            fi
+          done
+          if [ -f /tmp/frontend.pid ]; then
+            kill -- "-$(cat /tmp/frontend.pid)" 2>/dev/null || true
+            kill "$(cat /tmp/frontend.pid)" 2>/dev/null || true
+          fi
+          echo "the demo stack processes were stopped"

@@ -471,3 +471,37 @@ def test_delete_device_malformed_id_returns_422(client, db, user):
         UserTrustedDevice.user_id == user.id
     ).count()
     assert count == 0
+
+
+def test_pending_device_list_only_returns_current_users_unexpired_requests(
+    client, db, user, role_user,
+):
+    from app.models import MfaTransaction
+    from app.time_utils import utc_now
+
+    token = _token_for_user(db, user)
+    now = utc_now()
+    pending = MfaTransaction(
+        user_id=user.id, mfa_type="trusted_device", status="pending",
+        trusted_device_name="QA laptop", expires_at=now + timedelta(minutes=5),
+    )
+    db.add_all([
+        pending,
+        MfaTransaction(user_id=role_user.id, mfa_type="trusted_device", status="pending",
+                       expires_at=now + timedelta(minutes=5)),
+        MfaTransaction(user_id=user.id, mfa_type="trusted_device", status="pending",
+                       expires_at=now - timedelta(minutes=5)),
+        MfaTransaction(user_id=user.id, mfa_type="trusted_device", status="completed",
+                       expires_at=now + timedelta(minutes=5)),
+    ])
+    db.commit()
+
+    path = "/api/v1/devices/pending"
+    assert client.get(path).status_code == 401
+    response = client.get(path, headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    item, = response.json()
+    assert item["request_id"] == str(pending.id)
+    assert item["device_name"] == "QA laptop"
+    assert set(item) == {"request_id", "device_name", "expires_at"}

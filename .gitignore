@@ -18,6 +18,9 @@ htmlcov/
 coverage.xml
 .tox/
 
+# CI artefacts (the JUnit report and the suite lock the verifier writes)
+.ci/
+
 # Tooling caches
 .mypy_cache/
 .ruff_cache/
@@ -37,6 +40,7 @@ docs/ml/INTERNAL_TEST_KEYS.txt
 .env
 .env.*
 !.env.example
+!.env.demo.example
 *.pem
 *.key
 
