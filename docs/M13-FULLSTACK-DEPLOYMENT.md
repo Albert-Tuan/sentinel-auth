@@ -24,6 +24,10 @@ other.
 | FastAPI monolith | Core, Detection and ML in one process | `58000` |
 | Vite dev server | the React frontend | `55173` |
 
+The demo launcher defaults `ML_SERVICE_URL` to `DETECTION_URL`, the same
+monolith origin. With no model artifact, ML returns 503 and Detection uses
+rule-only scoring. An explicit URL overrides this default.
+
 The three databases are the heart of the system. Each bounded context
 owns its own schema, and the application enforces the boundary in the
 session dependency rather than in the table definitions:

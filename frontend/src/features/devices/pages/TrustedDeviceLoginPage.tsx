@@ -18,7 +18,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 
 import { Button } from '@/shared/components/Button'
 import { ErrorState } from '@/shared/components/ErrorState'
@@ -35,6 +35,7 @@ import { PATHS } from '@/app/router/paths'
 
 /** How often the pending approval is polled, in milliseconds. */
 const POLL_INTERVAL_MS = 3000
+const EXPIRED_MESSAGE = 'Yêu cầu phê duyệt đã hết hạn. Vui lòng thử lại.'
 
 type Phase =
   | { kind: 'form' }
@@ -57,6 +58,7 @@ export function TrustedDeviceLoginPage() {
   const cancelledRef = useRef(false)
 
   useEffect(() => {
+    cancelledRef.current = false
     return () => {
       cancelledRef.current = true
       if (timerRef.current) clearTimeout(timerRef.current)
@@ -70,7 +72,13 @@ export function TrustedDeviceLoginPage() {
    * schedules the next poll. Every other failure stops the flow.
    */
   const pollComplete = useCallback(
-    async (requestId: string) => {
+    async (requestId: string, expiresAt: string) => {
+      if (cancelledRef.current) return
+      if (Date.parse(expiresAt) <= Date.now()) {
+        setPhase({ kind: 'failed', message: EXPIRED_MESSAGE })
+        return
+      }
+
       try {
         const response = await completeTrustedDeviceLogin(requestId)
         if (cancelledRef.current) return
@@ -102,7 +110,6 @@ export function TrustedDeviceLoginPage() {
           })
           return
         }
-        navigate(auth.landingPath, { replace: true })
       } catch (caught) {
         if (cancelledRef.current) return
 
@@ -115,7 +122,7 @@ export function TrustedDeviceLoginPage() {
 
         if (stillPending) {
           timerRef.current = setTimeout(() => {
-            void pollComplete(requestId)
+            void pollComplete(requestId, expiresAt)
           }, POLL_INTERVAL_MS)
           return
         }
@@ -140,7 +147,7 @@ export function TrustedDeviceLoginPage() {
         if (apiError.status === 410) {
           setPhase({
             kind: 'failed',
-            message: 'Yêu cầu phê duyệt đã hết hạn. Vui lòng thử lại.',
+            message: EXPIRED_MESSAGE,
           })
           return
         }
@@ -148,7 +155,7 @@ export function TrustedDeviceLoginPage() {
         setPhase({ kind: 'failed', message: errorMessage(apiError) })
       }
     },
-    [auth, navigate],
+    [auth],
   )
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -163,6 +170,7 @@ export function TrustedDeviceLoginPage() {
         device_name: deviceName.trim() || null,
       })
 
+      if (cancelledRef.current) return
       if (response.status === 'already_trusted') {
         setPhase({
           kind: 'failed',
@@ -177,7 +185,7 @@ export function TrustedDeviceLoginPage() {
         expiresAt: response.expires_at,
       })
       timerRef.current = setTimeout(() => {
-        void pollComplete(response.request_id)
+        void pollComplete(response.request_id, response.expires_at)
       }, POLL_INTERVAL_MS)
     } catch (caught) {
       const apiError = toApiError(caught)
@@ -204,6 +212,8 @@ export function TrustedDeviceLoginPage() {
     if (timerRef.current) clearTimeout(timerRef.current)
     navigate(PATHS.login, { replace: true })
   }
+
+  if (auth.isAuthenticated) return <Navigate to={auth.landingPath} replace />
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-surface px-4">

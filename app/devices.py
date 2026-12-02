@@ -120,6 +120,12 @@ class PendingTrustedDeviceResponse(BaseModel):
     message: str
 
 
+class PendingTrustedDeviceItem(BaseModel):
+    request_id: UUID
+    device_name: Optional[str]
+    expires_at: datetime
+
+
 class TrustedDeviceApprovalResponse(BaseModel):
     request_id: UUID
     device_id: UUID
@@ -318,6 +324,32 @@ async def trust_device(
         device_name=device.device_name,
         message=f"Device trusted until {expires_at.strftime('%Y-%m-%d') if expires_at else 'never'}",
     )
+
+
+@router.get("/pending", response_model=list[PendingTrustedDeviceItem])
+def list_pending_trusted_devices(
+    ctx: AuthContext = Depends(get_current_auth_context),
+    db=Depends(get_core_db),
+) -> list[PendingTrustedDeviceItem]:
+    requests = (
+        db.query(MfaTransaction)
+        .filter(
+            MfaTransaction.user_id == ctx.user.id,
+            MfaTransaction.mfa_type == "trusted_device",
+            MfaTransaction.status == "pending",
+            MfaTransaction.expires_at > utc_now(),
+        )
+        .order_by(MfaTransaction.created_at.desc())
+        .all()
+    )
+    return [
+        PendingTrustedDeviceItem(
+            request_id=item.id,
+            device_name=item.trusted_device_name,
+            expires_at=item.expires_at,
+        )
+        for item in requests
+    ]
 
 
 @router.post("/pending", response_model=PendingTrustedDeviceResponse, status_code=202)

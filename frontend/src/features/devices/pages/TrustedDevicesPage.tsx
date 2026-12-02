@@ -18,6 +18,8 @@ import { Input } from '@/shared/components/Input'
 import { Spinner } from '@/shared/components/Spinner'
 
 import {
+  approveTrustedDevice,
+  fetchPendingDeviceApprovals,
   fetchTrustedDevices,
   trustDevice,
   untrustAllDevices,
@@ -28,6 +30,7 @@ import { errorMessage } from '@/lib/errors'
 import type { TrustedDeviceItem } from '@/types/api'
 
 const DEVICES_QUERY_KEY = ['devices'] as const
+const PENDING_DEVICES_QUERY_KEY = ['devices', 'pending'] as const
 
 /** The backend accepts 1..365 days; 30 is its own default. */
 const DEFAULT_REMEMBER_DAYS = 30
@@ -46,6 +49,17 @@ export function TrustedDevicesPage() {
   const devicesQuery = useQuery({
     queryKey: DEVICES_QUERY_KEY,
     queryFn: fetchTrustedDevices,
+  })
+
+  const pendingQuery = useQuery({
+    queryKey: PENDING_DEVICES_QUERY_KEY,
+    queryFn: fetchPendingDeviceApprovals,
+    refetchInterval: 5_000,
+  })
+
+  const approvalMutation = useMutation({
+    mutationFn: approveTrustedDevice,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: DEVICES_QUERY_KEY }),
   })
 
   const trustMutation = useMutation({
@@ -166,8 +180,7 @@ export function TrustedDevicesPage() {
             Thiết bị tin cậy
           </h1>
           <p className="text-sm text-text-muted">
-            Thiết bị đã được tin cậy có thể đăng nhập mà không cần mã xác
-            thực hai yếu tố.
+            Quản lý thiết bị của bạn. Yêu cầu MFA vẫn được áp dụng theo chính sách.
           </p>
         </div>
         <Button
@@ -178,6 +191,32 @@ export function TrustedDevicesPage() {
           Gỡ bỏ tất cả
         </Button>
       </header>
+
+      <section className="flex flex-col gap-3 border border-border bg-surface-raised p-4">
+        <h2 className="heading-ops text-text">Yêu cầu đăng nhập đang chờ</h2>
+        {pendingQuery.isPending && <Spinner />}
+        {pendingQuery.isError && <ErrorState message={errorMessage(pendingQuery.error)} />}
+        {pendingQuery.isSuccess && pendingQuery.data.length === 0 && (
+          <p className="text-sm text-text-muted">Không có yêu cầu chờ duyệt.</p>
+        )}
+        {approvalMutation.isSuccess && <p role="status">Đã phê duyệt thiết bị.</p>}
+        {approvalMutation.isError && <ErrorState message={errorMessage(approvalMutation.error)} />}
+        {pendingQuery.data?.map((request) => (
+          <div key={request.request_id} className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p>{request.device_name || 'Thiết bị chưa đặt tên'}</p>
+              <p className="text-sm text-text-muted">Hết hạn {formatDateTime(request.expires_at)}</p>
+            </div>
+            <Button
+              variant="secondary"
+              disabled={approvalMutation.isPending}
+              onClick={() => approvalMutation.mutate(request.request_id)}
+            >
+              Phê duyệt
+            </Button>
+          </div>
+        ))}
+      </section>
 
       <form
         onSubmit={handleSubmit}
