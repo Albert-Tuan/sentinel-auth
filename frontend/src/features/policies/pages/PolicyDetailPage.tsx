@@ -34,7 +34,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 
 import { Badge } from '@/shared/components/Badge'
 import { Button } from '@/shared/components/Button'
@@ -55,7 +55,6 @@ import { PolicyEditor } from '@/features/policies/components/PolicyEditor'
 
 export function PolicyDetailPage() {
   const { policyId = '' } = useParams<{ policyId: string }>()
-  const [searchParams] = useSearchParams()
   const queryClient = useQueryClient()
 
   const policyQuery = useQuery({
@@ -97,8 +96,32 @@ export function PolicyDetailPage() {
   }
 
   const policy = policyQuery.data
+  /**
+   * A policy that has EVER been active is frozen.
+   *
+   * Its rules are referenced by the risk assessments it produced, so
+   * changing them would rewrite history.  The backend refuses the write
+   * with 409 "Policy is immutable", and the screen must not offer a write
+   * the server would refuse.
+   *
+   * The `?edit=1` parameter does NOT unfreeze it: the parameter is a
+   * deep-link into the editor for a DRAFT, not an override of the
+   * immutability rule.  Honouring it for a frozen policy would
+   * contradict the banner the same screen shows.
+   */
   const frozen = policy.is_active || policy.activated_at !== null
-  const wantsEdit = searchParams.get('edit') === '1'
+  const editable = !frozen
+
+  /**
+   * The activation is offered only for a policy that has NEVER been
+   * active.
+   *
+   * Re-activating a policy that was activated in the past would put a
+   * frozen policy back into service behind the operator's back, and the
+   * frozen banner would still be on screen.  The operator has to create a
+   * new version instead — that is the documented flow.
+   */
+  const activatable = !policy.is_active && policy.activated_at === null
 
   return (
     <div className="flex flex-col gap-4">
@@ -142,10 +165,16 @@ export function PolicyDetailPage() {
       )}
 
       <div className="flex flex-wrap items-center gap-3 border border-border bg-surface-raised p-4">
-        {!policy.is_active && (
+        {activatable && (
           <Button onClick={() => setActivateOpen(true)}>
             Kích hoạt chính sách
           </Button>
+        )}
+        {!activatable && !policy.is_active && (
+          <span className="text-xs text-degraded">
+            Chính sách này đã từng được kích hoạt nên không thể kích hoạt lại.
+            Hãy tạo một phiên bản mới.
+          </span>
         )}
         <Link to={PATHS.policies}>
           <Button variant="secondary">Về danh sách</Button>
@@ -183,7 +212,7 @@ export function PolicyDetailPage() {
       <PolicyEditor
         key={policy.id}
         policy={policy}
-        readOnly={frozen && !wantsEdit}
+        readOnly={!editable}
       />
     </div>
   )

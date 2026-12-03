@@ -26,11 +26,10 @@
  */
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Badge } from '@/shared/components/Badge'
 import { Button } from '@/shared/components/Button'
-import { ErrorState } from '@/shared/components/ErrorState'
 
 import { updatePolicy } from '@/lib/api/policies.api'
 import { toApiError } from '@/lib/errors'
@@ -134,6 +133,55 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
   )
   const [high, setHigh] = useState(String(policy.config?.thresholds?.high ?? 0.75))
 
+  /**
+   * The concurrency token the NEXT save will carry.
+   *
+   * It is held in state rather than read from `policy.updated_at` at the
+   * moment of the click, because the server bumps `updated_at` on every
+   * write.  Reading it from the prop would send the PRE-save value on the
+   * second save and the server would answer 409 "Policy was modified by
+   * someone else" — a conflict with nobody.  The value stays the raw
+   * STRING the server returned; a `Date` round-trip would lose the
+   * microsecond precision the backend compares with.
+   */
+  const [expectedUpdatedAt, setExpectedUpdatedAt] = useState(policy.updated_at)
+
+  /**
+   * The server's answer to the last successful save.
+   *
+   * The operator has to be told that the write happened: without this the
+   * screen looks exactly as it did before the click, and the only way to
+   * find out whether the draft was stored is to reload the page.
+   */
+  const [savedAt, setSavedAt] = useState<string | null>(null)
+
+  /**
+   * The draft is re-seeded when the server's copy of the policy changes.
+   *
+   * The editor keeps its own copy of the draft, so after a save the cache
+   * is invalidated and the detail is re-read — and the draft has to follow
+   * it, or the screen would keep showing the pre-save values while the
+   * server holds something else.  The ref remembers the `updated_at` the
+   * draft was seeded from, so the re-seed happens once per server change
+   * and not on every render.
+   */
+  const seededFrom = useRef(policy.updated_at)
+
+  useEffect(() => {
+    if (seededFrom.current === policy.updated_at) return
+    seededFrom.current = policy.updated_at
+
+    setName(policy.name ?? '')
+    setDescription(policy.description ?? '')
+    setRules(policy.rules.map(toDraftRule))
+    setRuleWeight(String(policy.config?.weights?.rule ?? 0.4))
+    setMlWeight(String(policy.config?.weights?.ml ?? 0.6))
+    setLow(String(policy.config?.thresholds?.low ?? 0.25))
+    setMedium(String(policy.config?.thresholds?.medium ?? 0.5))
+    setHigh(String(policy.config?.thresholds?.high ?? 0.75))
+    setExpectedUpdatedAt(policy.updated_at)
+  }, [policy])
+
   const saveMutation = useMutation({
     mutationFn: () => {
       const parsedRules = rules.map(fromDraftRule)
@@ -156,10 +204,16 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
           },
         },
         // The optimistic-concurrency token: the raw string, unmodified.
-        expected_updated_at: policy.updated_at,
+        expected_updated_at: expectedUpdatedAt,
       })
     },
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      // The server's answer is authoritative: it carries the NEW
+      // `updated_at` and the values it actually stored.
+      setExpectedUpdatedAt(saved.updated_at)
+      setSavedAt(new Date().toLocaleTimeString('vi-VN'))
+      // The cache is invalidated so the detail is re-read; the effect
+      // above re-seeds the draft from it.
       await queryClient.invalidateQueries({ queryKey: ['policies'] })
     },
   })
@@ -381,30 +435,71 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
 
       {/* --- Save --------------------------------------------------------- */}
       {!readOnly && (
-        <div className="sticky bottom-4 z-30 flex flex-wrap items-center justify-between gap-4 border border-border bg-surface-raised p-4">
-          <div className="flex flex-col">
-            <span className="label-ops text-text-muted">Trạng thái phát hành</span>
-            <span className="telemetry text-xs text-warning">
-              BẢN NHÁP — CHƯA KÍCH HOẠT
-            </span>
+        <div className="sticky bottom-4 z-30 flex flex-col gap-3 border border-border bg-surface-raised p-4">
+          {saveMutation.isSuccess && savedAt && (
+            <p
+              role="status"
+              className="border border-l-4 border-border border-l-success bg-surface-sunken p-2 text-sm text-text"
+            >
+              Đã lưu thay đổi lúc {savedAt}. Chính sách vẫn là BẢN NHÁP —
+              chưa áp dụng cho các lần đăng nhập mới.
+            </p>
+          )}
+
+          {saveMutation.isError && <SaveFailure error={saveMutation.error} />}
+
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-col">
+              <span className="label-ops text-text-muted">Trạng thái phát hành</span>
+              <span className="telemetry text-xs text-warning">
+                BẢN NHÁP — CHƯA KÍCH HOẠT
+              </span>
+            </div>
+            <Button
+              onClick={() => saveMutation.mutate()}
+              loading={saveMutation.isPending}
+              disabled={hasProblems || rules.length === 0}
+            >
+              Lưu thay đổi
+            </Button>
           </div>
-          <Button
-            onClick={() => saveMutation.mutate()}
-            loading={saveMutation.isPending}
-            disabled={hasProblems || rules.length === 0}
-          >
-            Lưu thay đổi
-          </Button>
         </div>
       )}
-
-      {saveMutation.isError && (
-        <ErrorState
-          title="Không thể lưu chính sách"
-          message={toApiError(saveMutation.error).userMessage}
-        />
-      )}
     </section>
+  )
+}
+
+/**
+ * The failure of a save, rendered INSIDE the save bar.
+ *
+ * The failure used to be rendered after the whole editor, far below the
+ * sticky bar — so the operator clicked "Lưu thay đổi" and the screen next
+ * to the button did not change at all.  The message is next to the button
+ * now, because that is where the operator is looking.
+ *
+ * The backend answers a policy write with a STRUCTURED detail:
+ * `{ "message": ..., "problems": [...] }`.  The problems are the
+ * actionable part — "create a new version instead", "re-read the policy
+ * and retry" — and they are shown as a list under the message.
+ */
+function SaveFailure({ error }: { error: unknown }) {
+  const apiError = toApiError(error)
+
+  return (
+    <div
+      role="alert"
+      className="border border-l-4 border-border border-l-danger bg-surface-sunken p-3 text-sm text-text"
+    >
+      <p className="heading-ops text-danger">Không thể lưu chính sách</p>
+      <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
+      {apiError.problems.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-1 text-xs text-text-muted">
+          {apiError.problems.map((problem) => (
+            <li key={problem}>• {problem}</li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }
 
