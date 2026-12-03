@@ -388,8 +388,7 @@ test.describe('BUG-03 — the policy editor persists, syncs and freezes', () => 
       )
       expect(alert).not.toBeNull()
       expect(alert!.policy_id).toBe(policyId)
-      expect(alert!.risk_level).toBeTruthy()
-    } finally {
+      expect(alert!.risk_level).toBeTruthy()    } finally {
       await context.close()
     }
   })
@@ -415,7 +414,7 @@ async function waitForAlert(
   token: string,
   before: number,
   policyId: string,
-): Promise<{ policy_id: string; risk_level: string } | null> {
+): Promise<{ policy_id: string | null; risk_level: string } | null> {
   const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
     const response = await api.request('/alerts?limit=100', { token })
