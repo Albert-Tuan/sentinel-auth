@@ -102,8 +102,8 @@ Cộng ma trận target có nhiều role.
 
 | | Báo cáo cũ | Nguyên nhân gốc | Sau khi xác định |
 |---|---|---|---|
-| Backend | 1120 passed, 1 failed, 89 skipped | `RUN_LOGIN_EVENT_DELIVERY=0` bị nhiễm từ `.ci/hotfix/hotfix.env` vào shell của phiên trước; biến môi trường bị `set -a` export rồi đọc lại bởi mọi con trình | **1624 passed, 0 failed, 0 skipped** |
-| Frontend | 260 passed, 17 failed | Host Node **v24.22.1**: undici global `Request` kiểm tra `AbortSignal` theo Node global realm, không theo jsdom realm → React Router v7 navigation lỗi. CI dùng Node **22** | **288 passed, 0 failed** dưới Node 22 (`/usr/bin/node`) |
+| Backend | 1120 passed, 1 failed, 89 skipped | `RUN_LOGIN_EVENT_DELIVERY=0` bị nhiễm từ `.ci/hotfix/hotfix.env` vào shell của phiên trước; biến môi trường bị `set -a` export rồi đọc lại bởi mọi con trình | **1631 passed, 0 failed, 0 skipped** |
+| Frontend | 260 passed, 17 failed | Host Node **v24.22.1**: undici global `Request` kiểm tra `AbortSignal` theo Node global realm, không theo jsdom realm → React Router v7 navigation lỗi. CI dùng Node **22** | **293 passed, 0 failed** dưới Node 22 (`/usr/bin/node`) |
 | Chromium | 26 passed | — | **27 passed** (thêm E2E-11) |
 
 ### Về `test_login_event_retry_reuses_event_id`
@@ -488,11 +488,11 @@ Python 3.11 và 3.12.
 
 | Bước | Lệnh | Kết quả |
 |---|---|---|
-| Backend | `scripts/ci_verify_tests.py` (zero failure **AND** zero skip) | **1624 passed, 0 failed, 0 skipped** |
+| Backend | `scripts/ci_verify_tests.py` (zero failure **AND** zero skip) | **1631 passed, 0 failed, 0 skipped** |
 | Backend | `scripts/m10_http_smoke.py` | **79 passed, 0 failed** |
 | Frontend | `tsc -b --force` | PASS |
 | Frontend | `npm run lint` | PASS |
-| Frontend | `npm run test` | **288 passed, 0 failed** (20 files) |
+| Frontend | `npm run test` | **293 passed, 0 failed** (20 files) |
 | Frontend | `npm run build` | PASS |
 | Frontend integration | `npm run test:integration` | **50 passed, 0 failed** (3 files) |
 | Browser E2E | Playwright Chromium, real stack | **27 passed, 0 failed** |
@@ -500,40 +500,48 @@ Python 3.11 và 3.12.
 Phép cộng cho **một** backend matrix:
 
 ```
-1624 (pytest) + 79 (M10 smoke) + 288 (vitest) + 50 (integration) + 27 (E2E)
-= 2068 test case
+1631 (pytest) + 79 (M10 smoke) + 293 (vitest) + 50 (integration) + 27 (E2E)
+= 2080 test case
 ```
 
-**Tổng: 2068 test case cho một backend matrix, 0 failed, 0 skipped.**
+**Tổng: 2080 test case cho một backend matrix, 0 failed, 0 skipped.**
+
+> Số liệu lấy từ log của run `47173784312` (xem mục 12):
+> `[ci-verify] collected=1631 passed=1631 failed=0 skipped=0 error=0 xfailed=0`,
+> `Tests 293 passed (293)`, `50 passed`, `27 passed`, `79 passed`.
+> Run trước (`47167531578`) là `1624` + `288` = `2068`; release candidate này thêm
+> **7** test evidence CRITICAL và **5** test draft preservation, nên `2080` là con số
+> đúng của ứng viên này.
 
 ### 6.2. Phân biệt SỐ TEST CASE và SỐ LƯỢT CHẠY (test RUN)
 
-`2068` là **số test case** của **một** backend matrix (Python 3.11 **hoặc** 3.12).
+`2080` là **số test case** của **một** backend matrix (Python 3.11 **hoặc** 3.12).
 
 CI chạy **hai** backend matrix — Python 3.11 và Python 3.12 — mỗi matrix là một lần
 chạy **độc lập** của **cùng bộ** test case đó. Vì vậy:
 
 | | Số test case | Số lượt chạy (test run) |
 |---|---|---|
-| Backend pytest | 1624 | 1624 × 2 (py3.11 + py3.12) = **3248** |
+| Backend pytest | 1631 | 1631 × 2 (py3.11 + py3.12) = **3262** |
 | Backend M10 smoke | 79 | 79 × 2 = **158** |
-| Frontend vitest | 288 | **288** (một lần) |
+| Frontend vitest | 293 | **293** (một lần) |
 | Frontend integration | 50 | **50** (một lần) |
 | Browser E2E | 27 | **27** (một lần) |
-| **Tổng** | **2068** | **3771** lượt chạy |
+| **Tổng** | **2080** | **3790** lượt chạy |
 
-Nói rõ để không nhầm: **2068 là số test case** (đây là con số nên báo cáo cho release
-candidate). **3771 là số lượt chạy** qua cả hai phiên bản Python. Con số cũ **2058**
-trong báo cáo trước là **sai** — nó thiếu đúng 10 test (bản sửa bổ sung 7 test evidence
-CRITICAL, 5 test draft preservation, và các điểm khác đã cân bằng ở các commit trước).
+Nói rõ để không nhầm: **2080 là số test case** (đây là con số nên báo cáo cho release
+candidate). **3790 là số lượt chạy** qua cả hai phiên bản Python. Con số cũ **2058**
+trong báo cáo trước là **sai** — nó thiếu 22 test so với release candidate này
+(7 test evidence CRITICAL, 5 test draft preservation, và các điểm khác đã cân bằng ở
+các commit trước).
 
 ### 6.3. Ma trận CI (5 job)
 
 | Job | Python / Node | Kết quả |
 |---|---|---|
-| `Test & Smoke (py3.11)` | 3.11 | 1624 + 79 → PASS, 0 failed, 0 skipped |
-| `Test & Smoke (py3.12)` | 3.12 | 1624 + 79 → PASS, 0 failed, 0 skipped |
-| `Frontend (unit & build)` | Node 22 | 288 → PASS + tsc + lint + build OK |
+| `Test & Smoke (py3.11)` | 3.11 | 1631 + 79 → PASS, 0 failed, 0 skipped |
+| `Test & Smoke (py3.12)` | 3.12 | 1631 + 79 → PASS, 0 failed, 0 skipped |
+| `Frontend (unit & build)` | Node 22 | 293 → PASS + tsc + lint + build OK |
 | `Frontend (real HTTP integration)` | Node 22 | 50 → PASS |
 | `Browser E2E (real Chromium)` | Node 22 | 27 → PASS |
 
@@ -740,7 +748,7 @@ Hai script verification một-lần (`scripts/hotfix_stack.sh`,
 | 1 | Policy Editor — bảo toàn bản nháp | `isDirty`, giữ draft + token cũ khi refetch, banner phiên bản mới, nút tải lại, đồng bộ từ response của own save, indicator "chưa lưu" thay success, cảnh báo trước Activate |
 | 2 | Safety — loại script một-lần khỏi release | `hotfix_stack.sh` + `bug02_verification.py` đã `git rm`; evidence lưu ngoài repo; regression test chính thức giữ nguyên |
 | 3 | Evidence CRITICAL | `tests/test_critical_enforcement_evidence.py` — 7 test: user/event correlation, audit row mới vs lịch sử, session thực sự bị revoke, HIGH không revoke, HIGH sau MFA không revoke phiên mới |
-| 4 | Report correction | Số test 2068 (một backend matrix) + phân biệt 3771 lượt chạy; last-admin guard đúng implementation; ngữ nghĩa lock (request kế tiếp/F5); ngữ nghĩa MFA verdict; ranh giới ML V2 và `check_active_policy()` |
+| 4 | Report correction | Số test 2080 (một backend matrix) + phân biệt 3790 lượt chạy; last-admin guard đúng implementation; ngữ nghĩa lock (request kế tiếp/F5); ngữ nghĩa MFA verdict; ranh giới ML V2 và `check_active_policy()` |
 
 ### 12.2. Ranh giới của release candidate
 
