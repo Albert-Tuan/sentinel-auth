@@ -22,8 +22,19 @@ import { dirname, resolve } from 'node:path'
 /** The repository root. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
-/** The manifest path. */
-export const MANIFEST_PATH = resolve(REPO_ROOT, '.ci', 'demo', 'fixture-manifest.json')
+/**
+ * The manifest path.
+ *
+ * The path can be overridden with `E2E_MANIFEST_PATH`, because a run
+ * against a DISPOSABLE stack must not read — or overwrite — the manifest
+ * of the owner's own demo stack.  The two stacks use the same seed
+ * script, so they produce the same shape; only the location differs.
+ */
+export const MANIFEST_PATH = resolve(
+  REPO_ROOT,
+  process.env.E2E_MANIFEST_PATH?.trim() ||
+    resolve(REPO_ROOT, '.ci', 'demo', 'fixture-manifest.json'),
+)
 
 /** One seeded alert. */
 export interface SeededAlert {

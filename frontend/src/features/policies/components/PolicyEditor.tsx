@@ -26,13 +26,13 @@
  */
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Badge } from '@/shared/components/Badge'
 import { Button } from '@/shared/components/Button'
-import { ErrorState } from '@/shared/components/ErrorState'
 
 import { updatePolicy } from '@/lib/api/policies.api'
+import { formatDateTime } from '@/lib/datetime'
 import { toApiError } from '@/lib/errors'
 import type { PolicyDetail, PolicyRule } from '@/types/api'
 
@@ -50,6 +50,15 @@ export interface PolicyEditorProps {
   policy: PolicyDetail
   /** The editor renders but does not submit. */
   readOnly?: boolean
+  /**
+   * Reports whether the draft differs from the server's copy.
+   *
+   * The screen that owns the ACTIVATION needs it: activation puts the
+   * STORED policy into service, so an unsaved draft would silently not
+   * be part of the activated version.  The parent uses this to warn
+   * before the activation.
+   */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 /**
@@ -114,7 +123,82 @@ function fromDraftRule(draft: DraftRule): PolicyRule | null {
   }
 }
 
-export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
+/**
+ * The whole editable surface of the policy, as one comparable value.
+ *
+ * The draft is compared against a SNAPSHOT rather than against the
+ * `policy` prop: after a background refetch the prop holds the SERVER's
+ * newer copy, and comparing the draft with it would report "dirty" even
+ * when the operator never touched anything.  The snapshot is the copy
+ * the draft was seeded from, so "dirty" always means "differs from the
+ * version the draft was based on".
+ */
+interface DraftSnapshot {
+  name: string
+  description: string
+  ruleWeight: string
+  mlWeight: string
+  low: string
+  medium: string
+  high: string
+  rules: DraftRule[]
+}
+
+/**
+ * The snapshot of a policy as the server holds it.
+ */
+function snapshotOf(policy: PolicyDetail): DraftSnapshot {
+  return {
+    name: policy.name ?? '',
+    description: policy.description ?? '',
+    ruleWeight: String(policy.config?.weights?.rule ?? 0.4),
+    mlWeight: String(policy.config?.weights?.ml ?? 0.6),
+    low: String(policy.config?.thresholds?.low ?? 0.25),
+    medium: String(policy.config?.thresholds?.medium ?? 0.5),
+    high: String(policy.config?.thresholds?.high ?? 0.75),
+    rules: policy.rules.map(toDraftRule),
+  }
+}
+
+/**
+ * Whether two snapshots hold the same content.
+ *
+ * The rule KEY is deliberately ignored: it is a rendering identity that
+ * changes when a rule is added or removed, not a part of the content.
+ */
+function snapshotsEqual(a: DraftSnapshot, b: DraftSnapshot): boolean {
+  if (
+    a.name !== b.name ||
+    a.description !== b.description ||
+    a.ruleWeight !== b.ruleWeight ||
+    a.mlWeight !== b.mlWeight ||
+    a.low !== b.low ||
+    a.medium !== b.medium ||
+    a.high !== b.high
+  ) {
+    return false
+  }
+  if (a.rules.length !== b.rules.length) return false
+
+  return a.rules.every((rule, index) => {
+    const other = b.rules[index]
+    return (
+      rule.name === other.name &&
+      rule.field === other.field &&
+      rule.operator === other.operator &&
+      rule.value === other.value &&
+      rule.weight === other.weight &&
+      rule.score === other.score &&
+      rule.enabled === other.enabled
+    )
+  })
+}
+
+export function PolicyEditor({
+  policy,
+  readOnly = false,
+  onDirtyChange,
+}: PolicyEditorProps) {
   const queryClient = useQueryClient()
 
   const [name, setName] = useState(policy.name ?? '')
@@ -133,6 +217,158 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
     String(policy.config?.thresholds?.medium ?? 0.5),
   )
   const [high, setHigh] = useState(String(policy.config?.thresholds?.high ?? 0.75))
+
+  /**
+   * The copy the draft was seeded from.
+   *
+   * It is the yardstick of "dirty": the draft differs from THIS, not
+   * from whatever the server currently holds.
+   */
+  const [base, setBase] = useState<DraftSnapshot>(() => snapshotOf(policy))
+
+  /**
+   * The concurrency token the NEXT save will carry.
+   *
+   * It is held in state rather than read from `policy.updated_at` at the
+   * moment of the click, because the server bumps `updated_at` on every
+   * write.  Reading it from the prop would send the PRE-save value on the
+   * second save and the server would answer 409 "Policy was modified by
+   * someone else" — a conflict with nobody.  The value stays the raw
+   * STRING the server returned; a `Date` round-trip would lose the
+   * microsecond precision the backend compares with.
+   */
+  const [expectedUpdatedAt, setExpectedUpdatedAt] = useState(policy.updated_at)
+
+  /**
+   * The server's answer to the last successful save.
+   *
+   * The operator has to be told that the write happened: without this the
+   * screen looks exactly as it did before the click, and the only way to
+   * find out whether the draft was stored is to reload the page.
+   */
+  const [savedAt, setSavedAt] = useState<string | null>(null)
+
+  /**
+   * The `updated_at` of a server version that arrived while the draft
+   * held unsaved changes.
+   *
+   * It is `null` while there is nothing to report.  When it is set, the
+   * DRAFT is still the operator's own — it is not overwritten — and the
+   * banner offers the explicit reload.
+   */
+  const [newerServerVersion, setNewerServerVersion] = useState<string | null>(
+    null,
+  )
+
+  /**
+   * The draft is re-seeded when the server's copy of the policy changes.
+   *
+   * The editor keeps its own copy of the draft, so after a save the cache
+   * is invalidated and the detail is re-read — and the draft has to follow
+   * it, or the screen would keep showing the pre-save values while the
+   * server holds something else.  The ref remembers the `updated_at` the
+   * draft was seeded from, so the re-seed happens once per server change
+   * and not on every render.
+   */
+  const seededFrom = useRef(policy.updated_at)
+
+  /** The draft as it stands now, compared against the yardstick. */
+  const currentSnapshot = useMemo<DraftSnapshot>(
+    () => ({ name, description, ruleWeight, mlWeight, low, medium, high, rules }),
+    [name, description, ruleWeight, mlWeight, low, medium, high, rules],
+  )
+
+  /** Whether the draft differs from the copy it was seeded from. */
+  const isDirty = !snapshotsEqual(currentSnapshot, base)
+
+  /**
+   * The dirty flag as the re-seed effect sees it.
+   *
+   * The effect must not depend on `isDirty` itself: including it would
+   * re-run the effect on every keystroke, and a keystroke does not
+   * change the server's copy.  The ref is kept up to date by the effect
+   * BELOW, which is declared first and therefore runs first.
+   */
+  const dirtyRef = useRef(isDirty)
+
+  useEffect(() => {
+    dirtyRef.current = isDirty
+  }, [isDirty])
+
+  /** Tell the screen whether the draft holds unsaved changes. */
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+  }, [isDirty, onDirtyChange])
+
+  /**
+   * Copy the server's policy into the form.
+   *
+   * Both the DRAFT and its yardstick move together, so the copy is not
+   * "dirty" afterwards — the form now holds exactly what the server
+   * holds.
+   */
+  function applyPolicyToDraft(next: PolicyDetail) {
+    setName(next.name ?? '')
+    setDescription(next.description ?? '')
+    setRules(next.rules.map(toDraftRule))
+    setRuleWeight(String(next.config?.weights?.rule ?? 0.4))
+    setMlWeight(String(next.config?.weights?.ml ?? 0.6))
+    setLow(String(next.config?.thresholds?.low ?? 0.25))
+    setMedium(String(next.config?.thresholds?.medium ?? 0.5))
+    setHigh(String(next.config?.thresholds?.high ?? 0.75))
+    setBase(snapshotOf(next))
+  }
+
+  useEffect(() => {
+    if (seededFrom.current === policy.updated_at) return
+    seededFrom.current = policy.updated_at
+
+    /**
+     * The operator has unsaved changes.
+     *
+     * The draft is NOT overwritten — the operator typed it and it is
+     * still theirs.  The concurrency token is NOT advanced either: the
+     * draft is based on the version the operator read, and the next save
+     * must carry THAT token, so the backend's optimistic concurrency
+     * decides whether the write is allowed.  Advancing the token here
+     * would make a stale draft overwrite somebody else's change without
+     * the backend ever noticing.
+     *
+     * The only thing that changes is the REPORT: a newer version exists
+     * on the server, and the operator is told so and offered the
+     * explicit reload.
+     */
+    if (dirtyRef.current) {
+      // A version that matches the token we hold is the one we already
+      // know about — our own save, re-read from the server.  It is not a
+      // conflict, so no banner is raised.
+      if (policy.updated_at !== expectedUpdatedAt) {
+        setNewerServerVersion(policy.updated_at)
+      }
+      return
+    }
+
+    // The draft is clean: the server's copy may be adopted wholesale.
+    applyPolicyToDraft(policy)
+    setExpectedUpdatedAt(policy.updated_at)
+    setNewerServerVersion(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [policy])
+
+  /**
+   * The operator's own reload: take the server's version and discard the
+   * draft.
+   *
+   * This is the ONLY way the draft is replaced by the server's copy
+   * while unsaved changes exist, and it is always an explicit action by
+   * the operator.
+   */
+  function reloadFromServer() {
+    applyPolicyToDraft(policy)
+    setExpectedUpdatedAt(policy.updated_at)
+    setNewerServerVersion(null)
+    setSavedAt(null)
+  }
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -156,10 +392,20 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
           },
         },
         // The optimistic-concurrency token: the raw string, unmodified.
-        expected_updated_at: policy.updated_at,
+        expected_updated_at: expectedUpdatedAt,
       })
     },
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      // The server's answer is authoritative: it carries the NEW
+      // `updated_at` and the values it actually stored.  The draft is
+      // synchronised from THAT answer — not from a later re-read — so
+      // the form shows exactly what the server holds.
+      setExpectedUpdatedAt(saved.updated_at)
+      applyPolicyToDraft(saved)
+      setSavedAt(new Date().toLocaleTimeString('vi-VN'))
+      setNewerServerVersion(null)
+      // The cache is invalidated so the detail is re-read; the effect
+      // above re-seeds the draft from it.
       await queryClient.invalidateQueries({ queryKey: ['policies'] })
     },
   })
@@ -381,30 +627,115 @@ export function PolicyEditor({ policy, readOnly = false }: PolicyEditorProps) {
 
       {/* --- Save --------------------------------------------------------- */}
       {!readOnly && (
-        <div className="sticky bottom-4 z-30 flex flex-wrap items-center justify-between gap-4 border border-border bg-surface-raised p-4">
-          <div className="flex flex-col">
-            <span className="label-ops text-text-muted">Trạng thái phát hành</span>
-            <span className="telemetry text-xs text-warning">
-              BẢN NHÁP — CHƯA KÍCH HOẠT
-            </span>
+        <div className="sticky bottom-4 z-30 flex flex-col gap-3 border border-border bg-surface-raised p-4">
+          {/*
+           * A newer version exists on the server.
+           *
+           * The DRAFT is untouched — the operator's typing is still on
+           * screen.  The banner only reports the situation and offers the
+           * explicit reload; it never discards work on its own.
+           */}
+          {newerServerVersion && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 border border-l-4 border-border border-l-warning bg-surface-sunken p-2 text-sm text-text"
+            >
+              <span>
+                Máy chủ có phiên bản mới hơn ({formatDateTime(
+                  newerServerVersion,
+                )}
+                ). Bản nháp của bạn vẫn được giữ nguyên — hãy lưu để
+                ghi đè, hoặc tải lại bản máy chủ.
+              </span>
+              <Button variant="secondary" onClick={reloadFromServer}>
+                Tải lại từ máy chủ
+              </Button>
+            </div>
+          )}
+
+          {/*
+           * The state of the draft.
+           *
+           * After a successful save the confirmation is shown.  As soon
+           * as the operator edits anything again, the confirmation is
+           * REPLACED by the "unsaved changes" indicator — a stale
+           * "saved" message next to a dirty form would be a lie.
+           */}
+          {isDirty ? (
+            <p
+              role="status"
+              className="border border-l-4 border-border border-l-warning bg-surface-sunken p-2 text-sm text-text"
+            >
+              CÓ THAY ĐỔI CHƯA LƯU — bản nháp trên màn hình chưa được ghi
+              vào máy chủ.
+            </p>
+          ) : (
+            saveMutation.isSuccess &&
+            savedAt && (
+              <p
+                role="status"
+                className="border border-l-4 border-border border-l-success bg-surface-sunken p-2 text-sm text-text"
+              >
+                Đã lưu thay đổi lúc {savedAt}. Chính sách vẫn là BẢN NHÁP —
+                chưa áp dụng cho các lần đăng nhập mới.
+              </p>
+            )
+          )}
+
+          {saveMutation.isError && <SaveFailure error={saveMutation.error} />}
+
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-col">
+              <span className="label-ops text-text-muted">Trạng thái phát hành</span>
+              <span className="telemetry text-xs text-warning">
+                BẢN NHÁP — CHƯA KÍCH HOẠT
+              </span>
+            </div>
+            <Button
+              onClick={() => saveMutation.mutate()}
+              loading={saveMutation.isPending}
+              disabled={hasProblems || rules.length === 0}
+            >
+              Lưu thay đổi
+            </Button>
           </div>
-          <Button
-            onClick={() => saveMutation.mutate()}
-            loading={saveMutation.isPending}
-            disabled={hasProblems || rules.length === 0}
-          >
-            Lưu thay đổi
-          </Button>
         </div>
       )}
-
-      {saveMutation.isError && (
-        <ErrorState
-          title="Không thể lưu chính sách"
-          message={toApiError(saveMutation.error).userMessage}
-        />
-      )}
     </section>
+  )
+}
+
+/**
+ * The failure of a save, rendered INSIDE the save bar.
+ *
+ * The failure used to be rendered after the whole editor, far below the
+ * sticky bar — so the operator clicked "Lưu thay đổi" and the screen next
+ * to the button did not change at all.  The message is next to the button
+ * now, because that is where the operator is looking.
+ *
+ * The backend answers a policy write with a STRUCTURED detail:
+ * `{ "message": ..., "problems": [...] }`.  The problems are the
+ * actionable part — "create a new version instead", "re-read the policy
+ * and retry" — and they are shown as a list under the message.
+ */
+function SaveFailure({ error }: { error: unknown }) {
+  const apiError = toApiError(error)
+
+  return (
+    <div
+      role="alert"
+      className="border border-l-4 border-border border-l-danger bg-surface-sunken p-3 text-sm text-text"
+    >
+      <p className="heading-ops text-danger">Không thể lưu chính sách</p>
+      <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
+      {apiError.problems.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-1 text-xs text-text-muted">
+          {apiError.problems.map((problem) => (
+            <li key={problem}>• {problem}</li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }
 

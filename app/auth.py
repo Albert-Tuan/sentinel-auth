@@ -821,6 +821,14 @@ async def mfa_verify(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    # A challenge that was issued BEFORE the account was locked must not
+    # be able to mint a session afterwards.  The lock revokes the live
+    # sessions, but a pending MFA transaction is not a session yet — so
+    # this check is what stops a lock from being bypassed through the
+    # handshake.
+    if user.status != "active":
+        raise HTTPException(status_code=401, detail="Account is not active")
+
     notification = (
         db.query(MfaNotification)
         .filter(MfaNotification.id == mfa_txn.notification_id)
@@ -932,6 +940,7 @@ async def refresh_token(
     Refresh access token using refresh token.
 
     - Verifies refresh token hash exists and is not revoked
+    - Refuses to refresh a session whose ACCOUNT has been locked
     - Optionally rotates refresh token
     - Issues new access token
     """
@@ -947,6 +956,18 @@ async def refresh_token(
 
     if as_utc(session.expires_at) <= utc_now():
         raise HTTPException(status_code=401, detail="Session expired")
+
+    # The account must still be usable.
+    #
+    # The lock revokes the sessions, so the lookup above normally already
+    # rejects a locked account.  This check is the belt to that braces:
+    # it states the INVARIANT explicitly, so a lock can never be bypassed
+    # by a path that issues a session without revoking the old ones.
+    user = db.query(User).filter(User.id == session.user_id).first()
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+    if user.status != "active":
+        raise HTTPException(status_code=401, detail="Account is not active")
 
     # Generate new access token
     new_access_token = secrets.token_urlsafe(32)

@@ -68,6 +68,20 @@ def _roles(db, user_id) -> list[str]:
     return [row[0] for row in db.query(UserRole.role_id).filter(UserRole.user_id == user_id).all()]
 
 
+def _user_has_role(db, user_id, role_id: str) -> bool:
+    """True when the user holds the role.
+
+    The last-active-admin guard is driven by the roles the TARGET holds,
+    never by the role id the caller happened to pass in.
+    """
+    return (
+        db.query(UserRole.id)
+        .filter(UserRole.user_id == user_id, UserRole.role_id == role_id)
+        .first()
+        is not None
+    )
+
+
 def _user_item(db, user: User) -> UserItem:
     return UserItem(
         id=user.id,
@@ -94,7 +108,31 @@ def _revoke_sessions(db, user_id) -> int:
 
 
 def _guard_last_active_admin(db, target: User, role_id: str) -> None:
-    if role_id != "SECURITY_ADMIN" or target.status != "active":
+    """Refuse an operation that would remove the last active admin.
+
+    The guard fires ONLY when the target really holds ``role_id`` AND the
+    operation would actually cost the deployment an active admin:
+
+    * the role id is not ``SECURITY_ADMIN`` — the guard does not apply;
+    * the target does not hold the role — the operation cannot possibly
+      remove an admin, so the guard must stay silent.  This is the check
+      the hotfix adds: the guard used to trust the role id the CALLER
+      passed, so ``lock_user`` — which passed the literal
+      ``"SECURITY_ADMIN"`` for EVERY target — blocked the lock of an
+      ordinary ``USER`` with HTTP 409 "Cannot remove or lock the last
+      active SECURITY_ADMIN";
+    * the target is not active — an already locked/suspended admin is not
+      an active admin, so the operation removes nothing;
+    * another active admin exists — the operation leaves at least one.
+
+    The guard is not weakened: it still refuses to lock or to strip the
+    role from the last remaining active ``SECURITY_ADMIN``.
+    """
+    if role_id != "SECURITY_ADMIN":
+        return
+    if not _user_has_role(db, target.id, "SECURITY_ADMIN"):
+        return
+    if target.status != "active":
         return
     count = (
         db.query(User.id)

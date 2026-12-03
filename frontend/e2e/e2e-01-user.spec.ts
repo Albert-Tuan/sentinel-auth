@@ -32,7 +32,7 @@
  */
 
 import { expect, test } from './support/fixtures'
-import { loginAndWait, logoutVia, submitLogin, completeMfaIfRequired } from './support/login'
+import { loginAndWait, logoutVia, passwordOf, submitLogin, completeMfaIfRequired } from './support/login'
 import { navigateTo, openDirect } from './support/navigation'
 import { otpOffset } from './support/otp'
 import { currentSessionId, revokeSessionThroughUi, sessionIds } from './support/sessions'
@@ -51,7 +51,7 @@ test.describe('E2E-01 — USER', () => {
     const secondContext = await page.context().browser()!.newContext()
     const secondPage = await secondContext.newPage()
     const secondOffset = otpOffset()
-    await submitLogin(secondPage, username, 'DemoPass!2026')
+    await submitLogin(secondPage, username, passwordOf('user'))
     await completeMfaIfRequired(secondPage, manifest, 'user', secondOffset)
     await expect(secondPage.getByText(username).first()).toBeVisible()
 
