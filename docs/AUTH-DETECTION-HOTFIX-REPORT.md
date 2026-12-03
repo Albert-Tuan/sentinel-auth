@@ -730,15 +730,38 @@ Hai script verification một-lần (`scripts/hotfix_stack.sh`,
 
 | | |
 |---|---|
-| **PR** | [#26 — AUTH-DETECTION-HOTFIX](https://github.com/) — target `dev` |
+| | |
+|---|---|
+| **PR** | [#26 — AUTH-DETECTION-HOTFIX](https://github.com/Albert-Tuan/sentinel-auth/pull/26) — target `dev` |
 | **Base commit (`dev`)** | `b7b013d` |
-| **Commit của release candidate** | `RELEASE_CANDIDATE_COMMIT` |
-| **Tree của release candidate** | `RELEASE_CANDIDATE_TREE` |
-| **GitHub Actions run ID** | `RELEASE_CANDIDATE_RUN` |
+| **Commit của release candidate (code)** | `0f7981003992f1c8b088bb2a3289c269e85b7abc` |
+| **Tree của release candidate** | `f37fe8e77f8a2eac8f0b9c23b5aa5bafe695aa7a` |
+| **GitHub Actions run ID (của commit trên)** | `47173784312` |
 | **Trạng thái CI** | 5/5 job PASS, 0 failed, 0 skipped |
+| **Số test case (một backend matrix)** | **2080** |
+| **Số lượt chạy (py3.11 + py3.12)** | **3790** |
 
-> Các ô trên được điền bằng SHA/tree/run thật **sau khi** commit và push. Con số ở
-> đầu file (commit `43e9044…`) là của commit trung gian và **không** phải release
+Run `47173784312` là run của **đúng** commit trên, đọc trực tiếp từ log:
+
+```
+[ci-verify] collected=1631 passed=1631 failed=0 skipped=0 error=0 xfailed=0
+Tests  293 passed (293)
+50 passed        (frontend integration)
+27 passed        (browser E2E, Chromium thật)
+79 passed        (M10 real-HTTP smoke)
+```
+
+Job của run: `Test & Smoke (py3.11)`, `Test & Smoke (py3.12)`,
+`Frontend (unit & build)`, `Frontend (real HTTP integration)`,
+`Browser E2E (real Chromium)` — 5/5 `success`, không job nào `skipped`, không job nào
+`failure`.
+
+> Commit cuối cùng của nhánh là một commit **chỉ sửa báo cáo này** (số liệu test của
+> chính release candidate). Nó không đổi một dòng code nào, nên cây của nó giống cây
+> của commit code ở trên, trừ file `docs/AUTH-DETECTION-HOTFIX-REPORT.md`. CI của nó
+> cũng phải xanh — xem GitHub Actions trên PR #26.
+>
+> Con số `43e9044…` ở đầu file là của commit trung gian và **không** phải release
 > candidate.
 
 ### 12.1. Nội dung release candidate này
