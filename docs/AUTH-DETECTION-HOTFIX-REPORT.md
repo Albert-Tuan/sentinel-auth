@@ -756,10 +756,11 @@ Job của run: `Test & Smoke (py3.11)`, `Test & Smoke (py3.12)`,
 `Browser E2E (real Chromium)` — 5/5 `success`, không job nào `skipped`, không job nào
 `failure`.
 
-> Commit cuối cùng của nhánh là một commit **chỉ sửa báo cáo này** (số liệu test của
-> chính release candidate). Nó không đổi một dòng code nào, nên cây của nó giống cây
-> của commit code ở trên, trừ file `docs/AUTH-DETECTION-HOTFIX-REPORT.md`. CI của nó
-> cũng phải xanh — xem GitHub Actions trên PR #26.
+> Nhánh `fix/admin-account-lock` có thêm **hai commit chỉ sửa báo cáo này** nằm trên
+> commit code ở trên (`31dd083`, `9e34ae2`). Chúng không đổi một dòng code nào và
+> không đổi hành vi nào; CI của chúng cũng xanh 5/5 — xem tab **Actions** trên PR #26.
+> Ứng viên phát hành là commit **code** ở dòng trên, vì đó là commit mà evidence
+> CRITICAL và các con số test trong báo cáo này được đo trên.
 >
 > Con số `43e9044…` ở đầu file là của commit trung gian và **không** phải release
 > candidate.
