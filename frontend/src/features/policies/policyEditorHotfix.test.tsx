@@ -43,10 +43,11 @@
  */
 
 import { beforeEach, describe, expect, it } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import MockAdapter from 'axios-mock-adapter'
 import { Route, Routes } from 'react-router-dom'
+import type { QueryClient } from '@tanstack/react-query'
 
 import { apiClient, __resetClientState } from '@/lib/api/client'
 import { __resetStore } from '@/lib/api/tokenStore'
@@ -58,13 +59,25 @@ import { PolicyDetailPage } from '@/features/policies/pages/PolicyDetailPage'
 const POLICY_ID = 'p000000-0000-0000-0000-000000000001'
 const UPDATED_AT = '2026-11-20T09:15:00.123456+00:00'
 const SAVED_AT = '2026-11-21T10:20:30.654321+00:00'
+/** A version that is NEWER than `SAVED_AT` — somebody else's write. */
+const NEWER_AT = '2026-11-22T08:00:00.111111+00:00'
 
 let mock: MockAdapter
+
+/**
+ * The query client of the last render.
+ *
+ * The background refetch is triggered through it, because that is how a
+ * real background sync arrives: the cache is invalidated and the detail
+ * is re-read.  The test needs a handle on it to simulate the refetch.
+ */
+let queryClient: QueryClient | null = null
 
 beforeEach(() => {
   __resetStore()
   __resetClientState()
   mock = new MockAdapter(apiClient)
+  queryClient = null
 })
 
 function makeDetail(overrides: Record<string, unknown> = {}) {
@@ -100,12 +113,30 @@ function makeDetail(overrides: Record<string, unknown> = {}) {
 }
 
 function renderDetail(initialEntry = `/policies/${POLICY_ID}`) {
-  return renderWithProviders(
+  const rendered = renderWithProviders(
     <Routes>
       <Route path="/policies/:policyId" element={<PolicyDetailPage />} />
     </Routes>,
     { initialEntries: [initialEntry] },
   )
+  queryClient = rendered.queryClient
+  return rendered
+}
+
+/**
+ * Simulate the background refetch that a cache invalidation triggers.
+ *
+ * The detail is re-read from the server and the query cache holds the
+ * NEWER version; the editor sees it as a `policy` prop with a different
+ * `updated_at`.
+ */
+async function backgroundRefetch(detail: Record<string, unknown>) {
+  mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, detail)
+  await act(async () => {
+    await queryClient?.invalidateQueries({
+      queryKey: ['policies', POLICY_ID],
+    })
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +293,11 @@ describe('B03-4 the draft follows the server', () => {
         makeDetail({
           // The server normalises the name.
           name: body.name ?? 'Phát hiện đăng nhập bất thường',
+          // The server stores the rules it was given and echoes them
+          // back.  A mock that did NOT echo them would make the editor
+          // look broken when it correctly synchronises the draft from
+          // the server's own answer.
+          rules: body.rules,
           updated_at: SAVED_AT,
         }),
       ]
@@ -403,5 +439,175 @@ describe('the invariants survive the fix', () => {
     await waitFor(() => {
       expect(mock.history.post).toHaveLength(1)
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// B03-6 — the draft must survive a background refetch
+// ---------------------------------------------------------------------------
+
+describe('B03-6 the draft survives a background refetch', () => {
+  it('keeps the draft and the OLD concurrency token when the server version changes', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+
+    const bodies: Array<Record<string, unknown>> = []
+    mock.onPut(ENDPOINTS.policies.detail(POLICY_ID)).reply((config) => {
+      bodies.push(JSON.parse(config.data as string))
+      return [200, makeDetail({ rules: bodies.at(-1)!.rules, updated_at: SAVED_AT })]
+    })
+
+    const user = userEvent.setup()
+    renderDetail()
+
+    const nameField = await screen.findByLabelText('Tên chính sách')
+    await user.clear(nameField)
+    await user.type(nameField, 'Bản nháp của tôi')
+
+    // A background refetch brings a NEWER version from the server.
+    // The operator never saved, so the draft is theirs.
+    await backgroundRefetch(
+      makeDetail({ name: 'Bản trên máy chủ', updated_at: NEWER_AT }),
+    )
+
+    // The DRAFT is NOT clobbered.
+    expect(screen.getByLabelText('Tên chính sách')).toHaveValue('Bản nháp của tôi')
+
+    // The operator is told that a newer version exists.
+    expect(
+      await screen.findByText(/máy chủ có phiên bản mới hơn/i, undefined, {
+        timeout: 5000,
+      }),
+    ).toBeInTheDocument()
+
+    // The token is NOT advanced: the next save must carry the token the
+    // draft was based on, so the BACKEND decides whether the write is
+    // allowed.  A token that was silently advanced would let a stale
+    // draft overwrite somebody else's change.
+    await user.click(screen.getByRole('button', { name: /lưu thay đổi/i }))
+    await waitFor(() => {
+      expect(bodies).toHaveLength(1)
+    })
+    expect(bodies[0].expected_updated_at).toBe(UPDATED_AT)
+  })
+
+  it('reloads the server version ONLY when the operator asks for it', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+
+    const user = userEvent.setup()
+    renderDetail()
+
+    const nameField = await screen.findByLabelText('Tên chính sách')
+    await user.clear(nameField)
+    await user.type(nameField, 'Bản nháp của tôi')
+
+    await backgroundRefetch(
+      makeDetail({ name: 'Bản trên máy chủ', updated_at: NEWER_AT }),
+    )
+
+    // The banner offers the explicit reload.
+    const reload = await screen.findByRole('button', {
+      name: /tải lại từ máy chủ/i,
+    })
+
+    // Until the operator clicks it, the draft is untouched.
+    expect(screen.getByLabelText('Tên chính sách')).toHaveValue('Bản nháp của tôi')
+
+    await user.click(reload)
+
+    // Now the server's version is in the form.
+    await waitFor(() => {
+      expect(screen.getByLabelText('Tên chính sách')).toHaveValue('Bản trên máy chủ')
+    })
+
+    // And the draft is clean again: the form holds exactly what the
+    // server holds.
+    await waitFor(() => {
+      expect(screen.queryByText(/có thay đổi chưa lưu/i)).toBeNull()
+    })
+  })
+
+  it('replaces the success message with the unsaved-changes indicator', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+    mock.onPut(ENDPOINTS.policies.detail(POLICY_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      return [200, makeDetail({ rules: body.rules, updated_at: SAVED_AT })]
+    })
+
+    const user = userEvent.setup()
+    renderDetail()
+
+    await screen.findByLabelText('Tên chính sách')
+    await user.click(screen.getByRole('button', { name: /lưu thay đổi/i }))
+
+    // The confirmation is there.
+    expect(await screen.findByText(/đã lưu thay đổi/i)).toBeInTheDocument()
+
+    // The operator types again: the confirmation is GONE and the
+    // unsaved-changes indicator is in its place.
+    const nameField = screen.getByLabelText('Tên chính sách')
+    await user.clear(nameField)
+    await user.type(nameField, 'sửa thêm')
+
+    expect(screen.queryByText(/đã lưu thay đổi/i)).toBeNull()
+    expect(
+      await screen.findByText(/có thay đổi chưa lưu/i),
+    ).toBeInTheDocument()
+  })
+
+  it('warns before the activation while the draft holds unsaved changes', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+    mock.onPost(ENDPOINTS.policies.activate(POLICY_ID)).reply(
+      200,
+      makeDetail({ is_active: true }),
+    )
+
+    const user = userEvent.setup()
+    renderDetail()
+
+    const nameField = await screen.findByLabelText('Tên chính sách')
+    await user.clear(nameField)
+    await user.type(nameField, 'chưa lưu')
+
+    await user.click(screen.getByRole('button', { name: /kích hoạt chính sách/i }))
+
+    const dialog = await screen.findByRole('dialog')
+    // The confirmation says the unsaved draft will NOT be part of the
+    // activated version.
+    expect(
+      within(dialog).getByText(/thay đổi chưa lưu sẽ không có hiệu lực/i),
+    ).toBeInTheDocument()
+  })
+
+  it('sends the token of the version the draft was based on, after a reload', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+
+    const bodies: Array<Record<string, unknown>> = []
+    mock.onPut(ENDPOINTS.policies.detail(POLICY_ID)).reply((config) => {
+      bodies.push(JSON.parse(config.data as string))
+      return [200, makeDetail({ rules: bodies.at(-1)!.rules, updated_at: SAVED_AT })]
+    })
+
+    const user = userEvent.setup()
+    renderDetail()
+
+    const nameField = await screen.findByLabelText('Tên chính sách')
+    await user.clear(nameField)
+    await user.type(nameField, 'Bản nháp của tôi')
+
+    await backgroundRefetch(
+      makeDetail({ name: 'Bản trên máy chủ', updated_at: NEWER_AT }),
+    )
+
+    await user.click(
+      await screen.findByRole('button', { name: /tải lại từ máy chủ/i }),
+    )
+
+    // The reload is an explicit acceptance of the server's version, so
+    // the next save carries the server's NEW token.
+    await user.click(screen.getByRole('button', { name: /lưu thay đổi/i }))
+    await waitFor(() => {
+      expect(bodies).toHaveLength(1)
+    })
+    expect(bodies[0].expected_updated_at).toBe(NEWER_AT)
   })
 })

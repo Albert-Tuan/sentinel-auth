@@ -33,7 +33,7 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
 import { Badge } from '@/shared/components/Badge'
@@ -64,6 +64,20 @@ export function PolicyDetailPage() {
   })
 
   const [activateOpen, setActivateOpen] = useState(false)
+
+  /**
+   * Whether the editor holds changes that were not saved.
+   *
+   * Activation puts the STORED policy into service — the draft is not
+   * part of it.  So an unsaved draft would be silently dropped by the
+   * activation, and the operator would not know it.  The editor reports
+   * the flag, and the confirmation says so.
+   */
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
+
+  const onDirtyChange = useCallback((dirty: boolean) => {
+    setHasUnsavedChanges(dirty)
+  }, [])
 
   const activateMutation = useMutation({
     mutationFn: () => activatePolicy(policyId),
@@ -197,6 +211,13 @@ export function PolicyDetailPage() {
               Chỉ một chính sách có thể được kích hoạt tại một thời điểm. Chính
               sách đang áp dụng sẽ bị tự động vô hiệu hoạt.
             </p>
+            {hasUnsavedChanges && (
+              <p className="text-sm text-warning">
+                Bạn còn thay đổi CHƯA LƯU. Việc kích hoạt chỉ đưa phiên bản
+                đã lưu vào áp dụng — các thay đổi chưa lưu sẽ KHÔNG có hiệu
+                lực. Hãy lưu trước khi kích hoạt.
+              </p>
+            )}
             <p className="text-xs text-degraded">
               Phiên bản {policy.version} sẽ bắt đầu được áp dụng cho các lần
               đăng nhập mới. Các đánh giá rủi ro đã có vẫn giữ nguyên.
@@ -213,6 +234,7 @@ export function PolicyDetailPage() {
         key={policy.id}
         policy={policy}
         readOnly={!editable}
+        onDirtyChange={onDirtyChange}
       />
     </div>
   )
