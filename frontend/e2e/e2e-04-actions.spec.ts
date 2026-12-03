@@ -26,7 +26,7 @@
  */
 
 import { expect, test } from './support/fixtures'
-import { loginAndWait } from './support/login'
+import { loginAndWait, passwordOfUsername } from './support/login'
 import { navigateTo, openAlertDetail } from './support/navigation'
 import { createAlert, createOrphanAlert, setMfaGate } from './support/fixtureBridge'
 import { probeLogin } from './support/api'
@@ -81,7 +81,10 @@ test.describe('E2E-04 — Protective actions', () => {
     // The next login of the SUBJECT must be held for an MFA challenge.
     // The probe goes straight to the backend — the question is about the
     // SERVER's answer, not about what the browser renders.
-    const login = await probeLogin(alert.subject_username, 'DemoPass!2026')
+    const login = await probeLogin(
+      alert.subject_username,
+      passwordOfUsername(manifest, alert.subject_username),
+    )
 
     expect(login.mfaRequired).toBe(true)
   })

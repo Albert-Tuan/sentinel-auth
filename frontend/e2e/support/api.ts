@@ -56,6 +56,19 @@ function readDemoEnv(): Record<string, string> {
 
 const demoEnv = readDemoEnv()
 
+/**
+ * Read one value of the demo environment.
+ *
+ * The per-account passwords are part of the demo environment — the seed
+ * script reads them from there — so the browser tests have to read them
+ * from the SAME place.  A run against a DISPOSABLE stack therefore
+ * works without exporting anything by hand: `DEMO_ENV_FILE` points at
+ * the disposable environment, and the passwords come with it.
+ */
+export function demoEnvValue(key: string): string | undefined {
+  return demoEnv[key]
+}
+
 /** The API origin. */
 export const API_BASE_URL =
   process.env.E2E_API_URL?.trim() ||

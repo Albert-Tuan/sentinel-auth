@@ -17,6 +17,7 @@ import { expect, type Page } from '@playwright/test'
 import { otpOffset, waitForCode } from './otp'
 import { emailOf, type AccountKey, type FixtureManifest } from './manifest'
 import { resetRateLimits } from './fixtureBridge'
+import { demoEnvValue } from './api'
 
 /**
  * The demo password.
@@ -35,7 +36,34 @@ export function passwordOf(key: AccountKey): string {
     admin: process.env.DEMO_ADMIN_PASSWORD,
     manager: process.env.DEMO_MANAGER_PASSWORD,
   }[key]
-  return override?.trim() || DEFAULT_DEMO_PASSWORD
+  const fromEnv = override?.trim()
+  if (fromEnv) return fromEnv
+  // The demo environment file carries the passwords the SEED used, so a
+  // run against a disposable stack works without exporting them.
+  const fromDemoEnv = demoEnvValue(`DEMO_${key.toUpperCase()}_PASSWORD`)?.trim()
+  if (fromDemoEnv) return fromDemoEnv
+  return DEFAULT_DEMO_PASSWORD
+}
+
+/**
+ * The password of the demo account that owns `username`.
+ *
+ * A scenario that acts on a SUBJECT — the account an alert is about, for
+ * instance — does not know the account's KEY, only its username.  The
+ * lookup keeps the password in ONE place: the demo environment file the
+ * seed used, so a run against a disposable stack works with its own
+ * throwaway passwords.
+ */
+export function passwordOfUsername(
+  manifest: FixtureManifest,
+  username: string,
+): string {
+  for (const key of ['user', 'analyst', 'admin', 'manager'] as const) {
+    if (manifest.core.users[key]?.username === username) {
+      return passwordOf(key)
+    }
+  }
+  return DEFAULT_DEMO_PASSWORD
 }
 
 /**

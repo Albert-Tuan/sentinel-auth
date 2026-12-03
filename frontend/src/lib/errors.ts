@@ -37,6 +37,13 @@ export interface ApiErrorInit {
   issues?: FieldIssue[]
   /** Backend `detail` string, when it is safe to show. */
   detail?: string
+  /**
+   * The actionable problems of a structured backend detail.
+   *
+   * The endpoints that answer a business-rule rejection with
+   * `{ message, problems }` put the operator's next step in this list.
+   */
+  problems?: string[]
   /** Underlying error, kept for logging only. Never rendered. */
   cause?: unknown
 }
@@ -112,6 +119,58 @@ export function parseDetail(body: unknown): string | undefined {
 }
 
 /**
+ * A structured backend error detail.
+ *
+ * Several endpoints answer a business-rule rejection with
+ * `{ "message": ..., "problems": [...] }` instead of a plain string:
+ *
+ *   - `PUT /policies/{id}` answers 409 "Policy was modified by someone
+ *     else" with the problems list, and 400 "Policy is invalid" with the
+ *     validation problems;
+ *   - the same shape is used by the other write endpoints.
+ *
+ * The `problems` are the ACTIONABLE part: "create a new version instead"
+ * tells the operator what to do, and "expected_updated_at does not match
+ * the current policy; re-read the policy and retry" tells them why the
+ * write was refused.  A generic message would throw both away.
+ */
+export interface StructuredDetail {
+  /** The backend's one-line summary of the failure. */
+  message: string
+  /** The actionable list of problems, when the backend sent one. */
+  problems: string[]
+}
+
+/**
+ * Extract the structured detail, when the body carries one.
+ *
+ * Returns `undefined` for a body without a structured detail, so the
+ * caller can fall back to the plain-string behaviour.
+ */
+export function parseStructuredDetail(
+  body: unknown,
+): StructuredDetail | undefined {
+  if (!body || typeof body !== 'object') return undefined
+  const detail = (body as { detail?: unknown }).detail
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
+    return undefined
+  }
+
+  const { message, problems } = detail as {
+    message?: unknown
+    problems?: unknown
+  }
+
+  if (typeof message !== 'string' || message.length === 0) return undefined
+
+  const list = Array.isArray(problems)
+    ? problems.filter((item): item is string => typeof item === 'string')
+    : []
+
+  return { message, problems: list }
+}
+
+/**
  * A normalised API error.
  */
 export class ApiError extends Error {
@@ -120,6 +179,8 @@ export class ApiError extends Error {
   readonly userMessage: string
   readonly issues: FieldIssue[]
   readonly detail?: string
+  /** The actionable problems of a structured backend detail. */
+  readonly problems: string[]
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -129,6 +190,7 @@ export class ApiError extends Error {
     this.userMessage = init.userMessage
     this.issues = init.issues ?? []
     this.detail = init.detail
+    this.problems = init.problems ?? []
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -171,16 +233,37 @@ export function apiErrorFromResponse(
   const kind = kindForStatus(status)
   const issues = parseFieldIssues(body)
   const detail = parseDetail(body)
+  const structured = parseStructuredDetail(body)
 
   // A 422 with field issues is a validation error; a 400 with a plain
   // detail is usually a business-rule rejection, so keep the detail visible
   // when it is a short, safe string.
+  //
+  // The 409 is included because the IAM endpoints answer a business-rule
+  // rejection with a 409 and a message the administrator has to read: the
+  // last-active-admin guard answers
+  // "Cannot remove or lock the last active SECURITY_ADMIN".  Without this
+  // branch the UI would show the generic "Dữ liệu đã thay đổi so với phiên
+  // bản bạn đang xem." — which describes something that did not happen, and
+  // would send the administrator looking for a concurrency problem that does
+  // not exist.
+  //
+  // The STRUCTURED detail is checked FIRST, because it carries both a
+  // message and the actionable problems list.  The policy endpoints answer
+  // 409/400 with `{ message, problems }`, and the problems are the part
+  // that tells the operator what to do next — "create a new version
+  // instead", "re-read the policy and retry".  Rendering only the
+  // generic message would throw the actionable part away.
   let userMessage = DEFAULT_USER_MESSAGE[kind]
-  if (kind === 'validation' && issues.length > 0) {
+  if (structured) {
+    userMessage = structured.message
+  } else if (kind === 'validation' && issues.length > 0) {
     userMessage = 'Dữ liệu gửi lên không hợp lệ.'
   } else if (detail && status === 400 && detail.length <= 200) {
     userMessage = detail
   } else if (detail && status === 403 && detail.length <= 200) {
+    userMessage = detail
+  } else if (detail && status === 409 && detail.length <= 200) {
     userMessage = detail
   } else if (detail && status === 423 && detail.length <= 200) {
     userMessage = detail
@@ -188,7 +271,15 @@ export function apiErrorFromResponse(
     userMessage = detail
   }
 
-  return new ApiError({ kind, status, userMessage, issues, detail, cause })
+  return new ApiError({
+    kind,
+    status,
+    userMessage,
+    issues,
+    detail: detail ?? structured?.message,
+    problems: structured?.problems,
+    cause,
+  })
 }
 
 /**
