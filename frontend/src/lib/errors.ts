@@ -175,12 +175,23 @@ export function apiErrorFromResponse(
   // A 422 with field issues is a validation error; a 400 with a plain
   // detail is usually a business-rule rejection, so keep the detail visible
   // when it is a short, safe string.
+  //
+  // The 409 is included because the IAM endpoints answer a business-rule
+  // rejection with a 409 and a message the administrator has to read: the
+  // last-active-admin guard answers
+  // "Cannot remove or lock the last active SECURITY_ADMIN".  Without this
+  // branch the UI would show the generic "Dữ liệu đã thay đổi so với phiên
+  // bản bạn đang xem." — which describes something that did not happen, and
+  // would send the administrator looking for a concurrency problem that does
+  // not exist.
   let userMessage = DEFAULT_USER_MESSAGE[kind]
   if (kind === 'validation' && issues.length > 0) {
     userMessage = 'Dữ liệu gửi lên không hợp lệ.'
   } else if (detail && status === 400 && detail.length <= 200) {
     userMessage = detail
   } else if (detail && status === 403 && detail.length <= 200) {
+    userMessage = detail
+  } else if (detail && status === 409 && detail.length <= 200) {
     userMessage = detail
   } else if (detail && status === 423 && detail.length <= 200) {
     userMessage = detail

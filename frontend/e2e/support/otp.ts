@@ -37,8 +37,18 @@ export const DEFAULT_OTP_LOG = resolve(REPO_ROOT, '.ci', 'demo', 'demo-otp.log')
  * `scripts/demo_stack.sh` resolves a relative `MFA_SMTP_LOG` against the
  * repository root and writes the RESOLVED path to this file, so the
  * sink and the reader can never disagree about which file it is.
+ *
+ * The pointer's own LOCATION can be overridden with
+ * `E2E_OTP_LOG_POINTER`, because a run against a DISPOSIBLE stack must
+ * not read the pointer of the owner's own stack: it would send the
+ * reader to a file the disposable sink never writes, and every MFA
+ * challenge would time out.
  */
-const OTP_LOG_POINTER = resolve(REPO_ROOT, '.ci', 'demo', 'otp-log.path')
+const OTP_LOG_POINTER = resolve(
+  REPO_ROOT,
+  process.env.E2E_OTP_LOG_POINTER?.trim() ||
+    resolve(REPO_ROOT, '.ci', 'demo', 'otp-log.path'),
+)
 
 /** The path of the OTP log the running demo stack actually writes to. */
 export function otpLogPath(): string {
