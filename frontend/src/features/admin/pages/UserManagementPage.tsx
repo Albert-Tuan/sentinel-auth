@@ -43,6 +43,8 @@ import {
   setUserMfaRequired,
   unlockUser,
 } from '@/lib/api/iam.api'
+import { roleGrantConflict } from '@/app/router/policy'
+import { useAuthContext } from '@/app/providers/useAuthContext'
 import { formatDateTime } from '@/lib/datetime'
 import { errorMessage } from '@/lib/errors'
 import { UserRole, UserStatus, type AdminUserItem } from '@/types/api'
@@ -71,6 +73,7 @@ const STATUS_TONE: Record<string, 'success' | 'warning' | 'danger'> = {
 
 export function UserManagementPage() {
   const queryClient = useQueryClient()
+  const { user: currentUser } = useAuthContext()
 
   const [page, setPage] = useState(1)
   const [roleFilter, setRoleFilter] = useState<string>('')
@@ -154,6 +157,23 @@ export function UserManagementPage() {
     lockMutation.isPending ||
     unlockMutation.isPending ||
     mfaMutation.isPending
+
+  /**
+   * The reason the CURRENT grant must not be sent, if any.
+   *
+   * The rule is the backend's (Separation of Duties, D03): an account holds
+   * at most one privileged role, and an administrator may not grant a
+   * privileged role to their own account.  The backend answers 409 and 403
+   * respectively; the UI says so up front so the administrator is not made
+   * to discover the rule by failing a request.
+   */
+  const grantConflict = grantTarget
+    ? roleGrantConflict({
+        targetRoles: grantTarget.roles,
+        requestedRole: grantRole as UserRole,
+        isSelf: grantTarget.id === currentUser?.id,
+      })
+    : null
 
   const columns: TableColumn<AdminUserItem>[] = [
     {
@@ -430,12 +450,23 @@ export function UserManagementPage() {
                 </option>
               ))}
             </select>
+            {grantConflict && (
+              <p
+                role="alert"
+                className="border border-l-4 border-border border-l-warning bg-surface-raised p-3 text-xs text-text-muted"
+              >
+                {grantConflict}
+              </p>
+            )}
           </div>
         }
         confirmLabel="Cấp vai trò"
         busy={grantMutation.isPending}
+        confirmDisabled={grantConflict !== null}
         onCancel={() => setGrantTarget(null)}
-        onConfirm={() => grantMutation.mutate()}
+        onConfirm={() => {
+          if (grantConflict === null) grantMutation.mutate()
+        }}
       />
 
       {/* --- Revoke a role ------------------------------------------------ */}

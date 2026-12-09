@@ -19,6 +19,13 @@
  *      runs inside Core via the Detection Engine and can fail on its own:
  *      the backend answers **502** and the action was NOT applied. A 502
  *      is therefore rendered as an explicit failure, never as a success.
+ *
+ *      M14 Final Gate (FG-02, decision D11): Core can also answer **409**
+ *      with a *definitive refusal* — the Last Active Admin guard refuses
+ *      to lock the last active SECURITY_ADMIN. A refusal is not a network
+ *      failure and not an unknown outcome: the request was understood and
+ *      rejected on business grounds. It is rendered as an explicit
+ *      refusal, with the reason Core gave, and never as a success.
  *   5. **Note** — `POST /alerts/{id}/timeline` with `event_type:
  *      "note_added"` (gap G-9: there is no dedicated note route). The
  *      backend imposes no length limit, so the UI caps the comment at
@@ -42,6 +49,8 @@ import {
   runAlertAction,
 } from '@/lib/api/alertMutations.api'
 import { toApiError } from '@/lib/errors'
+import { canMutateAlerts } from '@/app/router/policy'
+import { useAuthContext } from '@/app/providers/useAuthContext'
 import {
   AlertResolution,
   SecurityAction,
@@ -82,6 +91,18 @@ export interface AlertActionPanelProps {
 
 export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   const queryClient = useQueryClient()
+  const { roles } = useAuthContext()
+
+  /**
+   * May this caller perform the operational alert mutations at all?
+   *
+   * The `SECURITY_MANAGER` reads the alert screens but owns no operational
+   * mutation (D01/D04): the acknowledge, assign, resolve, note and
+   * protective-action controls are the SOC's.  The backend answers 403 for
+   * all of them, so the panel is not rendered for the Manager at all
+   * instead of rendering buttons that can only fail.
+   */
+  const mayMutate = canMutateAlerts(roles)
 
   const [notes, setNotes] = useState('')
   const [resolution, setResolution] = useState<AlertResolutionValue>(
@@ -210,6 +231,36 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
     event.preventDefault()
     if (!notes.trim()) return
     noteMutation.mutate()
+  }
+
+  /**
+   * A read-only caller (the `SECURITY_MANAGER`) gets the panel in READ-ONLY
+   * form: the heading and an explicit notice, and NOTHING else — no
+   * acknowledge, no assign, no resolve, no protective action, no note form.
+   *
+   * The notice is not decoration.  A Manager who sees an "Xác nhận cảnh
+   * báo" button and then gets a 403 has learned nothing; a Manager who is
+   * told "bạn chỉ có quyền đọc" understands the boundary.
+   */
+  if (!mayMutate) {
+    return (
+      <section
+        aria-labelledby="alert-actions-heading"
+        className="flex flex-col gap-4"
+      >
+        <h2 id="alert-actions-heading" className="heading-ops text-text">
+          Hành động điều tra
+        </h2>
+        <div
+          role="status"
+          className="border border-l-4 border-border border-l-info bg-surface-raised p-3 text-sm text-text-muted"
+        >
+          Bạn đang xem cảnh báo ở chế độ chỉ đọc. Các thao tác xác nhận,
+          giao phân công, xử lý, ghi chú và hành động bảo vệ thuộc về SOC
+          Analyst.
+        </div>
+      </section>
+    )
   }
 
   return (
@@ -477,10 +528,18 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
  * alert itself may well have been updated. The notice says exactly that,
  * because telling the analyst "done" when the user was never locked out
  * would be worse than showing nothing at all.
+ *
+ * M14 Final Gate (FG-02, decision D11): a **409** is a different outcome.
+ * It is a DEFINITIVE refusal: Core understood the request and rejected it
+ * on business grounds — the Last Active Admin guard refuses to lock the
+ * last active SECURITY_ADMIN. The notice says the request was REFUSED and
+ * that nothing was applied, so the analyst knows the difference between
+ * "it did not work" and "it was deliberately turned down".
  */
 function ActionFailureNotice({ error }: { error: unknown }) {
   const apiError = toApiError(error)
   const notApplied = apiError.status === 502
+  const refused = apiError.status === 409
 
   return (
     <div
@@ -488,9 +547,20 @@ function ActionFailureNotice({ error }: { error: unknown }) {
       className="border border-l-4 border-border border-l-danger bg-surface-raised p-4 text-sm text-text"
     >
       <p className="heading-ops text-danger">
-        {notApplied ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG' : 'Không thể chạy hành động'}
+        {refused
+          ? 'HÀNH ĐỘNG BỊ TỪ CHỐI'
+          : notApplied
+            ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG'
+            : 'Không thể chạy hành động'}
       </p>
       <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
+      {refused && (
+        <p className="mt-2 text-text-muted">
+          Core đã từ chối hành động này vì lý do nghiệp vụ. Hành động{' '}
+          <strong>chưa</strong> được áp dụng — bạn có thể chọn một hành động
+          bảo vệ khác được phép.
+        </p>
+      )}
       {notApplied && (
         <p className="mt-2 text-text-muted">
           Detection Engine không hoàn tất được hành động bên trong Core.

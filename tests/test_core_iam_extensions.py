@@ -229,8 +229,25 @@ def test_security_admin_can_list_assign_and_audit(client, db, user, monkeypatch)
     assert listing.status_code == 200
     assert listing.json()["total"] == 2
 
+    # M14 / D03: the privileged roles are mutually exclusive, so the
+    # grant target must be an account that holds NO privileged role yet.
+    # The shared ``user`` fixture already carries SOC_ANALYST, so the
+    # grant below would be a Separation-of-Duties conflict (409).  The
+    # assignment this test wants to exercise therefore targets a plain
+    # account.
+    target = User(
+        username="grant_target",
+        password_hash="argon2-hash",
+        email="grant-target@example.com",
+        status="active",
+    )
+    db.add(target)
+    db.flush()
+    db.add(UserRole(user_id=target.id, role_id="USER"))
+    db.commit()
+
     assignment = client.post(
-        f"/api/v1/admin/users/{user.id}/roles",
+        f"/api/v1/admin/users/{target.id}/roles",
         json={"role": "SECURITY_ADMIN"},
         headers=headers,
     )
@@ -243,6 +260,21 @@ def test_security_admin_can_list_assign_and_audit(client, db, user, monkeypatch)
     )
     assert logs.status_code == 200
     assert logs.json()["total"] == 1
+
+
+def test_security_admin_cannot_grant_a_second_privileged_role(client, db, user, monkeypatch):
+    """M14 / D03: the second privileged role is a 409, not a silent grant."""
+    token = _admin_token(client, db, monkeypatch, user)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # ``user`` carries USER + SOC_ANALYST (see the conftest fixture).
+    assignment = client.post(
+        f"/api/v1/admin/users/{user.id}/roles",
+        json={"role": "SECURITY_ADMIN"},
+        headers=headers,
+    )
+    assert assignment.status_code == 409, assignment.text
+    assert "Separation of Duties" in assignment.json()["detail"]
 
 
 def test_non_admin_cannot_use_security_admin_endpoints(client, user):

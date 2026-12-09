@@ -14,9 +14,24 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 
-from app.authz import AuthContext, require_roles
+from app.admin_guard import (
+    _LAST_ADMIN_LOCK_KEY,
+    _count_active_admins,
+    _guard_last_active_admin,
+    _lock_last_admin_guard,
+    _refresh_locked_admin_state,
+)
+from app.authz import (
+    AuthContext,
+    BASE_ROLE,
+    PRIVILEGED_ROLES,
+    is_privileged_role,
+    privileged_roles_of,
+    raise_sod_conflict,
+    require_roles,
+)
 from app.db import get_core_db
 from app.models import AuditLog, Role, Session, User, UserRole
 from app.schemas import (
@@ -31,9 +46,25 @@ from app.schemas import (
 )
 from app.time_utils import utc_now
 
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """Return True for PostgreSQL unique-constraint violations."""
+    from sqlalchemy.exc import IntegrityError
+
+    if not isinstance(exc, IntegrityError):
+        return False
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "pgcode", None)
+    if sqlstate is None:
+        sqlstate = getattr(getattr(original, "diag", None), "sqlstate", None)
+    return sqlstate == "23505" or "uq_user_roles_single_privileged" in str(exc)
+
+
 router = APIRouter(prefix="/api/v1/admin", tags=["iam-admin"])
 
-_SPECIAL_ROLES = {"SECURITY_ADMIN", "SOC_ANALYST", "SECURITY_MANAGER"}
+#: The privileged roles.  They are mutually exclusive (Separation of Duties,
+#: decision D03) — see :mod:`app.authz`.
+_SPECIAL_ROLES = set(PRIVILEGED_ROLES)
 
 
 def _audit(
@@ -107,45 +138,13 @@ def _revoke_sessions(db, user_id) -> int:
     )
 
 
-def _guard_last_active_admin(db, target: User, role_id: str) -> None:
-    """Refuse an operation that would remove the last active admin.
-
-    The guard fires ONLY when the target really holds ``role_id`` AND the
-    operation would actually cost the deployment an active admin:
-
-    * the role id is not ``SECURITY_ADMIN`` — the guard does not apply;
-    * the target does not hold the role — the operation cannot possibly
-      remove an admin, so the guard must stay silent.  This is the check
-      the hotfix adds: the guard used to trust the role id the CALLER
-      passed, so ``lock_user`` — which passed the literal
-      ``"SECURITY_ADMIN"`` for EVERY target — blocked the lock of an
-      ordinary ``USER`` with HTTP 409 "Cannot remove or lock the last
-      active SECURITY_ADMIN";
-    * the target is not active — an already locked/suspended admin is not
-      an active admin, so the operation removes nothing;
-    * another active admin exists — the operation leaves at least one.
-
-    The guard is not weakened: it still refuses to lock or to strip the
-    role from the last remaining active ``SECURITY_ADMIN``.
-    """
-    if role_id != "SECURITY_ADMIN":
-        return
-    if not _user_has_role(db, target.id, "SECURITY_ADMIN"):
-        return
-    if target.status != "active":
-        return
-    count = (
-        db.query(User.id)
-        .join(UserRole, UserRole.user_id == User.id)
-        .filter(UserRole.role_id == "SECURITY_ADMIN", User.status == "active")
-        .count()
-    )
-    if count <= 1:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot remove or lock the last active SECURITY_ADMIN",
-        )
-
+#: The Last Active Admin guard lives in ``app/admin_guard.py``.
+#:
+#: M14 Final Gate (FG-02, decision D11) moved the algorithm into a shared
+#: leaf module so that the IAM endpoints and the internal protective-action
+#: path enforce the SAME rule under the SAME advisory-lock key.  The names
+#: below are re-exported here so the existing callers — and the existing
+#: regression tests — keep working unchanged.
 
 @router.get("/users", response_model=UserList)
 async def list_users(
@@ -180,30 +179,98 @@ async def assign_role(
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_core_db),
 ) -> UserItem:
+    """Grant a role to an account.
+
+    Separation of Duties (decision D03) is enforced HERE, at the
+    application level, and is BACKED by a partial unique index on
+    ``user_roles`` (see ``infra/postgres/migrations/``).  The application
+    check produces the actionable 409; the index is the race-free
+    backstop for two concurrent grants.
+
+    The rules:
+
+    * An account may hold AT MOST ONE privileged role.  Granting a second
+      one answers **409** — never a 500 from the database, and never a
+      silent partial write.
+    * An administrator may NOT grant a privileged role to THEMSELVES
+      (403).  A privileged role is a grant made by somebody else; an
+      administrator who grants it to their own account has approved
+      themselves, which is exactly what Separation of Duties forbids.
+    * The base role ``USER`` is always present on every account and is
+      never removed by this endpoint.
+    * A NO-OP (the account already holds the role) is a no-op: no
+      duplicate row, no session revocation, no audit noise.
+    """
     role_id = body.role.value
-    if role_id not in {"USER", *_SPECIAL_ROLES}:
+    if role_id not in {BASE_ROLE, *_SPECIAL_ROLES}:
         raise HTTPException(status_code=422, detail="Unsupported role")
     target = db.query(User).filter(User.id == user_id).first()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
     if db.query(Role).filter(Role.id == role_id).first() is None:
         raise HTTPException(status_code=422, detail="Role is not configured")
-    before = _roles(db, target.id)
-    if role_id not in before:
-        db.add(UserRole(user_id=target.id, role_id=role_id, assigned_by=ctx.user.id))
-        revoked = _revoke_sessions(db, target.id)
-        after = sorted([*before, role_id])
-        _audit(
-            db,
-            ctx=ctx,
-            action="assign_role",
-            resource="user_role",
-            resource_id=target.id,
-            before_state={"roles": sorted(before)},
-            after_state={"roles": after, "sessions_revoked": revoked},
-            request=request,
+
+    # --- M14-R2 (F-R2-03): the advisory lock comes FIRST --------------------
+    # A grant of SECURITY_ADMIN changes the ACTIVE-ADMIN population, so it
+    # takes the SAME advisory lock as every other operation that can change
+    # that population.  The lock is taken BEFORE any state-dependent
+    # decision, and the authoritative state is then re-read under it.
+    if role_id == "SECURITY_ADMIN":
+        _lock_last_admin_guard(db)
+        _refresh_locked_admin_state(db, [target.id])
+
+    # --- Separation of Duties: the administrator may not self-approve ------
+    if is_privileged_role(role_id) and target.id == ctx.user.id:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "An administrator cannot grant a privileged role to their own "
+                "account. Separation of Duties requires another administrator "
+                "to make the grant."
+            ),
         )
-        db.commit()
+
+    before = _roles(db, target.id)
+
+    # --- No-op: the account already holds the role ------------------------
+    # Nothing changes, so nothing is written, nothing is revoked and
+    # nothing is audited.  This is what keeps a repeated grant from
+    # producing duplicate rows or a pointless session revocation.
+    if role_id in before:
+        return _user_item(db, target)
+
+    # --- Separation of Duties: the privileged roles are exclusive ---------
+    if is_privileged_role(role_id):
+        existing_privileged = privileged_roles_of(before)
+        if existing_privileged:
+            raise_sod_conflict(existing_privileged, role_id)
+
+    db.add(UserRole(user_id=target.id, role_id=role_id, assigned_by=ctx.user.id))
+    try:
+        db.flush()
+    except Exception as exc:  # noqa: BLE001 - the DB raised a constraint error
+        db.rollback()
+        # The partial unique index fired: another administrator granted a
+        # privileged role to this account between our read and our write.
+        # It is the same business conflict, so it is the same 409.
+        if _is_unique_violation(exc):
+            current = privileged_roles_of(_roles(db, target.id))
+            raise_sod_conflict(current, role_id)
+        raise
+
+    revoked = _revoke_sessions(db, target.id)
+    after = sorted([*before, role_id])
+    _audit(
+        db,
+        ctx=ctx,
+        action="assign_role",
+        resource="user_role",
+        resource_id=target.id,
+        before_state={"roles": sorted(before)},
+        after_state={"roles": after, "sessions_revoked": revoked},
+        request=request,
+    )
+    db.commit()
     return _user_item(db, target)
 
 
@@ -215,7 +282,7 @@ async def revoke_role(
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_core_db),
 ) -> UserItem:
-    if role_id == "USER":
+    if role_id == BASE_ROLE:
         raise HTTPException(status_code=422, detail="The USER base role cannot be removed")
     if role_id not in _SPECIAL_ROLES:
         raise HTTPException(status_code=422, detail="Unsupported role")
@@ -225,6 +292,8 @@ async def revoke_role(
     assignment = db.query(UserRole).filter(UserRole.user_id == target.id, UserRole.role_id == role_id).first()
     if assignment is None:
         raise HTTPException(status_code=404, detail="Role assignment not found")
+    # The guard takes the advisory lock itself and re-reads the
+    # authoritative state under it (M14-R2, F-R2-03).
     _guard_last_active_admin(db, target, role_id)
     before = _roles(db, target.id)
     db.delete(assignment)
@@ -253,8 +322,19 @@ async def lock_user(
     target = db.query(User).filter(User.id == user_id).first()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
-    if target.status != "locked":
-        _guard_last_active_admin(db, target, "SECURITY_ADMIN")
+
+    # --- M14-R2 (F-R2-03): the lock FIRST, the state re-read UNDER it -----
+    # Locking an account can remove an active admin, so the operation takes
+    # the advisory lock before it decides anything.  The "is it already
+    # locked?" decision and the last-admin decision are then both made from
+    # the state that is current UNDER the lock, not from the state that was
+    # loaded before it.
+    _lock_last_admin_guard(db)
+    state = _refresh_locked_admin_state(db, [target.id]).get(target.id)
+    if state is not None and state["status"] != "locked":
+        _guard_last_active_admin(
+            db, target, "SECURITY_ADMIN", lock_already_held=True
+        )
         before = {"status": target.status, "locked_at": target.locked_at.isoformat() if target.locked_at else None}
         target.status = "locked"
         target.locked_at = utc_now()
@@ -283,6 +363,16 @@ async def unlock_user(
     target = db.query(User).filter(User.id == user_id).first()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # --- M14-R2 (F-R2-03): the same lock protocol -------------------------
+    # Unlocking an account can ADD an active admin, so it takes the same
+    # advisory lock as every other operation that can change the
+    # active-admin population.  It never needs the last-admin REFUSAL — it
+    # can only increase the population — but it must not interleave with a
+    # revocation in a way that makes the population unreadable.
+    _lock_last_admin_guard(db)
+    _refresh_locked_admin_state(db, [target.id])
+
     before = {"status": target.status, "locked_at": target.locked_at.isoformat() if target.locked_at else None}
     target.status = "active"
     target.locked_at = None
@@ -340,9 +430,20 @@ async def list_audit_logs(
     resource: Optional[str] = None,
     from_time: Optional[datetime] = Query(None, alias="from"),
     to_time: Optional[datetime] = Query(None, alias="to"),
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
+    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER")),
     db=Depends(get_core_db),
 ) -> AuditLogList:
+    """Read the administrative audit trail.
+
+    Decision D09: the ``SECURITY_MANAGER`` may READ the administrative
+    audit logs — that is the governance evidence a reviewer needs.  This
+    is a READ endpoint and it grants nothing else: the Manager cannot
+    reach the user directory, the role assignment, the account lock or
+    the MFA toggle, because those are separate routes behind their own
+    ``SECURITY_ADMIN`` guard.
+
+    The ``SECURITY_ADMIN`` keeps the same access as before.
+    """
     query = db.query(AuditLog)
     if actor:
         actor_user = db.query(User.id).filter(User.username == actor).first()

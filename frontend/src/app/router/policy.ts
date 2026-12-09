@@ -24,10 +24,22 @@
  * whose roles (from `GET /auth/me`) intersect the section's roles.
  *
  *   /alerts    → SOC_ANALYST | SECURITY_MANAGER   (app/alerts.py)
- *   /policies  → SECURITY_ADMIN | SECURITY_MANAGER (app/detection.py)
- *   /admin/*   → SECURITY_ADMIN                   (app/iam.py)
+ *   /policies  → SECURITY_ADMIN | SECURITY_MANAGER | SOC_ANALYST
+ *                 (app/detection.py — D09: the SOC may READ the policies;
+ *                  the WRITE half of the screen is gated separately)
+ *   /admin/users      → SECURITY_ADMIN            (app/iam.py)
+ *   /admin/audit-logs → SECURITY_ADMIN | SECURITY_MANAGER
+ *                 (app/iam.py — D09: the Manager may READ the audit trail,
+ *                  but NOT the user-management screen)
  *   /manager/* → SECURITY_MANAGER                 (app/manager.py)
  *   /sessions, /devices, /profile → every authenticated user
+ *
+ * M14 (Step F) splits the admin area in two.  Before, `/admin/*` was ONE
+ * section guarded by `SECURITY_ADMIN`, so giving the Manager the audit-log
+ * screen would have handed the Manager the whole user directory as well.
+ * The audit trail is its own section now: it has its own prefix, its own
+ * guard and its own navigation entry, and the user-management section keeps
+ * its `SECURITY_ADMIN`-only requirement.
  */
 
 import { PATHS, PATH_PATTERNS } from '@/app/router/paths'
@@ -138,26 +150,58 @@ export const SECTIONS: SectionPolicy[] = [
       { path: PATH_PATTERNS.policyDetail, page: 'policy-detail' },
     ],
     access: 'roles',
-    roles: [UserRole.SECURITY_ADMIN, UserRole.SECURITY_MANAGER],
+    roles: [
+      UserRole.SECURITY_ADMIN,
+      UserRole.SECURITY_MANAGER,
+      UserRole.SOC_ANALYST,
+    ],
     nav: [{ label: 'Chính sách', path: PATHS.policies }],
     landing: PATHS.policies,
-    landingPriority: 25,
+    /*
+     * The policy section is below the alert queue on purpose.
+     *
+     * The `SOC_ANALYST` may READ the policies (D09), so the section became
+     * reachable for the analyst too — and the landing path is decided by
+     * the highest priority among the REACHABLE sections.  With the policy
+     * section above the alert queue, the analyst would land on the policy
+     * list instead of the alert queue they actually work in.
+     *
+     * The ordering still keeps the admin on the user directory (30) and
+     * the manager on the dashboard (40).
+     */
+    landingPriority: 19,
   },
   {
-    id: 'admin',
-    prefixes: ['/admin'],
-    routes: [
-      { path: PATHS.adminUsers, page: 'admin-users' },
-      { path: PATHS.auditLogs, page: 'audit-logs' },
-    ],
+    id: 'admin-users',
+    prefixes: [PATHS.adminUsers],
+    routes: [{ path: PATHS.adminUsers, page: 'admin-users' }],
     access: 'roles',
     roles: [UserRole.SECURITY_ADMIN],
-    nav: [
-      { label: 'Người dùng', path: PATHS.adminUsers },
-      { label: 'Nhật ký kiểm toán', path: PATHS.auditLogs },
-    ],
+    nav: [{ label: 'Người dùng', path: PATHS.adminUsers }],
     landing: PATHS.adminUsers,
     landingPriority: 30,
+  },
+  {
+    /*
+     * The audit trail is its OWN section (M14, D09).
+     *
+     * It used to live inside the `/admin` section together with the user
+     * directory, which meant the whole section was gated by
+     * `SECURITY_ADMIN`.  The Manager needs to READ the audit trail, and
+     * granting the section to the Manager would have granted the Manager
+     * the user-management screen too — a full IAM surface.
+     *
+     * Splitting it keeps the two authorizations apart: the Manager may
+     * read the trail, and only the Admin may manage users.
+     */
+    id: 'audit-logs',
+    prefixes: [PATHS.auditLogs],
+    routes: [{ path: PATHS.auditLogs, page: 'audit-logs' }],
+    access: 'roles',
+    roles: [UserRole.SECURITY_ADMIN, UserRole.SECURITY_MANAGER],
+    nav: [{ label: 'Nhật ký kiểm toán', path: PATHS.auditLogs }],
+    landing: PATHS.auditLogs,
+    landingPriority: 28,
   },
   {
     id: 'self-service',
@@ -225,6 +269,123 @@ export function section(id: string): SectionPolicy {
 /** The roles allowed to enter the section with the given id. */
 export function sectionRoles(id: string): UserRole[] {
   return section(id).roles
+}
+
+// =============================================================================
+// Mutation capabilities (M14, Step F)
+// =============================================================================
+//
+// A ROUTE may be readable by more roles than the MUTATIONS behind it.
+//
+// Decision D01 restricts the `SECURITY_MANAGER` to operational READ access:
+// the Manager may open the alert screens and read the evidence and the
+// timeline, but the acknowledge / assign / resolve / note / protective-action
+// controls are not theirs.  The backend already answers 403 for those
+// endpoints (`app/alerts.py`); these helpers let the UI hide the controls
+// instead of offering a button that can only fail.
+//
+// The rules below mirror the backend one-to-one:
+//
+//   app/alerts.py    → acknowledge, assign, resolve, actions, timeline POST
+//                       ⇒ SOC_ANALYST only
+//   app/detection.py → POST /policies, PUT /policies/{id}, POST …/activate
+//                       ⇒ SECURITY_ADMIN only
+//
+// They are ROLE lists, not route lookups: the frontend must not duplicate
+// the permission logic in unrelated components, and one table is the only
+// place a second copy could appear.
+
+/** The roles that may perform the operational alert mutations. */
+export const ALERT_MUTATION_ROLES: UserRole[] = [UserRole.SOC_ANALYST]
+
+/** The roles that may create, edit or activate a detection policy. */
+export const POLICY_MUTATION_ROLES: UserRole[] = [UserRole.SECURITY_ADMIN]
+
+/**
+ * May a user holding these roles perform the operational alert mutations?
+ *
+ * `false` for the `SECURITY_MANAGER`: the Manager reads the alert screens
+ * read-only (D01, D04).
+ */
+export function canMutateAlerts(roles: UserRole[]): boolean {
+  return ALERT_MUTATION_ROLES.some((role) => roles.includes(role))
+}
+
+/**
+ * May a user holding these roles write a detection policy?
+ *
+ * `false` for the `SOC_ANALYST` (D09: the SOC READS the policies) and for
+ * the `SECURITY_MANAGER` (D01: the Manager does not own the policy
+ * lifecycle).
+ */
+export function canWritePolicies(roles: UserRole[]): boolean {
+  return POLICY_MUTATION_ROLES.some((role) => roles.includes(role))
+}
+
+// =============================================================================
+// Separation of Duties — role-assignment validation (M14, decision D03)
+// =============================================================================
+//
+// The backend refuses a conflicting grant with a 409 and refuses a
+// self-grant with a 403.  The UI has to say the same thing BEFORE the
+// request is sent: an administrator who is told "tài khoản này đã có vai
+// trò SOC_ANALYST" understands the rule immediately, whereas one who only
+// sees a 409 has already sent a request the server will refuse.
+//
+// The rule lives here, next to the other role tables, so there is exactly
+// ONE copy of it in the frontend.
+
+/** The mutually exclusive privileged roles. */
+export const PRIVILEGED_ROLES: UserRole[] = [
+  UserRole.SECURITY_ADMIN,
+  UserRole.SOC_ANALYST,
+  UserRole.SECURITY_MANAGER,
+]
+
+/** The base role every account carries. */
+export const BASE_ROLE: UserRole = UserRole.USER
+
+/**
+ * The privileged role the account ALREADY holds, if any.
+ *
+ * `undefined` when the account holds none — the grant is legal.
+ */
+export function existingPrivilegedRole(roles: UserRole[]): UserRole | undefined {
+  return roles.find((role) => PRIVILEGED_ROLES.includes(role))
+}
+
+/**
+ * The reason a role grant must not be sent, or `null` when it is legal.
+ *
+ * Two reasons, both mirroring the backend:
+ *   - the account already holds a privileged role → the backend answers
+ *     409 (Separation of Duties, D03);
+ *   - the grant is to the administrator's OWN account → the backend answers
+ *     403 (an administrator may not approve themselves).
+ */
+export function roleGrantConflict(options: {
+  /** The roles the TARGET account currently holds. */
+  targetRoles: UserRole[]
+  /** The role the administrator wants to grant. */
+  requestedRole: UserRole
+  /** Is the target the administrator's own account? */
+  isSelf: boolean
+}): string | null {
+  const { targetRoles, requestedRole, isSelf } = options
+
+  if (isSelf && PRIVILEGED_ROLES.includes(requestedRole)) {
+    return 'Bạn không thể tự cấp vai trò đặc quyền cho chính mình — quyền này phải do quản trị viên khác cấp.'
+  }
+
+  const held = existingPrivilegedRole(targetRoles)
+  if (held && held === requestedRole) {
+    return `Tài khoản này đã có vai trò ${held}. Cấp lại sẽ không có tác dụng.`
+  }
+  if (held) {
+    return `Tài khoản này đã có vai trò đặc quyền ${held}. Theo nguyên tắc phân tách trách nhiệm, một tài khoản chỉ được giữ một vai trò đặc quyền — hãy thu hồi ${held} trước khi cấp ${requestedRole}.`
+  }
+
+  return null
 }
 
 /** Strip the query string and the fragment from a path. */

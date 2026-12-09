@@ -12,6 +12,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactElement, ReactNode } from 'react'
 import { AuthProvider } from '@/app/providers/AuthProvider'
 import { buildRoutes, type PageFactory } from '@/app/router/routes'
+import { SignedInHarness } from '@/test/SignedInHarness'
 import type { AuthApi } from '@/features/auth/useAuth'
 
 export function makeTestQueryClient(): QueryClient {
@@ -29,6 +30,14 @@ export interface RenderAppOptions extends Omit<RenderOptions, 'wrapper'> {
   queryClient?: QueryClient
   /** Override the page factory (the real feature screens come later). */
   createPage?: PageFactory
+  /**
+   * Sign the user in before rendering the tree.
+   *
+   * The screens that gate their mutations on the caller's roles need an
+   * AUTHENTICATED context; without it the role set is empty and every
+   * control is hidden for the wrong reason.
+   */
+  signedIn?: boolean
 }
 
 /**
@@ -42,6 +51,7 @@ export function renderWithProviders(
     api,
     initialEntries = ['/'],
     queryClient = makeTestQueryClient(),
+    signedIn = false,
     ...renderOptions
   } = options
 
@@ -49,7 +59,9 @@ export function renderWithProviders(
     return (
       <QueryClientProvider client={queryClient}>
         <AuthProvider api={api}>
-          <MemoryRouter initialEntries={initialEntries}>{children}</MemoryRouter>
+          <MemoryRouter initialEntries={initialEntries}>
+            {signedIn ? <SignedInHarness>{children}</SignedInHarness> : children}
+          </MemoryRouter>
         </AuthProvider>
       </QueryClientProvider>
     )

@@ -26,6 +26,7 @@ import { apiClient, __resetClientState } from '@/lib/api/client'
 import { __resetStore } from '@/lib/api/tokenStore'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import { renderWithProviders } from '@/test/renderApp'
+import { makeAuthApi } from '@/test/fixtures'
 
 import { PolicyListPage } from '@/features/policies/pages/PolicyListPage'
 import { PolicyDetailPage } from '@/features/policies/pages/PolicyDetailPage'
@@ -103,7 +104,8 @@ function renderList() {
     <Routes>
       <Route path="/policies" element={<PolicyListPage />} />
     </Routes>,
-    { initialEntries: ['/policies'] },
+    { initialEntries: ['/policies'], api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+      signedIn: true },
   )
 }
 
@@ -112,7 +114,11 @@ function renderDetail() {
     <Routes>
       <Route path="/policies/:policyId" element={<PolicyDetailPage />} />
     </Routes>,
-    { initialEntries: [`/policies/${POLICY_ID}`] },
+    {
+      initialEntries: [`/policies/${POLICY_ID}`],
+      api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+      signedIn: true,
+    },
   )
 }
 

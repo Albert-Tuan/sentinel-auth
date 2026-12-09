@@ -4,7 +4,7 @@
 # Provisions the three DISPOSABLE CI demo databases the M13 fixture tests
 # need:
 #
-#   sentinel_core_ci_demo      <- infra/postgres/schema-core-v3.3.sql
+#   sentinel_core_ci_demo      <- infra/postgres/schema-core-v3.4.sql
 #   sentinel_detection_ci_demo <- infra/postgres/schema-detection-v3.3.sql
 #   sentinel_ml_ci_demo        <- infra/postgres/schema-ml-service-v3.3.sql
 #
@@ -329,7 +329,7 @@ main() {
 
     local schema_file
     for schema_file in \
-        "schema-core-v3.3.sql" \
+        "schema-core-v3.4.sql" \
         "schema-detection-v3.3.sql" \
         "schema-ml-service-v3.3.sql"
     do
@@ -388,7 +388,7 @@ main() {
     done
 
     # --- Load the canonical schemas ---------------------------------------
-    load_schema "sentinel_core_ci_demo"      "schema-core-v3.3.sql"
+    load_schema "sentinel_core_ci_demo"      "schema-core-v3.4.sql"
     load_schema "sentinel_detection_ci_demo" "schema-detection-v3.3.sql"
     load_schema "sentinel_ml_ci_demo"        "schema-ml-service-v3.3.sql"
 

@@ -90,7 +90,7 @@ create_db_if_missing "$ML_DB"
 echo ""
 echo "[init] Loading schemas..."
 
-run_sql "$CORE_DB"      "$SCHEMA_DIR/schema-core-v3.3.sql"
+run_sql "$CORE_DB"      "$SCHEMA_DIR/schema-core-v3.4.sql"
 run_sql "$DETECTION_DB" "$SCHEMA_DIR/schema-detection-v3.3.sql"
 run_sql "$ML_DB"       "$SCHEMA_DIR/schema-ml-service-v3.3.sql"
 

@@ -237,7 +237,7 @@ def bootstrapped(core_engine, detection_engine, ml_engine):
     marker are ever touched - see :func:`_assert_disposable`.
     """
     for engine, filename in (
-        (core_engine, "schema-core-v3.3.sql"),
+        (core_engine, "schema-core-v3.4.sql"),
         (detection_engine, "schema-detection-v3.3.sql"),
         (ml_engine, "schema-ml-service-v3.3.sql"),
     ):

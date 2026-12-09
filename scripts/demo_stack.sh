@@ -59,6 +59,64 @@ source "${REPO_ROOT}/scripts/cors_origins.sh"
 : "${APP_READY_TIMEOUT:=120}"
 : "${FRONTEND_READY_TIMEOUT:=120}"
 
+# ---------------------------------------------------------------------------
+# THE PINNED RUNTIME
+#
+# The demo must run on the SAME Python and Node the CI matrix validates
+# (Python 3.11/3.12, Node 22).  A bare `python3` resolves to whatever the
+# distribution happens to ship — on this machine that is Python 3.14, which
+# is OUTSIDE the tested matrix.  The stack therefore pins its interpreter
+# explicitly:
+#
+#   * the repository's own virtualenv, when it holds a 3.12 interpreter
+#   * otherwise a `python3.12` on PATH
+#
+# Node is pinned the same way: the `node` on PATH may be a newer major
+# version than the one the CI exercises, so Node 22 is preferred.
+#
+# Both pins can be overridden with DEMO_PYTHON / DEMO_NODE.
+# ---------------------------------------------------------------------------
+: "${DEMO_PYTHON:=}"
+: "${DEMO_NODE:=}"
+
+resolve_python() {
+    if [ -n "${DEMO_PYTHON}" ]; then
+        printf '%s' "${DEMO_PYTHON}"
+        return 0
+    fi
+    local candidate
+    for candidate in "${REPO_ROOT}/.venv/bin/python3.12" python3.12; do
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            printf '%s' "${candidate}"
+            return 0
+        fi
+    done
+    # No 3.12 anywhere: fall back to `python3` and say so out loud.
+    printf '%s' "python3"
+}
+
+resolve_node() {
+    if [ -n "${DEMO_NODE}" ]; then
+        printf '%s' "${DEMO_NODE}"
+        return 0
+    fi
+    local candidate
+    for candidate in /usr/bin/node node; do
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            # Prefer a Node whose major version is 22.
+            if "${candidate}" --version 2>/dev/null | grep -qE '^v22\.'; then
+                printf '%s' "${candidate}"
+                return 0
+            fi
+            [ -z "${NODE_FALLBACK:-}" ] && NODE_FALLBACK="${candidate}"
+        fi
+    done
+    printf '%s' "${NODE_FALLBACK:-node}"
+}
+
+PYTHON_BIN="$(resolve_python)"
+NODE_BIN="$(resolve_node)"
+
 log()  { printf '\033[1m[demo]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[demo]\033[0m %s\n' "$*" >&2; }
 fail() { printf '\033[31m[demo] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -80,11 +138,50 @@ load_env() {
     if [ ! -f "${DEMO_ENV_FILE}" ]; then
         fail "the demo environment file '${DEMO_ENV_FILE}' does not exist. Create it with: cp .env.demo.example .env.demo — and then fill in POSTGRES_PASSWORD and INTERNAL_SECRET."
     fi
+
+    # The environment file must be the DEMO environment.  A retired hotfix
+    # script left `DEMO_ENV_FILE` pointing at its own file in the shell of
+    # whoever ran it, and every later `demo_stack.sh` call inherited that
+    # value.  The stack then loaded the WRONG file: the wrong ports, the
+    # wrong database names, the wrong compose project — while still
+    # looking like it worked.
+    #
+    # The demo environment is identified by its content, not by its path:
+    # it must name the demo databases and the demo ports.
+    case "${DEMO_ENV_FILE}" in
+        *hotfix*|*entdemo*|*rehearsal*)
+            fail "DEMO_ENV_FILE points at '${DEMO_ENV_FILE}', which is not the demo environment. The demo stack reads .env.demo. Run it in a clean shell:  env -u DEMO_ENV_FILE -u COMPOSE_PROJECT_NAME scripts/demo_stack.sh <command>"
+            ;;
+    esac
+
     log "loading ${DEMO_ENV_FILE##*/}"
     set -a
     # shellcheck disable=SC1090
     . "${DEMO_ENV_FILE}"
     set +a
+
+    # The compose project must be the demo project.  A leaked
+    # COMPOSE_PROJECT_NAME would point the infrastructure layer at another
+    # stack's containers.
+    case "${COMPOSE_PROJECT_NAME}" in
+        sentinel-auth-demo) ;;
+        *) fail "COMPOSE_PROJECT_NAME is '${COMPOSE_PROJECT_NAME}'; the demo stack owns 'sentinel-auth-demo'. Run it in a clean shell:  env -u COMPOSE_PROJECT_NAME scripts/demo_stack.sh <command>" ;;
+    esac
+
+    # The demo environment must name the demo databases and the demo ports.
+    local db port
+    for db in "${CORE_DB:-}" "${DETECTION_DB:-}" "${ML_DB:-}"; do
+        case "${db}" in
+            *_demo) ;;
+            *) fail "the database '${db}' does not carry the '_demo' marker. The demo stack must never be pointed at a shared, an owner or a rehearsal database." ;;
+        esac
+    done
+    for port in "${APP_PORT:-}" "${VITE_DEV_PORT:-}" "${POSTGRES_PORT:-}" "${REDIS_PORT:-}" "${MFA_SMTP_PORT:-}"; do
+        case "${port}" in
+            58000|55173|55432|56379|51025) ;;
+            *) fail "port ${port} is not one of the demo ports (58000/55173/55432/56379/51025). The demo environment file '${DEMO_ENV_FILE}' looks wrong." ;;
+        esac
+    done
 }
 
 # -----------------------------------------------------------------------------
@@ -392,12 +489,12 @@ stage_schemas() {
     local repo_schema_dir="${REPO_ROOT}/infra/postgres"
     local init_script="${repo_schema_dir}/init/00-init-databases.sh"
     local schemas=(
-        "schema-core-v3.3.sql"
+        "schema-core-v3.4.sql"
         "schema-detection-v3.3.sql"
         "schema-ml-service-v3.3.sql"
     )
 
-    for required in "${init_script}" "${repo_schema_dir}/schema-core-v3.3.sql" \
+    for required in "${init_script}" "${repo_schema_dir}/schema-core-v3.4.sql" \
                      "${repo_schema_dir}/schema-detection-v3.3.sql" \
                      "${repo_schema_dir}/schema-ml-service-v3.3.sql"; do
         [ -f "${required}" ] || fail "the canonical schema file is missing: ${required}"
@@ -580,7 +677,7 @@ start_smtp_sink() {
         *) otp_log="${REPO_ROOT}/${otp_log}" ;;
     esac
     mkdir -p "$(dirname "${otp_log}")"
-    nohup python3 scripts/ci_smtp_sink.py \
+    nohup "${PYTHON_BIN}" scripts/ci_smtp_sink.py \
         --host 127.0.0.1 --port "${MFA_SMTP_PORT}" \
         --log "${otp_log}" \
         >> "${sink_log}" 2>&1 &
@@ -593,7 +690,7 @@ start_smtp_sink() {
     printf '%s\n' "${otp_log}" > "${DEMO_STATE_DIR}/otp-log.path"
     local deadline=$(( SECONDS + 20 ))
     while [ "${SECONDS}" -lt "${deadline}" ]; do
-        if python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',${MFA_SMTP_PORT})); s.close()" 2>/dev/null; then
+        if "${PYTHON_BIN}" -c "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',${MFA_SMTP_PORT})); s.close()" 2>/dev/null; then
             log "  the SMTP sink is listening (pid $(process_pid smtp))"
             return 0
         fi
@@ -638,7 +735,7 @@ start_api() {
         ${ML_MODEL_PATH:+ML_MODEL_PATH="${ML_MODEL_PATH}"} \
         MFA_SMTP_HOST="${MFA_SMTP_HOST:-127.0.0.1}" \
         MFA_SMTP_PORT="${MFA_SMTP_PORT}" \
-        nohup python3 -m uvicorn app.main:app \
+        nohup "${PYTHON_BIN}" -m uvicorn app.main:app \
             --host "${APP_HOST}" --port "${APP_PORT}" \
             >> "${api_log}" 2>&1 &
     echo $! > "$(pid_file api)"
@@ -694,10 +791,17 @@ start_frontend() {
     #
     # The process runs in its own session (``setsid``) so that the whole
     # process group can be signalled when the stack stops.
+    #
+    # ``vite`` is a shell shim whose shebang resolves ``node`` from PATH.
+    # The PATH below is prefixed with the directory of the PINNED Node, so
+    # the dev server runs on the Node the CI matrix exercises (22) and not
+    # on whichever ``node`` happens to be first on the owner's PATH.
+    local node_dir
+    node_dir="$(dirname "${NODE_BIN}")"
     (
         cd frontend || exit 1
         env -i \
-            PATH="${PATH}" \
+            PATH="${node_dir}:${PATH}" \
             HOME="${HOME}" \
             VITE_DEV_PORT="${VITE_DEV_PORT}" \
             VITE_DEV_API_TARGET="http://${APP_HOST}:${APP_PORT}" \
@@ -833,6 +937,10 @@ cmd_reset() {
 cmd_status() {
     load_env
 
+    log "runtime:"
+    log "  python  ${PYTHON_BIN} ($("${PYTHON_BIN}" --version 2>&1))"
+    log "  node    ${NODE_BIN} ($("${NODE_BIN}" --version 2>&1))"
+
     log "infrastructure:"
     compose_ps
 
@@ -857,7 +965,7 @@ cmd_status() {
     if [ -z "${ready}" ]; then
         warn "  the API is not answering - the readiness state is unknown"
     else
-        printf '%s\n' "${ready}" | python3 -c "
+        printf '%s\n' "${ready}" | "${PYTHON_BIN}" -c "
 import json, sys
 try:
     payload = json.load(sys.stdin)
@@ -890,6 +998,20 @@ cmd_logs_all() {
     done
 }
 
+cmd_seed() {
+    load_env
+    validate_config
+    log "seeding the demo fixtures"
+
+    # The manifest MUST be written together with the fixtures: the
+    # scenario script reads the manifest to learn the deterministic ids of
+    # the accounts, the alerts and the policies.  A manifest left over
+    # from an earlier seed describes fixtures that no longer exist, and
+    # the scenarios then fail with a KeyError on a missing account.
+    "${PYTHON_BIN}" scripts/demo_seed_demo.py \
+        --seed --manifest-out "${DEMO_STATE_DIR}/fixture-manifest.json"
+}
+
 cmd_verify() {
     load_env
     validate_config
@@ -908,7 +1030,7 @@ cmd_verify() {
     export CORE_DATABASE_URL DETECTION_DATABASE_URL ML_DATABASE_URL
     export DEMO_API_BASE_URL="${CORE_APP_URL}"
 
-    python3 scripts/demo_scenarios.py --all
+    "${PYTHON_BIN}" scripts/demo_scenarios.py --all
 }
 
 usage() {
@@ -919,6 +1041,7 @@ usage: scripts/demo_stack.sh <command>
   stop      stop everything (the demo volumes are KEPT)
   restart   stop and start again (the data must survive)
   status    show what is running and the real state of Core, Detection and ML
+  seed      write the demo fixtures and the manifest they are described by
   verify    run the demo acceptance checks (the demo scenarios)
   logs      tail the API log
   logs-all  show the tail of every component log
@@ -926,6 +1049,11 @@ usage: scripts/demo_stack.sh <command>
 
 The demo stack reads `.env.demo`; `scripts/deploy_local.sh` keeps reading
 `.env`.  The two deployments have their own ports and their own databases.
+
+If the shell still carries the variables of another stack, the demo stack
+refuses to run.  Start it from a clean shell:
+
+  env -u DEMO_ENV_FILE -u COMPOSE_PROJECT_NAME scripts/demo_stack.sh <command>
 EOF
 }
 
@@ -937,6 +1065,7 @@ main() {
         restart)  cmd_restart ;;
         reset)    cmd_reset ;;
         status)   cmd_status ;;
+        seed)     cmd_seed ;;
         verify)   cmd_verify ;;
         logs)     cmd_logs ;;
         logs-all) cmd_logs_all ;;

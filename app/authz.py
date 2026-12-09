@@ -39,6 +39,37 @@ def generate_opaque_token() -> str:
 
 
 # =============================================================================
+# Canonical role vocabulary
+# =============================================================================
+
+#: The base role every account carries.
+#:
+#: It is NOT optional: the base role is what makes the account a customer of
+#: the system at all (self-service, sessions, trusted devices, MFA).  A
+#: privileged role is an ADDITION to it, never a replacement.
+BASE_ROLE = "USER"
+
+#: The roles that carry elevated authority.
+#:
+#: They are mutually exclusive (Separation of Duties, decision D03): an
+#: account may hold AT MOST ONE of them.  The base role ``USER`` is not in
+#: this set and is never affected by that rule.
+PRIVILEGED_ROLES: FrozenSet[str] = frozenset({
+    "SECURITY_ADMIN",
+    "SOC_ANALYST",
+    "SECURITY_MANAGER",
+})
+
+#: Every role the backend knows about.
+ALL_ROLES: FrozenSet[str] = frozenset({BASE_ROLE}) | PRIVILEGED_ROLES
+
+
+def is_privileged_role(role_id: str) -> bool:
+    """True when the role id names one of the mutually exclusive roles."""
+    return role_id in PRIVILEGED_ROLES
+
+
+# =============================================================================
 # Auth context
 # =============================================================================
 
@@ -162,6 +193,65 @@ def require_roles(*allowed_roles: str):
         return ctx
 
     return _guard
+
+
+# =============================================================================
+# Separation of Duties — shared conflict detection
+# =============================================================================
+
+#: The HTTP status the backend answers a Separation-of-Duties conflict with.
+#:
+#: It is a 409 (Conflict), not a 400 and not a 422: the request was
+#: well-formed and the caller was allowed to make it, but the account's
+#: current role state makes it impossible to satisfy.  The account would
+#: end up with two mutually exclusive privileged roles.
+SOD_CONFLICT_STATUS = 409
+
+#: The message a Separation-of-Duties conflict is reported with.
+#:
+#: It names the roles that already conflict so the administrator does not
+#: have to look them up, and it states the rule so the administrator knows
+#: what to do next.
+SOD_CONFLICT_DETAIL = (
+    "Separation of Duties: an account may hold at most one privileged role "
+    "(SECURITY_ADMIN, SOC_ANALYST, SECURITY_MANAGER). "
+    "Revoke the existing privileged role before granting another one."
+)
+
+
+def privileged_roles_of(role_ids) -> list:
+    """Return the privileged roles contained in ``role_ids``.
+
+    The result is sorted so the conflict message is deterministic.
+    """
+    return sorted(role_id for role_id in role_ids if is_privileged_role(role_id))
+
+
+def sod_conflict_detail(existing_privileged: list, requested_role: str) -> str:
+    """Build the 409 detail for a Separation-of-Duties conflict.
+
+    The message names the role the account already holds and the role the
+    administrator tried to grant, because "409" alone does not tell the
+    administrator WHICH conflict they have to resolve.
+    """
+    existing = ", ".join(existing_privileged) or "(none)"
+    return (
+        f"{SOD_CONFLICT_DETAIL} The account already holds: {existing}. "
+        f"Requested: {requested_role}."
+    )
+
+
+def raise_sod_conflict(existing_privileged: list, requested_role: str) -> None:
+    """Raise the controlled 409 for a Separation-of-Duties conflict.
+
+    Raises:
+        HTTPException: with status 409 and a message that names the
+            conflicting roles.
+    """
+    raise HTTPException(
+        status_code=SOD_CONFLICT_STATUS,
+        detail=sod_conflict_detail(existing_privileged, requested_role),
+    )
 
 
 # =============================================================================

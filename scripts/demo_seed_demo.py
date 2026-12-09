@@ -230,11 +230,47 @@ DEMO_USERS: List[Dict[str, Any]] = [
         "admin_mfa_required": False,
         "password_env": "DEMO_MANAGER_PASSWORD",
     },
+    {
+        # The DEVICE-TRUST account.
+        #
+        # The trusted-device flow (Scenario B) refuses to run while
+        # Detection holds the login for an MFA challenge.  The account it
+        # uses must therefore be a CLEAN one: the seed gives ``demo_user``
+        # deliberate failure fixtures, because the SOC scenarios need an
+        # account with a real failure history.  Reusing that account for
+        # the device flow made the two scenarios contradict each other —
+        # the fixtures that Scenario C needs are exactly what Scenario B
+        # must not have.
+        #
+        # A dedicated account keeps both true at once, and it also keeps the
+        # failure history of ``demo_user`` untouched by the device flow.
+        "key": "device",
+        "username": "demo_device",
+        "email": "demo_device@example.test",
+        "full_name": "Demo Device Trust",
+        "roles": ("USER",),
+        "admin_mfa_required": False,
+        "password_env": "DEMO_USER_PASSWORD",
+    },
 ]
 
 #: The default demo password, used when the environment does not supply
 #: one.  It is a DEMO credential for a throwaway database.
 DEFAULT_DEMO_PASSWORD = "DemoPass!2026"
+
+#: The source IP of the DEVICE-TRUST account.
+#:
+#: The trusted-device flow has to run from a stable address.  Detection
+#: scores every login against the account's IP history, and an account
+#: that suddenly appears from a second address trips the ``imposible_ip``
+#: rule — the pending request is then refused with 409.  The scenario
+#: sends this very address on every run, and the seed records it as the
+#: account's first appearance, so the history never jumps.
+DEVICE_TRUST_IP = "198.51.100.62"
+
+#: The username of the device-trust account.  It is the ONLY account
+#: whose live login history the seed is allowed to remove.
+DEVICE_TRUST_USERNAME = "demo_device"
 
 #: The alert fixtures.  Each entry pins the risk level and the status the
 #: SOC screens must be able to render.
@@ -468,14 +504,18 @@ def seed_core(session) -> Dict[str, Any]:
     session.flush()
 
     # --- the IP addresses the sessions point at --------------------------
+    #
+    # The lookup is by the ADDRESS, not only by the deterministic id: an
+    # address can also reach the table through the live traffic of the
+    # API, which mints its own row.  Inserting it a second time would
+    # violate the unique constraint on ``ip_address``.
     ip_ids: Dict[str, str] = {}
-    for ip in ("127.0.0.1", "203.0.113.11", "198.51.100.31"):
-        ip_id = fixture_id(NS_IP, ip)
-        row = session.query(IpAddress).filter(IpAddress.id == ip_id).one_or_none()
+    for ip in ("127.0.0.1", "203.0.113.11", "198.51.100.31", DEVICE_TRUST_IP):
+        row = session.query(IpAddress).filter(IpAddress.ip_address == ip).one_or_none()
         if row is None:
-            row = IpAddress(id=ip_id, ip_address=ip)
+            row = IpAddress(id=fixture_id(NS_IP, ip), ip_address=ip)
             session.add(row)
-        ip_ids[ip] = ip_id
+        ip_ids[ip] = str(row.id)
     session.flush()
 
     # --- the active sessions ----------------------------------------------
@@ -488,6 +528,7 @@ def seed_core(session) -> Dict[str, Any]:
         ("user", "demo_user", "127.0.0.1", "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0"),
         ("analyst", "demo_analyst", "127.0.0.1", "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0"),
         ("manager", "demo_manager", "127.0.0.1", "Mozilla/5.0 (Windows NT 10.0) Edge/120.0"),
+        ("device", "demo_device", DEVICE_TRUST_IP, "Mozilla/5.0 (iPad) Safari/17.0"),
     ]
     for key, username, ip, agent in session_specs:
         user_id = user_ids[key]
@@ -899,6 +940,115 @@ def seed_detection(session, core_manifest: Dict[str, Any]) -> Dict[str, Any]:
             "login_attempt_id": attempt_id,
             "subject_user_id": subject_user_id,
         }
+
+    # --- the live history of the device account ----------------------------
+    #
+    # The device-trust account has to look CLEAN to Detection, otherwise
+    # the trusted-device flow is refused with 409 before it even starts:
+    # a failed attempt trips ``multiple_failures``, and an account that
+    # appears from a second address trips ``imposible_ip``.
+    #
+    # The account has no seeded fixtures of its own — it exists only for
+    # the device flow — so the live rows of a previous rehearsal are
+    # removed here.  The rows are NOT demo fixtures: they are the traffic
+    # of an earlier run, and keeping them would make the demo
+    # non-reproducible.
+    #
+    # The scope is the account itself: ONLY the rows of the
+    # ``demo_device`` account are touched, and the risk assessment of
+    # such an attempt is removed together with its attempt.  No other
+    # account's rows are read, let alone deleted.
+    #
+    # The deletion is expressed as a bulk delete over an id list, the
+    # SAME shape the cleanup path uses: the ids are collected first, and
+    # only those ids are removed.  That keeps the scope visible and
+    # machine-checkable — a bulk ``delete()`` without an id list could
+    # reach any row, and the demo must never do that.
+    stale_ids = [
+        str(row.id)
+        for row in session.query(LoginAttempt.id)
+        .filter(LoginAttempt.username_attempted == DEVICE_TRUST_USERNAME)
+        .all()
+    ]
+    if stale_ids:
+        stale_assessment_ids = [
+            str(row.id)
+            for row in session.query(RiskAssessment.id)
+            .filter(RiskAssessment.login_attempt_id.in_(stale_ids))
+            .all()
+        ]
+        if stale_assessment_ids:
+            session.query(RiskAssessment).filter(
+                RiskAssessment.id.in_(stale_assessment_ids)
+            ).delete(synchronize_session=False)
+        session.query(LoginAttempt).filter(
+            LoginAttempt.id.in_(stale_ids)
+        ).delete(synchronize_session=False)
+        session.flush()
+        print(
+            f"[demo-seed] the device account's live history was reset "
+            f"({len(stale_ids)} attempts)"
+        )
+
+    # --- the device account's KNOWN address --------------------------------
+    #
+    # The device-trust account must already KNOW the address the scenario
+    # sends from, otherwise the FIRST request of the flow is the account's
+    # first appearance of that address — and the ``impossible_travel``
+    # rule ("The IP address is new for this account") holds the login for
+    # an MFA challenge.  The trusted-device request is then refused with
+    # 409 before the flow even starts.
+    #
+    # A seeded, CLEAN attempt from that address makes the address known
+    # from the beginning.  The attempt carries no failure, so no failure
+    # rule is triggered either.
+    device_attempt_id = fixture_id(NS_ATTEMPT, "device_trust")
+    device_attempt = (
+        session.query(LoginAttempt).filter(LoginAttempt.id == device_attempt_id).one_or_none()
+    )
+    if device_attempt is None:
+        device_attempt = LoginAttempt(id=device_attempt_id)
+        session.add(device_attempt)
+    device_attempt.event_id = fixture_id(NS_ATTEMPT, "device_trust:event")
+    device_attempt.user_id = user_ids.get("device")
+    device_attempt.username_attempted = DEVICE_TRUST_USERNAME
+    device_attempt.outcome = "success"
+    device_attempt.mfa_used = False
+    device_attempt.ip_address = DEVICE_TRUST_IP
+    device_attempt.user_agent = "Mozilla/5.0 (iPad) Safari/17.0"
+    device_attempt.device_fingerprint = None
+    device_attempt.status = "processed"
+    device_attempt.request_id = fixture_id(NS_ATTEMPT, "device_trust:request")
+    device_attempt.policy_id = manifest["policies"]["active"]["id"]
+    device_attempt.risk_level = "low"
+    device_attempt.detection_decision = "allow"
+    device_attempt.timestamp = _hours_ago(6)
+    device_attempt.primary_alert_id = None
+    session.flush()
+
+    device_assessment_id = fixture_id(NS_ASSESSMENT, "device_trust")
+    device_assessment = (
+        session.query(RiskAssessment)
+        .filter(RiskAssessment.id == device_assessment_id)
+        .one_or_none()
+    )
+    if device_assessment is None:
+        device_assessment = RiskAssessment(id=device_assessment_id)
+        session.add(device_assessment)
+    device_assessment.login_attempt_id = device_attempt_id
+    device_assessment.policy_id = manifest["policies"]["active"]["id"]
+    device_assessment.rule_score = 0.0
+    device_assessment.ml_score = 0.05
+    device_assessment.combined_score = 0.03
+    device_assessment.ml_status = "success"
+    device_assessment.ml_model_version = "v2-isolation-forest-rba-experimental"
+    device_assessment.rule_hits = []
+    device_assessment.ml_reason_codes = []
+    device_assessment.ml_features_used = {}
+    device_assessment.risk_level = "low"
+    device_assessment.decision = "allow"
+    device_assessment.created_at = _hours_ago(6)
+    session.flush()
 
     session.commit()
     return manifest

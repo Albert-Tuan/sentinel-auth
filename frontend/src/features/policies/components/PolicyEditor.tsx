@@ -51,6 +51,18 @@ export interface PolicyEditorProps {
   /** The editor renders but does not submit. */
   readOnly?: boolean
   /**
+   * Why the editor is read-only.
+   *
+   * There are TWO reasons and they must not be blurred together:
+   *   - the policy was frozen (it has been in service) — the default text;
+   *   - the CALLER may not write policies at all (a read-only reader such
+   *     as the `SOC_ANALYST`).
+   *
+   * Without this the same banner would tell the analyst their policy was
+   * frozen when the real reason is that the analyst cannot write.
+   */
+  readOnlyNote?: string
+  /**
    * Reports whether the draft differs from the server's copy.
    *
    * The screen that owns the ACTIVATION needs it: activation puts the
@@ -197,6 +209,7 @@ function snapshotsEqual(a: DraftSnapshot, b: DraftSnapshot): boolean {
 export function PolicyEditor({
   policy,
   readOnly = false,
+  readOnlyNote,
   onDirtyChange,
 }: PolicyEditorProps) {
   const queryClient = useQueryClient()
@@ -475,7 +488,8 @@ export function PolicyEditor({
           role="status"
           className="border border-l-4 border-border border-l-warning bg-surface-raised p-3 text-sm text-text-muted"
         >
-          Chế độ chỉ đọc — chính sách đã từng được kích hoạt nên không thể sửa.
+          {readOnlyNote ??
+            'Chế độ chỉ đọc — chính sách đã từng được kích hoạt nên không thể sửa.'}
         </div>
       )}
 

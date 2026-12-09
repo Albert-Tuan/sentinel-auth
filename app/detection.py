@@ -1346,10 +1346,17 @@ def _same_instant(left: datetime, right: datetime) -> bool:
 
 @policy_router.get("", response_model=list)
 async def list_policies(
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER", "SOC_ANALYST")),
     db=Depends(get_detection_db),
 ) -> list:
-    """List every policy, newest first. SECURITY_ADMIN or SECURITY_MANAGER only."""
+    """List every policy, newest first.
+
+    Allowed roles: SECURITY_ADMIN, SECURITY_MANAGER or SOC_ANALYST.
+
+    Decision D09: the SOC may READ the policy list — the analyst has to
+    know which rules produced the alert in front of them.  This is a READ
+    endpoint; it grants no lifecycle right at all.
+    """
     policies = db.query(Policy).order_by(Policy.created_at.desc()).all()
     return [
         {
@@ -1369,21 +1376,18 @@ async def list_policies(
 @policy_router.get("/{policy_id}", response_model=PolicyDetail)
 async def get_policy(
     policy_id: UUID,
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER", "SOC_ANALYST")),
     db=Depends(get_detection_db),
 ) -> PolicyDetail:
-    """Return the full detail of one policy.  SECURITY_ADMIN or SECURITY_MANAGER only.
+    """Return the full detail of one policy.
 
-    The listing endpoint returns a *summary* (it deliberately does not
-    expose the rules or the config), so a client that wants to edit a
-    policy has no way to read the current state, and therefore no way to
-    obtain the ``updated_at`` token the edit endpoint requires.  This
-    endpoint closes that gap.
+    Allowed roles: SECURITY_ADMIN, SECURITY_MANAGER or SOC_ANALYST.
 
-    It is a READ endpoint and it does not extend the policy lifecycle:
-    it exposes exactly the same payload the create and edit endpoints
-    already return (``PolicyDetail``), it never writes, and it does not
-    change how a policy is scored.
+    Decision D09: the SOC may READ the policy detail.  This endpoint is a
+    READ endpoint and it does not extend the policy lifecycle: it exposes
+    exactly the same payload the create and edit endpoints already
+    return (``PolicyDetail``), it never writes, and it does not change
+    how a policy is scored.
 
     ``updated_at`` is returned with full microsecond precision so the
     value can be sent straight back as ``expected_updated_at`` without

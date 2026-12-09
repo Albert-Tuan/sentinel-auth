@@ -548,7 +548,7 @@ def pg_engines() -> Dict[str, Engine]:
         pytest.skip(f"NOT RUN - cannot reach the test PostgreSQL server: {exc}")
 
     try:
-        _rebuild(engines["core"], "schema-core-v3.3.sql")
+        _rebuild(engines["core"], "schema-core-v3.4.sql")
         _rebuild(engines["detection"], "schema-detection-v3.3.sql")
         _rebuild(engines["ml"], "schema-ml-service-v3.3.sql")
     except Exception as exc:  # noqa: BLE001 - a broken schema is a hard error
