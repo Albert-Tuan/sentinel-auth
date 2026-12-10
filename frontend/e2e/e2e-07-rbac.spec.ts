@@ -39,8 +39,25 @@ import { apiRequest } from './support/api'
 import { otpOffset, waitForCode } from './support/otp'
 import { resetRateLimits } from './support/fixtureBridge'
 import type { FixtureManifest } from './support/manifest'
+import type { Page } from '@playwright/test'
 
-/** A section of the application, with the role that may enter it. */
+/**
+ * The guarded sections of the route table.
+ *
+ * The table is the SINGLE SOURCE OF TRUTH of the frontend
+ * (`src/app/router/policy.ts`), and the backend contracts mirror it
+ * one-to-one after M14 (decisions D01 and D09):
+ *
+ *   /alerts            → SOC_ANALYST | SECURITY_MANAGER
+ *   /policies          → SECURITY_ADMIN | SECURITY_MANAGER | SOC_ANALYST
+ *                        (D09: the SOC and the Manager may READ the
+ *                         policies; only the Admin may WRITE them)
+ *   /admin/users       → SECURITY_ADMIN
+ *   /admin/audit-logs  → SECURITY_ADMIN | SECURITY_MANAGER
+ *                        (D09: the Manager may read the audit trail)
+ *   /manager/*         → SECURITY_MANAGER
+ *   /sessions, /devices, /profile → every authenticated user
+ */
 interface Section {
   /** The section id of the route table. */
   id: string
@@ -50,30 +67,40 @@ interface Section {
   heading: string
 }
 
-/**
- * The sections of the route table, with the roles that may enter them.
- *
- * The table is the SINGLE SOURCE OF TRUTH of the frontend
- * (`src/app/router/policy.ts`), and the backend contracts mirror it
- * one-to-one:
- *
- *   /alerts    → SOC_ANALYST | SECURITY_MANAGER
- *   /policies  → SECURITY_ADMIN | SECURITY_MANAGER
- *   /admin/*   → SECURITY_ADMIN
- *   /manager/* → SECURITY_MANAGER
- *   /sessions, /devices, /profile → every authenticated user
- */
-const ROLE_SECTIONS: Section[] = [
-  { id: 'alerts', path: '/alerts', heading: 'Hàng đợi cảnh báo' },
-  { id: 'policies', path: '/policies', heading: 'Chính sách phát hiện' },
-  { id: 'admin', path: '/admin/users', heading: 'Quản lý người dùng' },
-  { id: 'manager', path: '/manager/dashboard', heading: 'Bảng điều khiển quản lý' },
+const SECTIONS = {
+  alerts: { id: 'alerts', path: '/alerts', heading: 'Hàng đợi cảnh báo' },
+  policies: { id: 'policies', path: '/policies', heading: 'Chính sách phát hiện' },
+  adminUsers: { id: 'admin-users', path: '/admin/users', heading: 'Quản lý người dùng' },
+  auditLogs: {
+    id: 'audit-logs',
+    path: '/admin/audit-logs',
+    heading: 'Nhật ký kiểm toán',
+  },
+  manager: {
+    id: 'manager',
+    path: '/manager/dashboard',
+    heading: 'Bảng điều khiển quản lý',
+  },
+  selfService: { id: 'self-service', path: '/sessions', heading: 'Phiên đăng nhập' },
+} satisfies Record<string, Section>
+
+/** Every guarded section: a plain USER may enter none of them. */
+const GUARDED_SECTIONS: Section[] = [
+  SECTIONS.alerts,
+  SECTIONS.policies,
+  SECTIONS.adminUsers,
+  SECTIONS.auditLogs,
+  SECTIONS.manager,
 ]
 
-/** The sections every authenticated user may enter. */
-const SELF_SERVICE: Section[] = [
-  { id: 'self-service', path: '/sessions', heading: 'Phiên đăng nhập' },
-]
+/** The heading of the forbidden screen the guard redirects to. */
+const FORBIDDEN_HEADING = 'Không đủ quyền truy cập'
+
+/** Assert that the guard redirected the browser to the forbidden screen. */
+async function expectForbidden(page: Page): Promise<void> {
+  await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
+  await expect(page.getByRole('heading', { name: FORBIDDEN_HEADING })).toBeVisible()
+}
 
 test.describe('E2E-07 — RBAC', () => {
   test('hides the sections a role may not enter and shows the forbidden screen', async ({
@@ -83,16 +110,14 @@ test.describe('E2E-07 — RBAC', () => {
     await loginAndWait(page, manifest, 'user')
 
     // The plain user reaches the self-service screens.
-    for (const section of SELF_SERVICE) {
-      await navigateTo(page, section.path)
-      await expect(page.getByRole('heading', { name: section.heading })).toBeVisible({
-        timeout: 20_000,
-      })
-    }
+    await navigateTo(page, SECTIONS.selfService.path)
+    await expect(
+      page.getByRole('heading', { name: SECTIONS.selfService.heading }),
+    ).toBeVisible({ timeout: 20_000 })
 
     // The sidebar offers NOTHING of the guarded sections: a link that
     // would answer 403 is not shown in the first place.
-    for (const section of ROLE_SECTIONS) {
+    for (const section of GUARDED_SECTIONS) {
       await expect(
         page.locator(`a[href="${section.path}"]`),
         `the sidebar offers '${section.path}' to a plain USER`,
@@ -104,13 +129,9 @@ test.describe('E2E-07 — RBAC', () => {
     // A hidden link is not a guard.  The URL is opened from INSIDE the
     // document, so this exercises the ROLE guard independently of the
     // SESSION-LITE restoration flow.
-    for (const section of ROLE_SECTIONS) {
+    for (const section of GUARDED_SECTIONS) {
       await navigateClientSide(page, section.path)
-
-      await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
-      await expect(
-        page.getByRole('heading', { name: 'Không đủ quyền truy cập' }),
-      ).toBeVisible()
+      await expectForbidden(page)
     }
   })
 
@@ -118,44 +139,65 @@ test.describe('E2E-07 — RBAC', () => {
     page,
     manifest,
   }) => {
-    // The analyst enters the alert queue and nothing else.
+    // ----------------------------------------------------------------
+    // The analyst: the alert queue, and a READ-ONLY policy section (D09)
+    // ----------------------------------------------------------------
     await loginAndWait(page, manifest, 'analyst')
 
-    await navigateTo(page, '/alerts')
-    await expect(page.getByRole('heading', { name: 'Hàng đợi cảnh báo' })).toBeVisible({
+    await navigateTo(page, SECTIONS.alerts.path)
+    await expect(page.getByRole('heading', { name: SECTIONS.alerts.heading })).toBeVisible({
       timeout: 20_000,
     })
 
-    for (const section of [
-      ROLE_SECTIONS.find((entry) => entry.id === 'policies')!,
-      ROLE_SECTIONS.find((entry) => entry.id === 'admin')!,
-      ROLE_SECTIONS.find((entry) => entry.id === 'manager')!,
-    ]) {
+    // D09: the SOC reads the policies.  The heading proves the screen is
+    // really rendered, not just that the URL stayed.
+    await navigateTo(page, SECTIONS.policies.path)
+    await expect(page.getByRole('heading', { name: SECTIONS.policies.heading })).toBeVisible({
+      timeout: 20_000,
+    })
+
+    // The analyst may read an existing policy detail (D09)...
+    const policyId = manifest.detection.policies.active.id
+    await navigateClientSide(page, `/policies/${policyId}`)
+    await expect(page).toHaveURL(new RegExp(`/policies/${policyId}($|\\?)`), {
+      timeout: 20_000,
+    })
+    // ...and the editor is read-only there: no write control is offered.
+    await expect(page.locator('#policy-name')).toBeDisabled({ timeout: 20_000 })
+    await expect(page.getByText('Chế độ chỉ đọc', { exact: false }).first()).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Kích hoạt chính sách' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Lưu thay đổi' })).toHaveCount(0)
+
+    // The sections the analyst may NOT enter.
+    for (const section of [SECTIONS.adminUsers, SECTIONS.auditLogs, SECTIONS.manager]) {
       await navigateClientSide(page, section.path)
-      await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
+      await expectForbidden(page)
     }
 
     // The refusal does not end the session: the analyst is still signed
     // in and can go back to a screen it may use.  The forbidden screen
     // has no shell of its own, so the way back is the self-service
     // section.
-    await navigateClientSide(page, '/sessions')
-    await expect(page.getByRole('heading', { name: 'Phiên đăng nhập' })).toBeVisible({
-      timeout: 20_000,
-    })
+    await navigateClientSide(page, SECTIONS.selfService.path)
+    await expect(
+      page.getByRole('heading', { name: SECTIONS.selfService.heading }),
+    ).toBeVisible({ timeout: 20_000 })
 
-    // --- the manager -------------------------------------------------
+    // ----------------------------------------------------------------
+    // The manager: analytics, alerts, policies (read) and the audit trail
+    // ----------------------------------------------------------------
     //
     // The forbidden screen has no shell of its own, so the way back to
     // a screen with the top bar is the self-service section.
-    await navigateClientSide(page, '/sessions')
+    await navigateClientSide(page, SECTIONS.selfService.path)
     await logoutVia(page)
     await loginAndWait(page, manifest, 'manager')
 
     for (const section of [
-      ROLE_SECTIONS.find((entry) => entry.id === 'alerts')!,
-      ROLE_SECTIONS.find((entry) => entry.id === 'policies')!,
-      ROLE_SECTIONS.find((entry) => entry.id === 'manager')!,
+      SECTIONS.alerts,
+      SECTIONS.policies,
+      SECTIONS.manager,
+      SECTIONS.auditLogs,
     ]) {
       await navigateTo(page, section.path)
       await expect(page.getByRole('heading', { name: section.heading })).toBeVisible({
@@ -163,26 +205,26 @@ test.describe('E2E-07 — RBAC', () => {
       })
     }
 
-    await navigateClientSide(page, '/admin/users')
-    await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
+    // D09 grants the Manager the audit TRAIL only, never the IAM surface.
+    await navigateClientSide(page, SECTIONS.adminUsers.path)
+    await expectForbidden(page)
 
-    // --- the admin ---------------------------------------------------
-    await navigateClientSide(page, '/sessions')
+    // ----------------------------------------------------------------
+    // The admin: the IAM surface, both of its sections
+    // ----------------------------------------------------------------
+    await navigateClientSide(page, SECTIONS.selfService.path)
     await logoutVia(page)
     await loginAndWait(page, manifest, 'admin')
 
-    for (const section of [
-      ROLE_SECTIONS.find((entry) => entry.id === 'policies')!,
-      ROLE_SECTIONS.find((entry) => entry.id === 'admin')!,
-    ]) {
+    for (const section of [SECTIONS.policies, SECTIONS.adminUsers, SECTIONS.auditLogs]) {
       await navigateTo(page, section.path)
       await expect(page.getByRole('heading', { name: section.heading })).toBeVisible({
         timeout: 20_000,
       })
     }
 
-    await navigateClientSide(page, '/alerts')
-    await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
+    await navigateClientSide(page, SECTIONS.alerts.path)
+    await expectForbidden(page)
   })
 
   test('answers 401 without a token and 403 with the wrong role', async ({
@@ -191,7 +233,9 @@ test.describe('E2E-07 — RBAC', () => {
     // --- 401: no session at all -------------------------------------
     for (const path of [
       '/admin/users',
+      '/admin/audit-logs',
       '/alerts',
+      '/policies',
       '/manager/dashboard',
       '/auth/sessions',
     ]) {
@@ -202,7 +246,13 @@ test.describe('E2E-07 — RBAC', () => {
     // --- 403: a valid session of the wrong role ----------------------
     const userToken = await tokenFor(manifest, 'user')
 
-    for (const path of ['/admin/users', '/alerts', '/manager/dashboard']) {
+    for (const path of [
+      '/admin/users',
+      '/admin/audit-logs',
+      '/alerts',
+      '/policies',
+      '/manager/dashboard',
+    ]) {
       const wrongRole = await apiRequest(path, { token: userToken })
       expect(wrongRole.status, `${path} answered ${wrongRole.raw}`).toBe(403)
     }
