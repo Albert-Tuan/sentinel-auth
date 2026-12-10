@@ -246,8 +246,51 @@ describe('S-21 Alert mutations', () => {
     expect(screen.queryByText(/thành công/i)).not.toBeInTheDocument()
   })
 
-  it('surfaces a 409 conflict when the alert was already closed', async () => {
+  it('renders a Last Active Admin refusal as a refusal, not a success', async () => {
     mockReads()
+    let timelineReads = 0
+    mock.onGet(ENDPOINTS.alerts.timeline(ALERT_ID)).reply(() => {
+      timelineReads += 1
+      return [200, []]
+    })
+    // The real refusal contract: 409, the established detail and the
+    // stable machine-readable reason header.
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply(409, {
+      detail: 'Cannot remove or lock the last active SECURITY_ADMIN',
+    })
+
+    renderDetail()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(
+      within(dialog).getByLabelText(/lý do/i),
+      'Khoá tài khoản quản trị cuối cùng',
+    )
+    const readsBefore = timelineReads
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: /chạy hành động/i }),
+    )
+
+    // The refusal notice is visible and carries the backend's reason.
+    expect(
+      await screen.findByText(/HÀNH ĐỘNG BỊ TỪ CHỐI/i),
+    ).toBeInTheDocument()
+    expect(
+      await screen.findByText(/last active SECURITY_ADMIN/i),
+    ).toBeInTheDocument()
+    // It is never rendered as a success.
+    expect(screen.queryByText(/thành công/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/hành động bảo vệ.*đã được áp dụng/i)).not.toBeInTheDocument()
+    // The dialog is closed so the notice is not hidden behind it.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    // The alert queries (the timeline) were refreshed after the refusal.
+    await waitFor(() => expect(timelineReads).toBeGreaterThan(readsBefore))
+  })
+
+  it('surfaces a 409 conflict when the alert was already closed', async () => {    mockReads()
     mock.onPost(ENDPOINTS.alerts.acknowledge(ALERT_ID)).reply(409, {
       detail: 'Alert is not open',
     })

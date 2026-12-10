@@ -61,6 +61,23 @@ test environment**.  Authorisation is established from the *effective*
 connection settings — the resolved host, port and database — not from the
 name alone, and the check is not satisfied by a suffix or by a
 protected-name denylist.
+
+M14 Final Gate follow-up (fail-closed authorisation)
+----------------------------------------------------
+The earlier version authorised a loopback host with a non-protected
+database name even when ``M14_ALLOW_DISPOSABLE_DATABASES`` was absent.
+That treated a name denylist as authorisation.  The rule is now:
+
+  * ``M14_ALLOW_DISPOSABLE_DATABASES=1`` is REQUIRED;
+  * the host must be loopback;
+  * the configured database name must be non-empty and non-protected;
+  * the flag never overrides the protected-name restriction;
+  * conflicting connection overrides (libpq ``PG*`` variables or a
+    PostgreSQL URL pointing at a different host/port) are refused, so the
+    destination cannot be silently redirected.
+
+The same resolved :class:`ServerTarget` is used for creation, ownership
+verification and cleanup.
 """
 from __future__ import annotations
 
@@ -68,7 +85,7 @@ import os
 import secrets
 import uuid
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import psycopg
 
@@ -198,12 +215,173 @@ def _server_config() -> dict[str, str]:
     }
 
 
-def _dsn(dbname: str) -> str:
+#: libpq environment variables that can silently redirect a connection.
+#:
+#: They are respected by libpq and by the PostgreSQL drivers even when an
+#: explicit DSN is passed for some fields, so a conflicting value must be
+#: refused rather than trusted to lose.  ``service`` is included because a
+#: service file can define all of the others.
+_CONFLICTING_PG_VARS = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+)
+
+#: PostgreSQL URL variables that point at a database destination.
+_POSTGRES_URL_VARS = (
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "CORE_DATABASE_URL",
+    "DETECTION_DATABASE_URL",
+    "ML_DATABASE_URL",
+    "CORE_DETECTION_TEST_URL",
+    "CORE_ANALYTICS_TEST_URL",
+    "DETECTION_TEST_URL",
+    "ML_TEST_URL",
+)
+
+
+def _parse_postgres_url(url: str):
+    """Return ``(scheme, host, port)`` of a PostgreSQL URL, or ``None``."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").split("+", 1)[0].lower()
+    if scheme not in {"postgres", "postgresql"}:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return scheme, (parts.hostname or "").lower(), str(port or 5432)
+
+
+@dataclass(frozen=True)
+class ServerTarget:
+    """The ONE resolved destination used for every connection.
+
+    Creation, ownership verification and cleanup all take their connection
+    strings from this object, so they cannot disagree about which server
+    they address.
+    """
+
+    host: str
+    port: str
+    user: str
+    password: str = field(repr=False)
+    database: str = ""
+    reason: str = ""
+
+    @property
+    def postgres_dsn(self) -> str:
+        return self.dsn("postgres")
+
+    def dsn(self, dbname: str) -> str:
+        """A connection URL built with proper escaping.
+
+        The credentials and the database name are percent-encoded, so a
+        password containing ``@``, ``/``, ``:`` or ``?`` cannot change which
+        host, port or database the URL addresses.
+        """
+        user = quote(self.user, safe="")
+        password = quote(self.password, safe="")
+        database = quote(dbname, safe="")
+        host = self.host
+        if ":" in host:  # an IPv6 literal
+            host = f"[{host}]"
+        return f"postgresql://{user}:{password}@{host}:{self.port}/{database}"
+
+
+def _conflicting_overrides(host: str, port: str) -> list[str]:
+    """Return a description of every override that disagrees with ``host``/``port``."""
+    conflicts: list[str] = []
+    for var in _CONFLICTING_PG_VARS:
+        value = os.environ.get(var, "").strip()
+        if not value:
+            continue
+        if var in {"PGHOST", "PGHOSTADDR"}:
+            if value.lower() != host:
+                conflicts.append(f"{var}={value!r} (host is {host!r})")
+        elif var == "PGPORT":
+            if value != port:
+                conflicts.append(f"{var}={value!r} (port is {port!r})")
+        else:
+            # A service file or a database name override can redefine the
+            # whole destination, so it conflicts with an explicit target.
+            conflicts.append(f"{var}={value!r}")
+
+    for var in _POSTGRES_URL_VARS:
+        value = os.environ.get(var, "").strip()
+        if not value:
+            continue
+        parsed = _parse_postgres_url(value)
+        if parsed is None:
+            continue
+        _scheme, url_host, url_port = parsed
+        if url_host and (url_host != host or url_port != port):
+            conflicts.append(
+                f"{var} points at {url_host}:{url_port} (target is {host}:{port})"
+            )
+    return conflicts
+
+
+def resolve_server_target() -> ServerTarget:
+    """Resolve and validate the effective destination ONCE.
+
+    Raises:
+        DisposedEnvironmentError: when the destination is not authorised.
+    """
     cfg = _server_config()
-    return (
-        f"postgresql://{cfg['user']}:{cfg['password']}"
-        f"@{cfg['host']}:{cfg['port']}/{dbname}"
+    host = cfg["host"].strip().lower()
+    port = cfg["port"].strip()
+    database = os.environ["POSTGRES_DB"].strip()
+
+    if host not in LOOPBACK_HOSTS:
+        raise DisposedEnvironmentError(
+            f"the configured PostgreSQL host {cfg['host']!r} is not a loopback "
+            f"address, so it cannot be an isolated disposable test instance"
+        )
+
+    if os.environ.get(AUTHORISED_ENV_VAR, "").strip() != "1":
+        raise DisposedEnvironmentError(
+            f"{AUTHORISED_ENV_VAR}=1 is required; a loopback address and a "
+            f"non-protected database name are NOT authorisation by themselves"
+        )
+
+    if not database:
+        raise DisposedEnvironmentError("no database is configured")
+
+    if database.lower() in PROTECTED_DATABASE_NAMES:
+        raise DisposedEnvironmentError(
+            f"the configured database {database!r} is a protected production "
+            f"database name; {AUTHORISED_ENV_VAR} does not override this"
+        )
+
+    conflicts = _conflicting_overrides(host, port)
+    if conflicts:
+        raise DisposedEnvironmentError(
+            "conflicting PostgreSQL connection overrides: " + "; ".join(conflicts)
+        )
+
+    return ServerTarget(
+        host=host,
+        port=port,
+        user=cfg["user"],
+        password=cfg["password"],
+        database=database,
+        reason=(
+            f"{AUTHORISED_ENV_VAR}=1, the host {host!r} is loopback and the "
+            f"configured database {database!r} is not protected"
+        ),
     )
+
+
+def _dsn(dbname: str) -> str:
+    return resolve_server_target().dsn(dbname)
 
 
 def dsn_for(dbname: str) -> str:
@@ -225,13 +403,13 @@ def effective_server_settings() -> dict[str, str]:
     ``postgres_dsn`` is the administrative database the module connects to
     in order to create and drop databases.
     """
-    cfg = _server_config()
+    target = resolve_server_target()
     return {
-        "host": cfg["host"],
-        "port": cfg["port"],
-        "user": cfg["user"],
-        "database": os.environ["POSTGRES_DB"],
-        "postgres_dsn": _dsn("postgres"),
+        "host": target.host,
+        "port": target.port,
+        "user": target.user,
+        "database": target.database,
+        "postgres_dsn": target.postgres_dsn,
     }
 
 
@@ -239,57 +417,22 @@ def is_disposable_environment() -> tuple[bool, str]:
     """Decide whether the configured server may be used destructively.
 
     Returns ``(authorised, reason)``.  The decision is made from the
-    **effective connection settings** — the resolved host, the port and
-    the configured database — and never from the database name alone.
+    **effective connection settings** and is fail-closed: every one of the
+    following must hold.
 
-    Two independent conditions must hold:
+    1. ``M14_ALLOW_DISPOSABLE_DATABASES=1`` is set explicitly;
+    2. the server is a **loopback** instance;
+    3. the configured database name is non-empty and **not** protected;
+    4. no conflicting connection override redirects the destination.
 
-    1. the server is a **loopback** instance (physically incapable of
-       being a shared production host), and
-    2. the configured database is **explicitly disposable** — it is named
-       in the disposable allowlist below, or the operator has set
-       ``M14_ALLOW_DISPOSABLE_DATABASES=1``.
-
-    A name suffix or a protected-name denylist is **not** sufficient: the
-    denylist only names the databases that are forbidden, it does not
-    authorise anything.
+    The authorisation flag does **not** override the protected-name rule,
+    and a name suffix or a denylist is never treated as authorisation.
     """
-    settings = effective_server_settings()
-    host = settings["host"].strip().lower()
-    database = settings["database"].strip().lower()
-
-    if host not in LOOPBACK_HOSTS:
-        return (
-            False,
-            f"the configured PostgreSQL host {settings['host']!r} is not a "
-            f"loopback address, so it cannot be an isolated disposable test "
-            f"instance",
-        )
-
-    explicitly_allowed = os.environ.get(AUTHORISED_ENV_VAR, "").strip() == "1"
-    if explicitly_allowed:
-        return (
-            True,
-            f"{AUTHORISED_ENV_VAR}=1 and the host {settings['host']!r} is a "
-            f"loopback address",
-        )
-
-    if database in PROTECTED_DATABASE_NAMES:
-        return (
-            False,
-            f"the configured database {settings['database']!r} is a protected "
-            f"production database name, and {AUTHORISED_ENV_VAR} is not set",
-        )
-
-    if not database:
-        return (False, "no database is configured")
-
-    return (
-        True,
-        f"the host {settings['host']!r} is a loopback address and the "
-        f"configured database {settings['database']!r} is not a protected "
-        f"production name",
-    )
+    try:
+        target = resolve_server_target()
+    except DisposedEnvironmentError as exc:
+        return False, str(exc)
+    return True, target.reason
 
 
 def require_disposable_environment(label: str) -> str:
@@ -304,8 +447,9 @@ def require_disposable_environment(label: str) -> str:
             f"Refusing to run {label}: {reason}. Destructive database "
             f"operations are restricted to an explicitly authorised isolated "
             f"PostgreSQL environment. Point POSTGRES_HOST at a loopback "
-            f"instance, and set {AUTHORISED_ENV_VAR}=1 if the operator "
-            f"confirms that instance is disposable."
+            f"instance, make sure no connection override redirects it, and set "
+            f"{AUTHORISED_ENV_VAR}=1 only if the operator confirms that "
+            f"instance is disposable."
         )
     return reason
 
@@ -447,11 +591,13 @@ def create_owned_database(label: str) -> OwnedDatabase:
         )
 
     # The destructive environment is authorised BEFORE anything is created.
+    # The SAME resolved target is reused for creation, ownership
+    # verification and cleanup.
     require_disposable_environment(label)
 
-    settings = effective_server_settings()
-    admin_dsn = settings["postgres_dsn"]
-    base = settings["database"]
+    target = resolve_server_target()
+    admin_dsn = target.postgres_dsn
+    base = target.database
 
     # A unique per-run name.  The token makes a collision with a
     # pre-existing database a cryptographic impossibility rather than a
@@ -485,7 +631,7 @@ def create_owned_database(label: str) -> OwnedDatabase:
 
     owned = OwnedDatabase(
         name=name,
-        url=_dsn(name),
+        url=target.dsn(name),
         admin_url=admin_dsn,
         owner_marker=marker,
         created=True,
@@ -560,6 +706,52 @@ def drop_owned_database(owned: OwnedDatabase) -> str:
     """
     if not owned.created:
         return f"NOT DROPPED - {owned.name!r} was not created by this run."
+
+    # --- the destination is re-authorised, and it must be the SAME one ----
+    #
+    # The cleanup is destructive, so it repeats the authorisation check.
+    # It also refuses when the administrative connection is not the one the
+    # authorised environment resolves to: a caller may not redirect the
+    # cleanup at another server by handing over a different URL.
+    try:
+        target = resolve_server_target()
+    except DisposedEnvironmentError as exc:
+        return (
+            f"NOT DROPPED - {owned.name!r}: the environment is not authorised "
+            f"({exc}). Its connections were NOT terminated and it was left "
+            f"untouched."
+        )
+    if owned.admin_url != target.postgres_dsn:
+        return (
+            f"NOT DROPPED - {owned.name!r}: the administrative connection does "
+            f"not match the authorised target. Its connections were NOT "
+            f"terminated and it was left untouched."
+        )
+
+    # --- every URL must identify the SAME authorised database -------------
+    #
+    # ``owned.name`` is what the DROP will address, ``owned.admin_url`` is
+    # where the destructive statements run, and ``owned.url`` is where the
+    # ownership token is read.  If any of them disagrees, a token read from
+    # one database could authorise the deletion of another one.
+    expected_url = target.dsn(owned.name)
+    if owned.url != expected_url:
+        return (
+            f"NOT DROPPED - {owned.name!r}: the ownership-check connection "
+            f"does not address the authorised database. Its connections were "
+            f"NOT terminated and it was left untouched."
+        )
+    parsed = _parse_postgres_url(owned.url)
+    if (
+        parsed is None
+        or parsed[1] != target.host
+        or parsed[2] != target.port
+    ):
+        return (
+            f"NOT DROPPED - {owned.name!r}: the ownership-check connection is "
+            f"not on the authorised server. Its connections were NOT "
+            f"terminated and it was left untouched."
+        )
 
     # --- the exact ownership is verified BEFORE anything destructive -----
     if not ownership_marker_matches(owned.url, owned.owner_marker):
