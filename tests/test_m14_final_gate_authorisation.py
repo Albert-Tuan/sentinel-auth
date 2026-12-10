@@ -19,6 +19,32 @@ from tests import owned_postgres as helper
 LOOPBACK = "127.0.0.1"
 DISPOSABLE_DB = "sentinel_core_test"
 
+
+def _configured_values() -> dict[str, str]:
+    """The base environment of the mocked unit tests.
+
+    It follows the real configuration (so it works on the local port 55499
+    AND on the CI port 5432), with a synthetic fallback for a machine
+    without PostgreSQL.  The password is never a real one.
+    """
+    return {
+        "POSTGRES_HOST": os.environ.get("POSTGRES_HOST", LOOPBACK),
+        "POSTGRES_PORT": os.environ.get("POSTGRES_PORT", "55499"),
+        "POSTGRES_DB": os.environ.get("POSTGRES_DB", DISPOSABLE_DB),
+        "POSTGRES_USER": os.environ.get("POSTGRES_USER", "sentinel"),
+        "POSTGRES_PASSWORD": "not-a-real-secret",
+    }
+
+
+def _different_port(port: str) -> str:
+    """A port that is guaranteed to differ from the real one."""
+    return "1" if port != "1" else "2"
+
+
+def _different_host(host: str) -> str:
+    """A host that is guaranteed to differ from the real one."""
+    return "127.0.0.2" if host != "127.0.0.2" else "127.0.0.3"
+
 #: Every environment variable the ownership helper can be affected by.
 _HELPER_ENV_NAMES = (
     "POSTGRES_HOST",
@@ -55,13 +81,7 @@ def env(monkeypatch):
     original = _snapshot_environment()
 
     def _set(**values):
-        base = {
-            "POSTGRES_HOST": LOOPBACK,
-            "POSTGRES_PORT": "55499",
-            "POSTGRES_DB": DISPOSABLE_DB,
-            "POSTGRES_USER": "sentinel",
-            "POSTGRES_PASSWORD": "not-a-real-secret",
-        }
+        base = _configured_values()
         base.update(_set.current)  # type: ignore[attr-defined]
         base.update(values)
         _set.current = dict(base)  # type: ignore[attr-defined]
@@ -126,10 +146,11 @@ class TestAuthorisation:
         authorised, reason = helper.is_disposable_environment()
         assert authorised is True, reason
         target = helper.resolve_server_target()
+        expected = _configured_values()
         assert (target.host, target.port, target.database) == (
-            LOOPBACK,
-            "55499",
-            DISPOSABLE_DB,
+            expected["POSTGRES_HOST"],
+            expected["POSTGRES_PORT"],
+            expected["POSTGRES_DB"],
         )
 
     def test_protected_database_name_is_refused_even_when_authorised(self, env):
@@ -149,7 +170,7 @@ class TestAuthorisation:
         "variable,value",
         [
             ("PGHOST", "10.20.30.40"),
-            ("PGPORT", "5432"),
+            ("PGPORT", _different_port(os.environ.get("POSTGRES_PORT", "55499"))),
             ("PGSERVICE", "production"),
             ("DATABASE_URL", "postgresql://u:p@10.20.30.40:5432/sentinel_core"),
             ("CORE_DATABASE_URL", "postgresql://u:p@10.20.30.40:5432/sentinel_core"),
@@ -162,13 +183,15 @@ class TestAuthorisation:
         assert "conflict" in reason.lower(), reason
 
     def test_a_matching_override_is_not_a_conflict(self, env):
+        configured = _configured_values()
         env(
             **{
                 helper.AUTHORISED_ENV_VAR: "1",
-                "PGHOST": LOOPBACK,
-                "PGPORT": "55499",
+                "PGHOST": configured["POSTGRES_HOST"],
+                "PGPORT": configured["POSTGRES_PORT"],
                 "CORE_DATABASE_URL": (
-                    f"postgresql://u:p@{LOOPBACK}:55499/sentinel_core_test"
+                    f"postgresql://u:p@{configured['POSTGRES_HOST']}:"
+                    f"{configured['POSTGRES_PORT']}/{configured['POSTGRES_DB']}"
                 ),
             }
         )
@@ -239,7 +262,11 @@ class TestRefusedAuthorisationReachesNothingDestructive:
         redirected = helper.OwnedDatabase(
             name=owned_db.name,
             url=owned_db.url,
-            admin_url=owned_db.admin_url.replace(":55499/", ":5432/"),
+            admin_url=owned_db.admin_url.replace(
+                f":{_configured_values()['POSTGRES_PORT']}/",
+                f":{_different_port(_configured_values()['POSTGRES_PORT'])}/",
+                1,
+            ),
             owner_marker=owned_db.owner_marker,
             created=True,
         )
@@ -273,7 +300,11 @@ class TestRefusedAuthorisationReachesNothingDestructive:
             # read from.
             values["name"] = f"{owned_db.name}_other"
         elif mismatch == "url_host":
-            values["url"] = owned_db.url.replace("@127.0.0.1:", "@127.0.0.2:")
+            values["url"] = owned_db.url.replace(
+                f"@{_configured_values()['POSTGRES_HOST']}:",
+                f"@{_different_host(_configured_values()['POSTGRES_HOST'])}:",
+                1,
+            )
         else:
             values["url"] = owned_db.url.rsplit("/", 1)[0] + "/another_database"
 
@@ -286,7 +317,7 @@ def test_dsn_escapes_credentials_that_would_change_the_destination():
     """A password with URL-reserved characters cannot move the destination."""
     target = helper.ServerTarget(
         host="127.0.0.1",
-        port="55499",
+        port="5432",
         user="sentinel",
         password="p@ss:w/rd?x#y",
         database="sentinel_core_test",
@@ -294,7 +325,7 @@ def test_dsn_escapes_credentials_that_would_change_the_destination():
     parsed = helper._parse_postgres_url(target.dsn("owned_db"))
     assert parsed is not None
     assert parsed[1] == "127.0.0.1", parsed
-    assert parsed[2] == "55499", parsed
+    assert parsed[2] == "5432", parsed
     assert target.postgres_dsn.endswith("/postgres")
 
 
