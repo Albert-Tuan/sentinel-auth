@@ -49,13 +49,19 @@ describe('the policy table', () => {
       'SOC_ANALYST',
       'SECURITY_MANAGER',
     ])
-    // app/detection.py
+    // app/detection.py — D09: the SOC may READ the policies.
     expect(sectionRoles('policies')).toEqual([
       'SECURITY_ADMIN',
       'SECURITY_MANAGER',
+      'SOC_ANALYST',
     ])
-    // app/iam.py
-    expect(sectionRoles('admin')).toEqual(['SECURITY_ADMIN'])
+    // app/iam.py — the user directory is the Admin's alone.
+    expect(sectionRoles('admin-users')).toEqual(['SECURITY_ADMIN'])
+    // app/iam.py — D09: the Manager may READ the audit trail.
+    expect(sectionRoles('audit-logs')).toEqual([
+      'SECURITY_ADMIN',
+      'SECURITY_MANAGER',
+    ])
     // app/manager.py
     expect(sectionRoles('manager')).toEqual(['SECURITY_MANAGER'])
   })
@@ -110,11 +116,18 @@ describe('canAccessPath — SOC_ANALYST', () => {
     expect(canAccessPath(PATHS.profile, ANALYST)).toBe(true)
   })
 
-  it('cannot reach the admin, policy or manager sections', () => {
+  it('cannot reach the admin or manager sections', () => {
     expect(canAccessPath(PATHS.adminUsers, ANALYST)).toBe(false)
     expect(canAccessPath(PATHS.auditLogs, ANALYST)).toBe(false)
-    expect(canAccessPath(PATHS.policies, ANALYST)).toBe(false)
     expect(canAccessPath(PATHS.managerDashboard, ANALYST)).toBe(false)
+  })
+
+  it('reaches the policy list and detail read-only (D09)', () => {
+    // The SOC READS the policies: the analyst has to know which rules
+    // produced the alert in front of them.  The WRITE half is a separate
+    // capability — see `canWritePolicies`.
+    expect(canAccessPath(PATHS.policies, ANALYST)).toBe(true)
+    expect(canAccessPath('/policies/policy-1', ANALYST)).toBe(true)
   })
 })
 
@@ -147,9 +160,13 @@ describe('canAccessPath — SECURITY_MANAGER', () => {
     expect(canAccessPath(PATHS.profile, MANAGER)).toBe(true)
   })
 
-  it('cannot reach the admin area', () => {
+  it('cannot reach the user directory, but MAY read the audit trail (D09)', () => {
+    // The Manager may READ the administrative audit logs …
+    expect(canAccessPath(PATHS.auditLogs, MANAGER)).toBe(true)
+    // … and must NOT reach the user-management screen.  The audit trail is
+    // its own section precisely so that granting it does not hand over the
+    // whole IAM surface.
     expect(canAccessPath(PATHS.adminUsers, MANAGER)).toBe(false)
-    expect(canAccessPath(PATHS.auditLogs, MANAGER)).toBe(false)
   })
 })
 
@@ -185,6 +202,7 @@ describe('landingPathFor', () => {
     expect(landingPathFor(['SECURITY_ADMIN'])).toBe('/admin/users')
     expect(landingPathFor(['SOC_ANALYST'])).toBe('/alerts')
     expect(landingPathFor(['USER'])).toBe('/sessions')
+    expect(landingPathFor([])).toBe('/')
   })
 
   it('prefers the most privileged role when several are held', () => {
@@ -210,14 +228,15 @@ describe('landingPathFor', () => {
 })
 
 describe('navigationFor', () => {
-  it('shows the analyst the alert queue and the self-service entries', () => {
+  it('shows the analyst the alert queue, the policies and the self-service entries', () => {
     const labels = navigationFor(['SOC_ANALYST']).map((item) => item.label)
     expect(labels).toContain('Cảnh báo')
+    expect(labels).toContain('Chính sách')
     expect(labels).toContain('Phiên đăng nhập')
     expect(labels).toContain('Thiết bị tin cậy')
     expect(labels).toContain('Hồ sơ')
     expect(labels).not.toContain('Người dùng')
-    expect(labels).not.toContain('Chính sách')
+    expect(labels).not.toContain('Nhật ký kiểm toán')
     expect(labels).not.toContain('Tổng quan')
   })
 
@@ -230,7 +249,7 @@ describe('navigationFor', () => {
     expect(labels).not.toContain('Tổng quan')
   })
 
-  it('shows the manager the manager area, the alerts and the policies', () => {
+  it('shows the manager the manager area, the alerts, the policies and the audit trail', () => {
     const labels = navigationFor(['SECURITY_MANAGER']).map((item) => item.label)
     expect(labels).toContain('Tổng quan')
     expect(labels).toContain('Xu hướng')
@@ -239,8 +258,10 @@ describe('navigationFor', () => {
     expect(labels).toContain('Thống kê ML')
     expect(labels).toContain('Cảnh báo')
     expect(labels).toContain('Chính sách')
+    // D09: the Manager reads the administrative audit trail …
+    expect(labels).toContain('Nhật ký kiểm toán')
+    // … and still must not reach the user directory.
     expect(labels).not.toContain('Người dùng')
-    expect(labels).not.toContain('Nhật ký kiểm toán')
   })
 
   it('shows a plain user only the self-service entries', () => {

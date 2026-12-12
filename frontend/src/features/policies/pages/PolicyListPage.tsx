@@ -41,6 +41,8 @@ import { Spinner } from '@/shared/components/Spinner'
 
 import { fetchPolicies } from '@/lib/api/policies.api'
 import { policyDetailPath } from '@/app/router/paths'
+import { canWritePolicies } from '@/app/router/policy'
+import { useAuthContext } from '@/app/providers/useAuthContext'
 import { formatDateTime } from '@/lib/datetime'
 import { errorMessage } from '@/lib/errors'
 import type { PolicySummary } from '@/types/api'
@@ -73,6 +75,7 @@ const LIFECYCLE_BADGE: Record<
 }
 
 export function PolicyListPage() {
+  const { roles } = useAuthContext()
   const [search, setSearch] = useState('')
   const [lifecycle, setLifecycle] = useState<'all' | PolicyLifecycle>('all')
 
@@ -192,7 +195,11 @@ export function PolicyListPage() {
       {policiesQuery.isSuccess && visible.length > 0 && (
         <div className="flex flex-col gap-3">
           {visible.map((policy) => (
-            <PolicyCard key={policy.id} policy={policy} />
+            <PolicyCard
+              key={policy.id}
+              policy={policy}
+              mayEdit={canWritePolicies(roles)}
+            />
           ))}
         </div>
       )}
@@ -207,10 +214,23 @@ export function PolicyListPage() {
  * the rule count and the activation timestamp, plus the two actions the
  * lifecycle allows.
  */
-function PolicyCard({ policy }: { policy: PolicySummary }) {
+function PolicyCard({
+  policy,
+  mayEdit,
+}: {
+  policy: PolicySummary
+  /**
+   * May this caller WRITE the policy?
+   *
+   * The `SOC_ANALYST` reads the policy list (D09) but owns no lifecycle:
+   * the backend answers 403 for the create / edit / activate endpoints, so
+   * the "Chỉnh sửa" control is not offered at all.
+   */
+  mayEdit: boolean
+}) {
   const lifecycle = lifecycleOf(policy)
   const badge = LIFECYCLE_BADGE[lifecycle]
-  const editable = lifecycle === 'draft'
+  const editable = lifecycle === 'draft' && mayEdit
   const detailPath = policyDetailPath(policy.id)
 
   return (
@@ -267,7 +287,7 @@ function PolicyCard({ policy }: { policy: PolicySummary }) {
             <Link to={`${detailPath}?edit=1`}>
               <Button>Chỉnh sửa</Button>
             </Link>
-          ) : (
+          ) : mayEdit ? (
             <Button
               variant="secondary"
               disabled
@@ -275,7 +295,7 @@ function PolicyCard({ policy }: { policy: PolicySummary }) {
             >
               Đã đóng băng
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
     </article>

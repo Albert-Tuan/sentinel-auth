@@ -47,6 +47,8 @@ import {
   fetchPolicy,
 } from '@/lib/api/policies.api'
 import { PATHS } from '@/app/router/paths'
+import { canWritePolicies } from '@/app/router/policy'
+import { useAuthContext } from '@/app/providers/useAuthContext'
 import { formatDateTime } from '@/lib/datetime'
 import { errorMessage, toApiError } from '@/lib/errors'
 import type { PolicyDetail } from '@/types/api'
@@ -56,6 +58,17 @@ import { PolicyEditor } from '@/features/policies/components/PolicyEditor'
 export function PolicyDetailPage() {
   const { policyId = '' } = useParams<{ policyId: string }>()
   const queryClient = useQueryClient()
+  const { roles } = useAuthContext()
+
+  /**
+   * May this caller WRITE the policy?
+   *
+   * The `SOC_ANALYST` reads the policy detail (D09) and the
+   * `SECURITY_MANAGER` reads it too, but neither owns the lifecycle: the
+   * backend answers 403 for the create / edit / activate endpoints.  The
+   * editor and the activation button are therefore not rendered for them.
+   */
+  const mayWrite = canWritePolicies(roles)
 
   const policyQuery = useQuery({
     queryKey: ['policies', policyId],
@@ -135,7 +148,8 @@ export function PolicyDetailPage() {
    * frozen banner would still be on screen.  The operator has to create a
    * new version instead — that is the documented flow.
    */
-  const activatable = !policy.is_active && policy.activated_at === null
+  const activatable =
+    mayWrite && !policy.is_active && policy.activated_at === null
 
   return (
     <div className="flex flex-col gap-4">
@@ -184,10 +198,16 @@ export function PolicyDetailPage() {
             Kích hoạt chính sách
           </Button>
         )}
-        {!activatable && !policy.is_active && (
+        {!activatable && mayWrite && !policy.is_active && (
           <span className="text-xs text-degraded">
             Chính sách này đã từng được kích hoạt nên không thể kích hoạt lại.
             Hãy tạo một phiên bản mới.
+          </span>
+        )}
+        {!mayWrite && (
+          <span className="text-xs text-degraded">
+            Bạn đang xem chính sách ở chế độ chỉ đọc. Việc tạo, sửa và kích
+            hoạt chính sách thuộc về Security Admin.
           </span>
         )}
         <Link to={PATHS.policies}>
@@ -233,7 +253,12 @@ export function PolicyDetailPage() {
       <PolicyEditor
         key={policy.id}
         policy={policy}
-        readOnly={!editable}
+        readOnly={!editable || !mayWrite}
+        readOnlyNote={
+          mayWrite
+            ? undefined
+            : 'Chế độ chỉ đọc — bạn không có quyền sửa chính sách. Việc tạo, sửa và kích hoạt chính sách thuộc về Security Admin.'
+        }
         onDirtyChange={onDirtyChange}
       />
     </div>

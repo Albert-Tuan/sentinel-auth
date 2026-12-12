@@ -53,6 +53,7 @@ import { apiClient, __resetClientState } from '@/lib/api/client'
 import { __resetStore } from '@/lib/api/tokenStore'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import { renderWithProviders } from '@/test/renderApp'
+import { makeAuthApi } from '@/test/fixtures'
 
 import { PolicyDetailPage } from '@/features/policies/pages/PolicyDetailPage'
 
@@ -117,7 +118,8 @@ function renderDetail(initialEntry = `/policies/${POLICY_ID}`) {
     <Routes>
       <Route path="/policies/:policyId" element={<PolicyDetailPage />} />
     </Routes>,
-    { initialEntries: [initialEntry] },
+    { initialEntries: [initialEntry], api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+      signedIn: true },
   )
   queryClient = rendered.queryClient
   return rendered

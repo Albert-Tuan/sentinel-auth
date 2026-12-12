@@ -728,8 +728,18 @@ def test_timeline_rejects_an_unknown_event_type(client, db, user, monkeypatch):
     assert response.status_code == 400
 
 
-def test_timeline_accepts_the_escalation_marker(client, db, user, monkeypatch):
-    """Escalation is a timeline event, not a status."""
+def test_timeline_rejects_the_escalation_marker(client, db, user, monkeypatch):
+    """M14 / Step E: the escalation marker is a SERVER-OWNED event.
+
+    Escalation is still a timeline event and NOT an alert status - that
+    part of the design is unchanged.  What M14 changes is WHO may write it:
+    the marker describes a supervisory transition of the alert, so it may
+    only originate from an authorised business operation, never from a
+    client that posts it directly.  The dedicated escalation endpoint is
+    still "approved design / implementation pending" (see
+    docs/v3.4/M14/07-open-findings-and-decisions.md), so the M14 answer is
+    a controlled 400 instead of a silently forged marker.
+    """
     from app.main import app
     from app.authz import get_current_auth_context
 
@@ -747,8 +757,8 @@ def test_timeline_accepts_the_escalation_marker(client, db, user, monkeypatch):
     finally:
         del app.dependency_overrides[get_current_auth_context]
 
-    assert response.status_code == 200
-    assert response.json()["event_type"] == "escalated"
+    assert response.status_code == 400, response.json()
+    assert "server-owned" in response.json()["detail"]
 
 
 # =============================================================================

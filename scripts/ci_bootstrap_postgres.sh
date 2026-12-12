@@ -4,7 +4,7 @@
 # Provisions the three disposable test databases the suite needs and loads
 # each one from its canonical schema file:
 #
-#   sentinel_core_test      <- infra/postgres/schema-core-v3.3.sql
+#   sentinel_core_test      <- infra/postgres/schema-core-v3.4.sql
 #   sentinel_detection_test <- infra/postgres/schema-detection-v3.3.sql
 #   sentinel_ml_test        <- infra/postgres/schema-ml-service-v3.3.sql
 #
@@ -69,7 +69,7 @@ fail() { printf '[ci-bootstrap] ERROR: %s\n' "$*" >&2; exit 1; }
 command -v psql >/dev/null 2>&1 || fail "psql is not on PATH - install the PostgreSQL client"
 
 for schema_file in \
-    "schema-core-v3.3.sql" \
+    "schema-core-v3.4.sql" \
     "schema-detection-v3.3.sql" \
     "schema-ml-service-v3.3.sql"
 do
@@ -159,7 +159,7 @@ load_schema() {
         >/dev/null
 }
 
-load_schema "${CORE_DB}"      "schema-core-v3.3.sql"
+load_schema "${CORE_DB}"      "schema-core-v3.4.sql"
 load_schema "${DETECTION_DB}" "schema-detection-v3.3.sql"
 load_schema "${ML_DB}"        "schema-ml-service-v3.3.sql"
 
@@ -169,7 +169,7 @@ load_schema "${ML_DB}"        "schema-ml-service-v3.3.sql"
 # tables here cannot contaminate the bounded-context topology.
 log "  loading the three schemas into ${LEGACY_DB} (legacy single-database layout)"
 for schema_file in \
-    "schema-core-v3.3.sql" \
+    "schema-core-v3.4.sql" \
     "schema-detection-v3.3.sql" \
     "schema-ml-service-v3.3.sql"
 do

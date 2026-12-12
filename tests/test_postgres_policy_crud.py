@@ -1155,12 +1155,25 @@ class TestPolicyDetail(_PolicyTestBase):
             f"/api/v1/policies/{created['id']}", headers=_auth(token))
         assert response.status_code == 403
 
-    def test_a_soc_analyst_cannot_read_the_detail(self, pg_client):
+    def test_a_soc_analyst_can_read_the_detail(self, pg_client):
+        """M14 / D09: the SOC_ANALYST may READ the policy detail."""
         admin = self._token(pg_client, "f1_admin")
         created = self._create(pg_client, admin).json()
         token = self._token(pg_client, "f1_analyst")
         response = pg_client.get(
             f"/api/v1/policies/{created['id']}", headers=_auth(token))
+        assert response.status_code == 200, response.text
+
+    def test_a_soc_analyst_cannot_edit_the_detail(self, pg_client):
+        """M14 / D09: reading the policy does NOT give the SOC a write."""
+        admin = self._token(pg_client, "f1_admin")
+        created = self._create(pg_client, admin).json()
+        token = self._token(pg_client, "f1_analyst")
+        response = pg_client.put(
+            f"/api/v1/policies/{created['id']}",
+            json={"expected_updated_at": created["updated_at"], "name": "nope"},
+            headers=_auth(token),
+        )
         assert response.status_code == 403
 
     def test_an_unauthenticated_read_is_401(self, pg_client):

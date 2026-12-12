@@ -371,9 +371,14 @@ class TestAuthorizationMatrix:
         resp = self._do_post(client, f"/api/v1/alerts/{alert.id}/acknowledge", soc_analyst_user, db, {"notes": "ok"})
         assert resp.status_code == 200
 
-    def test_acknowledge_security_manager_allowed(self, client, db, sec_manager_user, alert):
+    def test_acknowledge_security_manager_forbidden(self, client, db, sec_manager_user, alert):
+        """M14 / D01: the SECURITY_MANAGER is a read-only operational role.
+
+        Acknowledgement is an operational mutation, so the Manager must be
+        refused with 403.
+        """
         resp = self._do_post(client, f"/api/v1/alerts/{alert.id}/acknowledge", sec_manager_user, db, {"notes": "ok"})
-        assert resp.status_code == 200
+        assert resp.status_code == 403, resp.json()
 
     # ---- POST /api/v1/alerts/{id}/resolve ----
     def test_resolve_user_forbidden(self, client, db, role_user, alert):
@@ -451,9 +456,10 @@ class TestAuthorizationMatrix:
         resp = self._do_get(client, "/api/v1/policies", role_user, db)
         assert resp.status_code == 403
 
-    def test_get_policies_soc_analyst_forbidden(self, client, db, soc_analyst_user):
+    def test_get_policies_soc_analyst_allowed(self, client, db, soc_analyst_user):
+        """M14 / D09: the SOC_ANALYST may READ the policy list and detail."""
         resp = self._do_get(client, "/api/v1/policies", soc_analyst_user, db)
-        assert resp.status_code == 403
+        assert resp.status_code == 200, resp.json()
 
     def test_get_policies_security_manager_allowed(self, client, db, sec_manager_user):
         resp = self._do_get(client, "/api/v1/policies", sec_manager_user, db)
