@@ -146,7 +146,9 @@ describe('M15 lifecycle presentation', () => {
     renderDetail(['SOC_ANALYST', 'USER'])
 
     expect(await screen.findByText('ĐANG ÁP DỤNG')).toBeInTheDocument()
-    expect(screen.getByText('CHƯA TỪNG DUYỆT')).toBeInTheDocument()
+    // B-08: the badge is the PROVENANCE, never a fabricated approval.
+    expect(screen.getByText('KHỞI TẠO')).toBeInTheDocument()
+    expect(screen.queryByText('CHƯA TỪNG DUYỆT')).not.toBeInTheDocument()
     // The provenance is stated instead of a fabricated approval.
     expect(screen.getByText(/KHÔNG có phê duyệt của quản lý/i)).toBeInTheDocument()
   })
@@ -184,7 +186,45 @@ describe('M15 lifecycle presentation', () => {
     )
 
     expect(await screen.findByText('ĐANG ÁP DỤNG')).toBeInTheDocument()
-    expect(screen.getByText('CHƯA TỪNG DUYỆT')).toBeInTheDocument()
+    expect(screen.getByText('KHỞI TẠO')).toBeInTheDocument()
+  })
+
+  it('labels a legacy active policy as KE THUA, not as approved', async () => {
+    mock.onGet(ENDPOINTS.policies.list).reply(200, [
+      {
+        id: POLICY_ID,
+        version: 'v1.0',
+        name: 'Legacy',
+        description: null,
+        rule_count: 1,
+        is_active: true,
+        created_at: '2026-11-01T03:04:00.000000+00:00',
+        activated_at: '2026-11-02T00:00:00.000000+00:00',
+        status: 'active',
+        status_source: 'legacy_active',
+        // A legacy row could carry a stale-looking approval_state; the
+        // provenance must win.
+        approval_state: 'approved',
+        revision_number: 0,
+        review_state: 'none',
+        approved: false,
+        pending_review: false,
+      },
+    ])
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/policies" element={<PolicyListPage />} />
+      </Routes>,
+      {
+        initialEntries: ['/policies'],
+        api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+        signedIn: true,
+      },
+    )
+
+    expect(await screen.findByText('KẾ THỪA')).toBeInTheDocument()
+    expect(screen.queryByText('ĐÃ DUYỆT')).not.toBeInTheDocument()
   })
 })
 

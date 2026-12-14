@@ -41,24 +41,24 @@ interface Label {
 export const POLICY_STATUS_LABEL: Record<PolicyStatus, Label> = {
   draft: { tone: 'neutral', label: 'BẢN NHÁP' },
   pending_review: { tone: 'info', label: 'CHỜ DUYỆT' },
-  changes_requested: { tone: 'warning', label: 'YÊU CẦU SỬA' },
+  changes_requested: { tone: 'warning', label: 'CẦN CHỈNH SỬA' },
   approved: { tone: 'success', label: 'ĐÃ DUYỆT' },
   active: { tone: 'success', label: 'ĐANG ÁP DỤNG' },
-  superseded: { tone: 'neutral', label: 'ĐÃ THAY THẾ' },
+  superseded: { tone: 'neutral', label: 'ĐÃ BỊ THAY THẾ' },
 }
 
 export const APPROVAL_STATE_LABEL: Record<PolicyApprovalState, Label> = {
-  never_reviewed: { tone: 'neutral', label: 'CHƯA TỪNG DUYỆT' },
-  pending: { tone: 'info', label: 'ĐANG CHỜ DUYỆT' },
+  never_reviewed: { tone: 'neutral', label: 'NHÁP' },
+  pending: { tone: 'info', label: 'CHỜ DUYỆT' },
   approved: { tone: 'success', label: 'ĐÃ DUYỆT' },
-  changes_requested: { tone: 'warning', label: 'YÊU CẦU SỬA' },
-  approval_invalidated: { tone: 'warning', label: 'DUYỆT KHÔNG CÒN HIỆU LỰC' },
+  changes_requested: { tone: 'warning', label: 'CẦN SỬA' },
+  approval_invalidated: { tone: 'warning', label: 'DUYỆT ĐÃ HỦY' },
 }
 
 export const STATUS_SOURCE_LABEL: Record<PolicyStatusSource, string> = {
-  lifecycle: 'VÒNG ĐỜI',
-  legacy_active: 'DI SẢN ĐANG ÁP DỤNG',
-  bootstrap: 'KHỞI TẠO HỆ THỐNG',
+  lifecycle: '',
+  legacy_active: 'KẾ THỪA',
+  bootstrap: 'KHỞI TẠO',
 }
 
 export const GOVERNANCE_EVENT_LABEL: Record<string, string> = {
@@ -108,8 +108,27 @@ export function approvalStateOf(
   return policy.approval_state ?? 'never_reviewed'
 }
 
-/** May the content of this policy be edited? Mirrors `EDITABLE_STATES`. */export function isEditableStatus(status: PolicyStatus): boolean {
+/** May the content of this policy be edited? Mirrors `EDITABLE_STATES`. */
+export function isEditableStatus(status: PolicyStatus): boolean {
   return status === 'draft' || status === 'changes_requested'
+}
+
+/**
+ * The approval badge, from the SERVER's provenance and approval state.
+ *
+ * BINDING (B-08): a `bootstrap` or `legacy_active` policy is NEVER shown as
+ * human-approved. Its badge is the provenance, whatever `approval_state`
+ * says, because no Manager reviewed it. The frontend never infers an
+ * approval from `status`.
+ */
+export function approvalBadge(policy: PolicySummary | PolicyDetail): Label {
+  if (policy.status_source === 'legacy_active') {
+    return { tone: 'warning', label: 'KẾ THỪA' }
+  }
+  if (policy.status_source === 'bootstrap') {
+    return { tone: 'warning', label: 'KHỞI TẠO' }
+  }
+  return APPROVAL_STATE_LABEL[approvalStateOf(policy)]
 }
 
 /**

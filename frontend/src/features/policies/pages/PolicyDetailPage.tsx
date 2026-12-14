@@ -57,12 +57,11 @@ import { PolicyEditor } from '@/features/policies/components/PolicyEditor'
 import { PolicyComparison } from '@/features/policies/components/PolicyComparison'
 import { PolicyReviewPanel } from '@/features/policies/components/PolicyReviewPanel'
 import {
-  APPROVAL_STATE_LABEL,
   POLICY_STATUS_LABEL,
+  approvalBadge as approvalBadgeOf,
   isFrozenStatus,
   policyCapabilities,
   statusOf,
-  approvalStateOf,
 } from '@/features/policies/policyLifecycle'
 import { shortHash, shortId } from '@/features/policies/policyFormat'
 
@@ -145,7 +144,7 @@ export function PolicyDetailPage() {
   const policy = policyQuery.data
   const status = statusOf(policy)
   const statusBadge = POLICY_STATUS_LABEL[status]
-  const approvalBadge = APPROVAL_STATE_LABEL[approvalStateOf(policy)]
+  const approvalBadge = approvalBadgeOf(policy)
 
   const frozen = isFrozenStatus(status)
   const editable = !frozen

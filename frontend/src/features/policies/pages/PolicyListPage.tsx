@@ -40,11 +40,11 @@ import { useAuthContext } from '@/app/providers/useAuthContext'
 import { formatDateTime } from '@/lib/datetime'
 import { errorMessage } from '@/lib/errors'
 import type { PolicyStatus, PolicySummary } from '@/types/api'
+import { UserRole } from '@/types/api'
 
 import {
-  APPROVAL_STATE_LABEL,
   POLICY_STATUS_LABEL,
-  approvalStateOf,
+  approvalBadge,
   isEditableStatus,
   policyCapabilities,
   statusOf,
@@ -63,7 +63,13 @@ const STATUS_FILTERS: Array<{ value: 'all' | PolicyStatus; label: string }> = [
 export function PolicyListPage() {
   const { roles, user } = useAuthContext()
   const [search, setSearch] = useState('')
-  const [lifecycle, setLifecycle] = useState<'all' | PolicyStatus>('all')
+  /**
+   * The Manager works from the queue of revisions awaiting a decision, so
+   * that is their default filter. Every other role starts on "all".
+   */
+  const [lifecycle, setLifecycle] = useState<'all' | PolicyStatus>(() =>
+    roles.includes(UserRole.SECURITY_MANAGER) ? 'pending_review' : 'all',
+  )
 
   const policiesQuery = useQuery({
     queryKey: ['policies'],
@@ -208,12 +214,12 @@ function PolicyCard({
   userId,
 }: {
   policy: PolicySummary
-  roles: import('@/types/api').UserRole[]
+  roles: UserRole[]
   userId: string | null
 }) {
   const status = statusOf(policy)
   const badge = POLICY_STATUS_LABEL[status]
-  const approval = APPROVAL_STATE_LABEL[approvalStateOf(policy)]
+  const approval = approvalBadge(policy)
   const capabilities = policyCapabilities(policy, roles, userId)
   const editable = isEditableStatus(status) && capabilities.canWrite
   const detailPath = policyDetailPath(policy.id)
