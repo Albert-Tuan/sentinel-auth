@@ -128,7 +128,7 @@ def reset_seed_state(engine: sa.Engine, bootstrap_done):
         # Safety net: deactivate any stale active non-seed policies
         conn.execute(
             text(
-                "UPDATE policies SET is_active = FALSE "
+                "UPDATE policies SET is_active = FALSE, status = 'superseded' "
                 "WHERE is_active = TRUE AND version != 'v1.0'"
             )
         )
@@ -136,7 +136,10 @@ def reset_seed_state(engine: sa.Engine, bootstrap_done):
         conn.execute(text("DELETE FROM policies WHERE version != 'v1.0'"))
         # Restore seed policy to active
         conn.execute(
-            text("UPDATE policies SET is_active = TRUE WHERE version = 'v1.0'")
+            text(
+                "UPDATE policies SET is_active = TRUE, status = 'active' "
+                "WHERE version = 'v1.0'"
+            )
         )
 
 
@@ -155,7 +158,7 @@ class TestSchemaBootstrap:
     """Verify all schemas apply cleanly from zero."""
 
     def test_all_expected_tables_exist(self, db: Connection):
-        """All 24 expected tables are present in the public schema."""
+        """All 27 expected tables are present in the public schema."""
         result = db.execute(
             text(
                 "SELECT table_name FROM information_schema.tables "
@@ -172,6 +175,8 @@ class TestSchemaBootstrap:
             "sessions", "soc_analysts", "system_settings",
             "user_notifications", "user_roles", "user_trusted_devices",
             "users",
+            # M15 policy governance
+            "policy_revisions", "policy_reviews", "policy_governance_events",
         }
         assert actual == expected, f"Missing: {expected - actual}  Extra: {actual - expected}"
 
@@ -299,7 +304,7 @@ class TestSingleActivePolicyEnforcement:
     def test_sequential_policy_activation_succeeds(self, db: Connection):
         """Sequential deactivate-then-activate flow works without errors."""
         # Deactivate v1.0
-        db.execute(text("UPDATE policies SET is_active = FALSE WHERE version = 'v1.0'"))
+        db.execute(text("UPDATE policies SET is_active = FALSE, status = 'superseded' WHERE version = 'v1.0'"))
         count = db.execute(
             text("SELECT count(*) FROM policies WHERE is_active = TRUE")
         ).scalar()
@@ -308,8 +313,8 @@ class TestSingleActivePolicyEnforcement:
         # Activate v1.1 (new row)
         db.execute(
             text(
-                "INSERT INTO policies (version, name, description, rules, config, is_active) "
-                "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE)"
+                "INSERT INTO policies (version, name, description, rules, config, is_active, status) "
+                "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE, 'active')"
             ),
             {"v": "v1.1-test-pg", "n": "Test Policy v1.1"},
         )
@@ -319,14 +324,14 @@ class TestSingleActivePolicyEnforcement:
         assert count == 1
 
         # Deactivate v1.1
-        db.execute(text("UPDATE policies SET is_active = FALSE WHERE version = 'v1.1-test-pg'"))
+        db.execute(text("UPDATE policies SET is_active = FALSE, status = 'superseded' WHERE version = 'v1.1-test-pg'"))
         count = db.execute(
             text("SELECT count(*) FROM policies WHERE is_active = TRUE")
         ).scalar()
         assert count == 0
 
         # Restore v1.0
-        db.execute(text("UPDATE policies SET is_active = TRUE WHERE version = 'v1.0'"))
+        db.execute(text("UPDATE policies SET is_active = TRUE, status = 'active' WHERE version = 'v1.0'"))
         count = db.execute(
             text("SELECT count(*) FROM policies WHERE is_active = TRUE")
         ).scalar()
@@ -341,13 +346,13 @@ class TestSingleActivePolicyEnforcement:
         True concurrent stress-testing is done separately with concurrent clients.
         """
         # Deactivate v1.0 so there's room to insert one new active policy
-        db.execute(text("UPDATE policies SET is_active = FALSE WHERE version = 'v1.0'"))
+        db.execute(text("UPDATE policies SET is_active = FALSE, status = 'superseded' WHERE version = 'v1.0'"))
 
         # First insert succeeds
         db.execute(
             text(
-                "INSERT INTO policies (version, name, description, rules, config, is_active) "
-                "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE)"
+                "INSERT INTO policies (version, name, description, rules, config, is_active, status) "
+                "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE, 'active')"
             ),
             {"v": "v1.2-test-pg", "n": "Test Policy v1.2"},
         )
@@ -356,16 +361,26 @@ class TestSingleActivePolicyEnforcement:
         ).scalar()
         assert count == 1
 
-        # Second insert fails with unique violation
+        # Second insert fails.  M15 adds chk_policies_status_active, so the
+        # row is rejected by a CHECK before the partial unique index sees
+        # it; the single-active invariant is what must hold either way.
         with pytest.raises(Exception) as exc_info:
             db.execute(
                 text(
-                    "INSERT INTO policies (version, name, description, rules, config, is_active) "
-                    "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE)"
+                    "INSERT INTO policies (version, name, description, rules, config, is_active, status) "
+                    "VALUES (:v, :n, 't', '[]'::jsonb, '{}'::jsonb, TRUE, 'active')"
                 ),
                 {"v": "v1.3-test-pg", "n": "Test Policy v1.3"},
             )
-        assert "idx_policies_single_active" in str(exc_info.value)
+        message = str(exc_info.value)
+        assert (
+            "idx_policies_single_active" in message
+            or "chk_policies_status_active" in message
+        ), message
+        count = db.execute(
+            text("SELECT count(*) FROM policies WHERE is_active = TRUE")
+        ).scalar()
+        assert count == 1
         # Cleanup: autouse fixture restores seed on next test; no explicit cleanup needed.
 
 

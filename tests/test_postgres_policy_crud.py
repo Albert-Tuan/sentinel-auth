@@ -272,6 +272,35 @@ class _PolicyTestBase:
     def _token(self, client, username: str) -> str:
         return _login(client, username)
 
+    def _activate(self, client, token, policy_id):
+        """Take a draft through the M15 governance flow and activate it.
+
+        Activation is no longer a direct action: the Admin submits the
+        revision, a DIFFERENT Manager approves it, and the Admin activates
+        that exact revision.  The helper keeps the pre-M15 tests testing
+        what they were written for (the edit and history protections)
+        without bypassing the governance the backend now enforces.
+        """
+        manager = self._token(client, "f1_manager")
+        submitted = client.post(
+            f"/api/v1/policies/{policy_id}/submit",
+            json={"change_reason": "activation in a pre-M15 regression test"},
+            headers=_auth(token),
+        )
+        assert submitted.status_code == 201, submitted.text
+        revision_id = submitted.json()["current_revision"]["id"]
+        approved = client.post(
+            f"/api/v1/policies/{policy_id}/approve",
+            json={"expected_revision_id": revision_id},
+            headers=_auth(manager),
+        )
+        assert approved.status_code == 200, approved.text
+        return client.post(
+            f"/api/v1/policies/{policy_id}/activate",
+            json={"expected_revision_id": revision_id},
+            headers=_auth(token),
+        )
+
 
 # ---------------------------------------------------------------------------
 # A. Create
@@ -583,8 +612,7 @@ class TestPolicyEdit(_PolicyTestBase):
     def test_an_active_policy_cannot_be_edited(self, pg_client):
         token = self._token(pg_client, "f1_admin")
         policy = self._create(pg_client, token)
-        activation = pg_client.post(
-            f"/api/v1/policies/{policy['id']}/activate", headers=_auth(token))
+        activation = self._activate(pg_client, token, policy['id'])
         assert activation.status_code == 200
         response = self._edit(pg_client, token, policy, name="nope")
         assert response.status_code == 409
@@ -598,14 +626,10 @@ class TestPolicyEdit(_PolicyTestBase):
         """
         token = self._token(pg_client, "f1_admin")
         policy = self._create(pg_client, token)
-        assert pg_client.post(
-            f"/api/v1/policies/{policy['id']}/activate", headers=_auth(token)
-        ).status_code == 200
+        assert self._activate(pg_client, token, policy['id']).status_code == 200
         # A second policy takes over the active slot.
         successor = self._create(pg_client, token)
-        assert pg_client.post(
-            f"/api/v1/policies/{successor['id']}/activate", headers=_auth(token)
-        ).status_code == 200
+        assert self._activate(pg_client, token, successor['id']).status_code == 200
         # The first policy is inactive again, but it has been active.
         response = self._edit(pg_client, token, policy, name="nope")
         assert response.status_code == 409
@@ -751,8 +775,7 @@ class TestPolicyLifecycle(_PolicyTestBase):
         assert edited.status_code == 200, edited.text
         assert edited.json()["is_active"] is False
 
-        activated = pg_client.post(
-            f"/api/v1/policies/{created['id']}/activate", headers=_auth(token))
+        activated = self._activate(pg_client, token, created['id'])
         assert activated.status_code == 200, activated.text
         assert activated.json()["version"] == version
 
@@ -765,7 +788,7 @@ class TestPolicyLifecycle(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        pg_client.post(f"/api/v1/policies/{created['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, created['id'])
 
         health = pg_client.get("/api/v1/internal/health")
         assert health.status_code == 200
@@ -780,7 +803,7 @@ class TestPolicyLifecycle(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        pg_client.post(f"/api/v1/policies/{first['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, first['id'])
 
         second = pg_client.post("/api/v1/policies", json={
             "version": _version(),
@@ -788,7 +811,7 @@ class TestPolicyLifecycle(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        pg_client.post(f"/api/v1/policies/{second['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, second['id'])
 
         with engine.connect() as conn:
             rows = conn.execute(text(
@@ -808,7 +831,7 @@ class TestPolicyLifecycle(_PolicyTestBase):
                 "rules": VALID_RULES,
                 "config": VALID_CONFIG,
             }, headers=_auth(token)).json()
-            pg_client.post(f"/api/v1/policies/{created['id']}/activate", headers=_auth(token))
+            self._activate(pg_client, token, created['id'])
 
         with engine.connect() as conn:
             active = conn.execute(
@@ -832,7 +855,7 @@ class TestHistoricalAssessmentsAreNotRewritten(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        pg_client.post(f"/api/v1/policies/{policy['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, policy['id'])
 
         # A login attempt scored against the active policy.
         attempt_id = str(uuid.uuid4())
@@ -863,7 +886,7 @@ class TestHistoricalAssessmentsAreNotRewritten(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        pg_client.post(f"/api/v1/policies/{successor['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, successor['id'])
 
         with engine.connect() as conn:
             after = conn.execute(text(
@@ -1040,12 +1063,25 @@ class TestExistingContractsArePreserved(_PolicyTestBase):
         assert response.status_code == 200
         assert isinstance(response.json(), list)
         for row in response.json():
-            assert set(row) == {
+            # Every pre-M15 field is still there, unchanged...
+            assert {
                 "id", "version", "name", "description", "rule_count",
                 "is_active", "created_at", "activated_at",
-            }
+            } <= set(row)
+            # ...and M15 only ADDS the governance view.
+            assert {
+                "status", "status_source", "approval_state", "revision_number",
+                "review_state", "approved", "pending_review",
+            } <= set(row)
 
-    def test_the_activation_response_is_unchanged(self, pg_client):
+    def test_the_activation_response_carries_the_governance_evidence(self, pg_client):
+        """The activation response names the exact revision it put in service.
+
+        M15 replaced the bare ``{status, version}`` answer with the
+        evidence of the activation: the revision, its hash, the superseded
+        policy and the correlation of the two governance events.  The
+        pre-M15 fields are still there.
+        """
         token = self._token(pg_client, "f1_admin")
         created = pg_client.post("/api/v1/policies", json={
             "version": _version(),
@@ -1053,24 +1089,67 @@ class TestExistingContractsArePreserved(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        response = pg_client.post(
-            f"/api/v1/policies/{created['id']}/activate", headers=_auth(token))
+        response = self._activate(pg_client, token, created['id'])
         assert response.status_code == 200
-        assert set(response.json()) == {"status", "version"}
-        assert response.json()["status"] == "activated"
+        payload = response.json()
+        assert payload["status"] == "activated"
+        assert payload["version"] == created["version"]
+        assert {
+            "policy_id", "activated_at", "activated_revision",
+            "superseded_policy", "comparison_baseline_changed",
+        } <= set(payload)
+        assert payload["activated_revision"]["id"]
+        assert payload["activated_revision"]["content_hash"].startswith("sha256:")
 
-    def test_the_activation_of_an_invalid_policy_is_still_a_400(self, pg_client, engine):
-        """The activation endpoint keeps its own validation contract."""
+    def test_the_activation_of_an_invalid_policy_is_still_refused(self, pg_client, engine):
+        """The activation endpoint keeps its own validation contract.
+
+        M15 re-validates the content at activation time. The approved
+        design (M15 §9.4) uses **422** on the new activation body, where
+        the legacy create/edit bodies keep their historical 400.
+        The policy is seeded as an APPROVED revision whose content hash
+        matches its (invalid) content, so the activation gets past the
+        exact-revision checks and reaches the canonical validator.
+        """
+        import types
+        from app.policy_governance import canonical_content, content_hash
+
         token = self._token(pg_client, "f1_admin")
         policy_id = str(uuid.uuid4())
+        revision_id = str(uuid.uuid4())
+        manager_id = str(uuid.uuid4())
+        version = _version()
+        broken_rules = [{"name": "x"}]
+        digest = content_hash(canonical_content(types.SimpleNamespace(
+            version=version, name="broken", description=None,
+            rules=broken_rules, config={},
+        )))
         with engine.begin() as conn:
             conn.execute(text(
-                "INSERT INTO policies (id, version, name, rules, config, is_active, created_at) "
-                "VALUES (:id, :v, 'broken', '[{\"name\": \"x\"}]'::jsonb, '{}'::jsonb, FALSE, now())"
-            ), {"id": policy_id, "v": _version()})
+                "INSERT INTO policies (id, version, name, rules, config, is_active, "
+                "status, created_at, current_revision_id, approved_revision_id, approved_at) "
+                "VALUES (:id, :v, 'broken', :rules, '{}'::jsonb, FALSE, "
+                "'approved', now(), :r, :r, now())"
+            ), {"id": policy_id, "v": version, "r": revision_id,
+                "rules": json.dumps(broken_rules)})
+            conn.execute(text(
+                "INSERT INTO policy_revisions (id, policy_id, revision_number, content_snapshot, "
+                "content_hash, change_reason, validation_evidence, submitted_by_user_id, submitted_at) "
+                "VALUES (:r, :p, 1, '{}'::jsonb, :h, 'seed', '{}'::jsonb, :m, now())"
+            ), {"r": revision_id, "p": policy_id, "m": manager_id, "h": digest})
+            conn.execute(text(
+                "INSERT INTO policy_reviews (id, revision_id, policy_id, reviewed_by_user_id, "
+                "decision, reviewed_at, revision_content_hash) "
+                "VALUES (:id, :r, :p, :m, 'approved', now(), :h)"
+            ), {"id": str(uuid.uuid4()), "r": revision_id, "p": policy_id,
+                "m": manager_id, "h": digest})
         response = pg_client.post(
-            f"/api/v1/policies/{policy_id}/activate", headers=_auth(token))
-        assert response.status_code == 400
+            f"/api/v1/policies/{policy_id}/activate",
+            json={"expected_revision_id": revision_id},
+            headers=_auth(token),
+        )
+        assert response.status_code == 422, response.text
+        assert "Policy is invalid" in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -1108,11 +1187,16 @@ class TestPolicyDetail(_PolicyTestBase):
         assert response.status_code == 200, response.text
         payload = response.json()
 
-        assert set(payload) == {
+        assert {
             "id", "version", "name", "description", "rules", "config",
             "is_active", "created_by", "created_at", "updated_at",
             "activated_at", "deactivated_at",
-        }
+            # M15 governance view
+            "status", "status_source", "approval_state", "approved",
+            "pending_review", "revision_number", "current_revision",
+            "approved_revision", "approved_at", "superseded_at",
+            "comparison_baseline", "comparison_baseline_changed",
+        } <= set(payload)
         assert payload["id"] == created["id"]
         assert payload["version"] == created["version"]
         assert payload["name"] == "F-1 detail policy"
@@ -1293,8 +1377,7 @@ class TestPolicyDetail(_PolicyTestBase):
                 "'[{\"rule_name\": \"unusual_hour\"}]'::jsonb, now())"
             ), {"id": str(uuid.uuid4()), "a": attempt_id, "p": created["id"]})
 
-        pg_client.post(
-            f"/api/v1/policies/{created['id']}/activate", headers=_auth(token))
+        self._activate(pg_client, token, created['id'])
 
         def _snapshot():
             with engine.connect() as conn:
