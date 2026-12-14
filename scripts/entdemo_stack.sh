@@ -201,7 +201,7 @@ stage_schemas() {
     log "staging the canonical schema files"
     local schemas=(
         "schema-core-v3.4.sql"
-        "schema-detection-v3.3.sql"
+        "schema-detection-v3.4.sql"
         "schema-ml-service-v3.3.sql"
     )
     mkdir -p "${ENTDEMO_POSTGRES_INIT_DIR}" "${ENTDEMO_POSTGRES_SCHEMA_DIR}"

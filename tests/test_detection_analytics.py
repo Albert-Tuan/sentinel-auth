@@ -85,7 +85,7 @@ TEST_MARKER = "_test"
 INTERNAL_SECRET = "detection-analytics-contract-secret-0123456789"
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA_DETECTION = os.path.join(REPO_ROOT, "infra", "postgres", "schema-detection-v3.3.sql")
+SCHEMA_DETECTION = os.path.join(REPO_ROOT, "infra", "postgres", "schema-detection-v3.4.sql")
 
 #: The reporting window every scenario uses.  It is a fixed, absolute window
 #: so that the fixtures are deterministic and independent of the wall clock.

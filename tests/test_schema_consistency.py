@@ -122,7 +122,7 @@ def test_seeded_policy_uses_the_canonical_rule_shape():
 
     import json
 
-    sql = (SQL_DIR / "schema-detection-v3.3.sql").read_text()
+    sql = (SQL_DIR / "schema-detection-v3.4.sql").read_text()
     start = sql.index("'v1.0'")
     block = sql[start:]
     raw = block[block.index("'[") + 1: block.index("]'::jsonb") + 1]
@@ -155,7 +155,7 @@ def test_login_event_outcome_values_match_the_sql_check():
     pattern = LoginEventRequest.model_fields["outcome"].metadata[0].pattern
     allowed = set(re.findall(r"[a-z_]+", pattern.strip("^$()")))
 
-    sql = (SQL_DIR / "schema-detection-v3.3.sql").read_text()
+    sql = (SQL_DIR / "schema-detection-v3.4.sql").read_text()
     start = sql.index("outcome               TEXT NOT NULL")
     block = sql[start: sql.index("mfa_used", start)]
     db_values = set(re.findall(r"'([a-z_]+)'", block))

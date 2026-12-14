@@ -549,7 +549,7 @@ def pg_engines() -> Dict[str, Engine]:
 
     try:
         _rebuild(engines["core"], "schema-core-v3.4.sql")
-        _rebuild(engines["detection"], "schema-detection-v3.3.sql")
+        _rebuild(engines["detection"], "schema-detection-v3.4.sql")
         _rebuild(engines["ml"], "schema-ml-service-v3.3.sql")
     except Exception as exc:  # noqa: BLE001 - a broken schema is a hard error
         for engine in engines.values():

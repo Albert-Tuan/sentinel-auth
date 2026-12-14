@@ -113,6 +113,24 @@ ALTER TABLE policies
     ADD COLUMN IF NOT EXISTS approved_at            TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS superseded_at          TIMESTAMPTZ;
 
+-- The legacy rows are classified BEFORE any CHECK is added: adding
+-- chk_policies_status_active first would reject the historical
+-- is_active = TRUE row whose status is still the column default 'draft'.
+--
+-- Classification (no fabricated approval):
+--   is_active                    -> active     / legacy_active
+--   was activated, not active    -> superseded / legacy_active
+--   never activated              -> draft      / lifecycle (the default)
+--
+-- The guards on the default provenance make a re-run a no-op and leave a
+-- bootstrap seed (status_source = 'bootstrap') untouched.
+UPDATE policies SET status = 'active', status_source = 'legacy_active'
+ WHERE is_active = TRUE AND status_source = 'lifecycle' AND status = 'draft';
+
+UPDATE policies SET status = 'superseded', status_source = 'legacy_active'
+ WHERE is_active = FALSE AND activated_at IS NOT NULL
+   AND status_source = 'lifecycle' AND status = 'draft';
+
 -- PostgreSQL has no ADD CONSTRAINT IF NOT EXISTS: guard on pg_constraint.
 -- (The M14-R1 lesson: a name that exists with a different definition must be
 -- caught by the catalogue verification in Step 4, not silently accepted.)
@@ -224,25 +242,10 @@ CREATE INDEX IF NOT EXISTS idx_policy_governance_events_correlation
     WHERE details ? 'correlation_id';
 
 -- -----------------------------------------------------------------------------
--- Step 3 - LEGACY CLASSIFICATION (no fabricated approval)
+-- Step 3 - VERIFY the catalogue
 -- -----------------------------------------------------------------------------
 --
--- The classification is guarded on default provenance so a re-run is a no-op
--- and a bootstrap seed (status_source = 'bootstrap') is never reclassified.
-
-UPDATE policies SET status = 'active', status_source = 'legacy_active'
- WHERE is_active = TRUE AND status_source = 'lifecycle' AND status = 'draft';
-
-UPDATE policies SET status = 'superseded', status_source = 'legacy_active'
- WHERE is_active = FALSE AND activated_at IS NOT NULL
-   AND status_source = 'lifecycle' AND status = 'draft';
-
--- The never-activated policies need no UPDATE: the column default
--- ('draft' / 'lifecycle') is already correct for them.
-
--- -----------------------------------------------------------------------------
--- Step 4 - VERIFY the catalogue
--- -----------------------------------------------------------------------------
+-- (The legacy classification is Step 2, before the CHECKs.)
 
 DO $$
 DECLARE

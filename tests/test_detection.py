@@ -108,7 +108,7 @@ def test_compare_handles_type_mismatch():
 # Rule score aggregation (DECISIONS section 2.1)
 # =============================================================================
 
-#: The seeded v1.0 policy from schema-detection-v3.3.sql
+#: The seeded v1.0 policy from schema-detection-v3.4.sql
 SEEDED_POLICY_RULES = [
     {"name": "unusual_hour", "field": "hour_of_day", "operator": "not_between",
      "value": [7, 22], "weight": 0.30, "score": 0.80, "enabled": True},
