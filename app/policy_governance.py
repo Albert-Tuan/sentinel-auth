@@ -96,9 +96,16 @@ def canonical_content(policy: Policy) -> Dict[str, Any]:
     }
 
 
+def _normalise(value: Any) -> Any:
+    """Round-trip through JSON so the hash sees exactly what a JSONB column
+    stores (a dict key order or a tuple must not change the hash)."""
+    return json.loads(json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+
 def canonical_serialization(content: Dict[str, Any]) -> str:
     """The deterministic serialization the hash is defined over."""
-    return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(_normalise(content), sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
 
 
 def content_hash(content: Dict[str, Any]) -> str:

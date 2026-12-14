@@ -1630,21 +1630,6 @@ async def edit_policy(
             },
         )
 
-    # M15: a policy under review is frozen -- a pending or approved policy
-    # cannot be edited, because the reviewer's decision was taken against
-    # content that would otherwise move under them.
-    if policy.status in ("pending_review", "approved"):
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={
-                "message": "Invalid lifecycle transition",
-                "problems": [
-                    f"a policy in {policy.status!r} cannot be edited; "
-                    "it is frozen until the review decides"
-                ],
-            },
-        )
-
     from app.policy_governance import (
         EDITABLE_STATES, _correlation_id, _governance_event,
         canonical_content, content_hash,
@@ -1655,7 +1640,10 @@ async def edit_policy(
             status_code=http_status.HTTP_409_CONFLICT,
             detail={
                 "message": "Invalid lifecycle transition",
-                "problems": [f"cannot edit a policy in state {policy.status!r}"],
+                "problems": [
+                    f"a policy in {policy.status!r} cannot be edited; "
+                    "only 'draft' and 'changes_requested' are editable"
+                ],
             },
         )
 
@@ -1697,6 +1685,8 @@ async def edit_policy(
             .scalar()
         )
         if approved_revision_hash != new_hash:
+            # Clear the pointer BEFORE the status: both must be empty when
+            # the row reaches the database (chk_policies_approved_revision).
             policy.approved_revision_id = None
             policy.approved_at = None
             policy.status = "draft"
