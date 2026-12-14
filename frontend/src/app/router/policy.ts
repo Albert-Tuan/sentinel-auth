@@ -148,6 +148,8 @@ export const SECTIONS: SectionPolicy[] = [
     routes: [
       { path: PATHS.policies, page: 'policies' },
       { path: PATH_PATTERNS.policyDetail, page: 'policy-detail' },
+      { path: PATH_PATTERNS.policyRevisions, page: 'policy-revisions' },
+      { path: PATH_PATTERNS.policyReviews, page: 'policy-reviews' },
     ],
     access: 'roles',
     roles: [
@@ -298,8 +300,25 @@ export function sectionRoles(id: string): UserRole[] {
 /** The roles that may perform the operational alert mutations. */
 export const ALERT_MUTATION_ROLES: UserRole[] = [UserRole.SOC_ANALYST]
 
-/** The roles that may create, edit or activate a detection policy. */
+/**
+ * The roles that may create, edit, submit or activate a detection policy.
+ *
+ * M15 keeps the activation with the Admin who submits the revision: the
+ * Manager approves, the Admin puts it into service.
+ */
 export const POLICY_MUTATION_ROLES: UserRole[] = [UserRole.SECURITY_ADMIN]
+
+/**
+ * The roles that may review a submitted policy revision (M15).
+ *
+ * The Manager approves or requests changes.  The backend refuses a
+ * self-review (403) even when the caller holds both roles, so the UI
+ * additionally compares the caller's UUID with the author and submitter.
+ */
+export const POLICY_REVIEW_ROLES: UserRole[] = [UserRole.SECURITY_MANAGER]
+
+/** The roles that may activate an approved revision (M15). */
+export const POLICY_ACTIVATION_ROLES: UserRole[] = [UserRole.SECURITY_ADMIN]
 
 /**
  * May a user holding these roles perform the operational alert mutations?
@@ -320,6 +339,25 @@ export function canMutateAlerts(roles: UserRole[]): boolean {
  */
 export function canWritePolicies(roles: UserRole[]): boolean {
   return POLICY_MUTATION_ROLES.some((role) => roles.includes(role))
+}
+
+/**
+ * May a user holding these roles review a submitted policy?
+ *
+ * Mirrors `POST /policies/{id}/approve` and `…/request-changes`
+ * (`SECURITY_MANAGER` only).
+ */
+export function canReviewPolicies(roles: UserRole[]): boolean {
+  return POLICY_REVIEW_ROLES.some((role) => roles.includes(role))
+}
+
+/**
+ * May a user holding these roles activate an approved revision?
+ *
+ * Mirrors `POST /policies/{id}/activate` (`SECURITY_ADMIN` only).
+ */
+export function canActivatePolicies(roles: UserRole[]): boolean {
+  return POLICY_ACTIVATION_ROLES.some((role) => roles.includes(role))
 }
 
 // =============================================================================

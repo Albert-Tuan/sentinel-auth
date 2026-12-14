@@ -309,12 +309,52 @@ describe('S-31 / S-32 Policy Detail and Editor', () => {
     expect(screen.getByText(/tổng trọng số rule \+ ml phải bằng 1\.0/i)).toBeInTheDocument()
   })
 
-  it('asks for a confirmation before activating the policy', async () => {
-    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
-    mock.onPost(ENDPOINTS.policies.activate(POLICY_ID)).reply(
+  it('asks for a confirmation before activating an APPROVED policy', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
       200,
-      makeDetail({ is_active: true }),
+      makeDetail({
+        status: 'approved',
+        status_source: 'lifecycle',
+        approval_state: 'approved',
+        approved: true,
+        revision_number: 1,
+        current_revision: {
+          id: 'r000000-0000-0000-0000-000000000001',
+          revision_number: 1,
+          content_hash: 'sha256:abc123',
+          change_reason: 'siết ngưỡng',
+          submitted_by_user_id: 'a000000-0000-0000-0000-000000000009',
+          submitted_at: '2026-11-20T09:00:00.000000+00:00',
+          validation_evidence: {},
+          is_current: true,
+          is_approved: true,
+          decision: 'approved',
+          reviewed_by_user_id: 'a000000-0000-0000-0000-000000000010',
+          reviewed_at: '2026-11-20T10:00:00.000000+00:00',
+        },
+      }),
     )
+
+    let body: Record<string, unknown> = {}
+    mock.onPost(ENDPOINTS.policies.activate(POLICY_ID)).reply((config) => {
+      body = JSON.parse(config.data as string)
+      return [
+        200,
+        {
+          status: 'activated',
+          version: 'v1.2',
+          policy_id: POLICY_ID,
+          activated_at: '2026-11-21T00:00:00.000000+00:00',
+          activated_revision: {
+            id: 'r000000-0000-0000-0000-000000000001',
+            revision_number: 1,
+            content_hash: 'sha256:abc123',
+          },
+          superseded_policy: null,
+          comparison_baseline_changed: false,
+        },
+      ]
+    })
 
     const user = userEvent.setup()
     renderDetail()
@@ -333,6 +373,23 @@ describe('S-31 / S-32 Policy Detail and Editor', () => {
     await waitFor(() => {
       expect(mock.history.post).toHaveLength(1)
     })
+    // The activation names the EXACT revision it puts into service.
+    expect(body.expected_revision_id).toBe(
+      'r000000-0000-0000-0000-000000000001',
+    )
+  })
+
+  it('does not offer the activation of a policy that is not approved', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+
+    renderDetail()
+
+    await screen.findByLabelText('Tên quy tắc')
+
+    // A draft has no approved revision: the backend would answer 409.
+    expect(
+      screen.queryByRole('button', { name: /kích hoạt chính sách/i }),
+    ).toBeNull()
   })
 })
 
