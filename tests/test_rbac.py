@@ -483,8 +483,72 @@ class TestAuthorizationMatrix:
         assert resp.status_code == 403
 
     def test_activate_policy_security_admin_allowed(self, client, db, sec_admin_user, policy):
-        resp = self._do_post(client, f"/api/v1/policies/{policy.id}/activate", sec_admin_user, db, {})
+        """M15: an activated Admin still passes the role gate.
+
+        The policy fixture was never reviewed, so the governance flow
+        refuses the activation with 409 -- but the 409 (and not a 403) proves
+        the SECURITY_ADMIN was authorised, which is what this matrix row
+        covers.
+        """
+        resp = self._do_post(
+            client, f"/api/v1/policies/{policy.id}/activate", sec_admin_user, db,
+            {"expected_revision_id": str(uuid4())},
+        )
+        assert resp.status_code == 409, resp.json()
+        assert resp.json()["detail"]["message"] == "Invalid lifecycle transition"
+
+    def test_submit_policy_security_admin_allowed(self, client, db, sec_admin_user, policy):
+        from app.models import Policy
+
+        draft = Policy(
+            version="v7.7-rbac",
+            name="RBAC draft",
+            rules=[{"name": "unusual_hour", "field": "hour_of_day",
+                    "operator": "not_between", "value": [7, 22],
+                    "weight": 0.3, "score": 0.8, "enabled": True}],
+            config={},
+            is_active=False,
+        )
+        db.add(draft)
+        db.commit()
+        db.refresh(draft)
+        resp = self._do_post(
+            client, f"/api/v1/policies/{draft.id}/submit", sec_admin_user, db,
+            {"change_reason": "rbac"},
+        )
+        assert resp.status_code == 201, resp.json()
+
+    def test_submit_policy_security_manager_forbidden(self, client, db, sec_manager_user, policy):
+        resp = self._do_post(
+            client, f"/api/v1/policies/{policy.id}/submit", sec_manager_user, db,
+            {"change_reason": "rbac"},
+        )
+        assert resp.status_code == 403
+
+    def test_approve_policy_security_admin_forbidden(self, client, db, sec_admin_user, policy):
+        resp = self._do_post(
+            client, f"/api/v1/policies/{policy.id}/approve", sec_admin_user, db,
+            {"expected_revision_id": str(uuid4())},
+        )
+        assert resp.status_code == 403
+
+    def test_request_changes_policy_security_admin_forbidden(
+        self, client, db, sec_admin_user, policy
+    ):
+        resp = self._do_post(
+            client, f"/api/v1/policies/{policy.id}/request-changes", sec_admin_user, db,
+            {"expected_revision_id": str(uuid4()), "review_comment": "x"},
+        )
+        assert resp.status_code == 403
+
+    def test_revisions_soc_analyst_allowed(self, client, db, soc_analyst_user, policy):
+        resp = self._do_get(client, f"/api/v1/policies/{policy.id}/revisions",
+                            soc_analyst_user, db)
         assert resp.status_code == 200, resp.json()
+
+    def test_reviews_user_forbidden(self, client, db, role_user, policy):
+        resp = self._do_get(client, f"/api/v1/policies/{policy.id}/reviews", role_user, db)
+        assert resp.status_code == 403
 
 
 # =============================================================================
