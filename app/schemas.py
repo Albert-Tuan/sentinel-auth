@@ -408,6 +408,23 @@ SERVER_OWNED_POLICY_FIELDS = frozenset({
     "updated_at",
     "activated_at",
     "deactivated_at",
+    # M15 governance fields: owned by the lifecycle routes, the migration and
+    # the bootstrap -- never by a client.
+    "status",
+    "status_source",
+    "current_revision_id",
+    "approved_revision_id",
+    "approved_at",
+    "superseded_at",
+})
+
+#: The fields a client may never set on the review bodies.
+SERVER_OWNED_REVIEW_FIELDS = frozenset({
+    "reviewed_by_user_id",
+    "reviewed_at",
+    "decision",
+    "revision_content_hash",
+    "content_hash",
 })
 
 
@@ -475,6 +492,88 @@ class PolicyDetail(BaseModel):
     updated_at: datetime
     activated_at: Optional[datetime] = None
     deactivated_at: Optional[datetime] = None
+
+    # --- M15 governance (all defaulted, so an existing response stays valid) ---
+    status: str = "draft"
+    status_source: str = "lifecycle"
+    approval_state: str = "never_reviewed"
+    approved: bool = False
+    pending_review: bool = False
+    revision_number: int = 0
+    current_revision: Optional[dict] = None
+    approved_revision: Optional[dict] = None
+    approved_at: Optional[datetime] = None
+    superseded_at: Optional[datetime] = None
+    comparison_baseline: Optional[dict] = None
+    comparison_baseline_changed: bool = False
+
+
+# =============================================================================
+# M15 - Policy Governance request bodies
+# =============================================================================
+
+
+class PolicySubmitRequest(BaseModel):
+    """Body of ``POST /api/v1/policies/{policy_id}/submit``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    change_reason: str = Field(
+        ...,
+        min_length=1,
+        max_length=2000,
+        description="Why the content changed. Required, and must not be whitespace-only.",
+    )
+    current_revision_id: Optional[UUID] = Field(
+        default=None,
+        description=(
+            "Optional concurrency token: the current revision the client last read. "
+            "When supplied, the server refuses a stale one with 409."
+        ),
+    )
+    # Server-owned: declared so the client gets an error that NAMES the field.
+    content_hash: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
+    validation_evidence: Optional[dict] = Field(default=None, description="Server-managed. Must not be provided.")
+    revision_number: Optional[int] = Field(default=None, description="Server-managed. Must not be provided.")
+    submitted_by_user_id: Optional[UUID] = Field(default=None, description="Server-managed. Must not be provided.")
+    submitted_at: Optional[datetime] = Field(default=None, description="Server-managed. Must not be provided.")
+    comparison_baseline_policy_id: Optional[UUID] = Field(default=None, description="Server-managed. Must not be provided.")
+
+
+class PolicyReviewRequest(BaseModel):
+    """Body of the approve / request-changes routes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision_id: UUID = Field(
+        ..., description="The revision the reviewer read. The server refuses a stale one."
+    )
+    review_comment: Optional[str] = Field(
+        default=None, max_length=4000,
+        description="Required for a request-changes; must not be whitespace-only.",
+    )
+    # Server-owned: declared so the client gets an error that NAMES the field.
+    reviewed_by_user_id: Optional[UUID] = Field(default=None, description="Server-managed. Must not be provided.")
+    reviewed_at: Optional[datetime] = Field(default=None, description="Server-managed. Must not be provided.")
+    decision: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
+    revision_content_hash: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
+    content_hash: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
+
+
+class PolicyActivateRequest(BaseModel):
+    """Body of ``POST /api/v1/policies/{policy_id}/activate``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision_id: UUID = Field(
+        ..., description="The exact approved revision to activate."
+    )
+    # Server-owned: declared so the client gets an error that NAMES the field.
+    status: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
+    is_active: Optional[bool] = Field(default=None, description="Server-managed. Must not be provided.")
+    activated_at: Optional[datetime] = Field(default=None, description="Server-managed. Must not be provided.")
+    approved_revision_id: Optional[UUID] = Field(default=None, description="Server-managed. Must not be provided.")
+    content_hash: Optional[str] = Field(default=None, description="Server-managed. Must not be provided.")
 
 
 # =============================================================================

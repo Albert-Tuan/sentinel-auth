@@ -34,6 +34,7 @@ from sqlalchemy import (
     literal_column,
     text,
 )
+from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import INET, UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, relationship
@@ -548,6 +549,25 @@ class Policy(Base):
             sqlite_where=text("is_active = TRUE"),
             postgresql_where=text("is_active = TRUE"),
         ),
+        # M15 governance invariants (mirrored for the SQLite unit tests; the
+        # PostgreSQL definitions come from the schema file / the migration).
+        CheckConstraint(
+            "status IN ('draft', 'pending_review', 'changes_requested',"
+            " 'approved', 'active', 'superseded')",
+            name="chk_policies_status",
+        ),
+        CheckConstraint(
+            "status_source IN ('lifecycle', 'legacy_active', 'bootstrap')",
+            name="chk_policies_status_source",
+        ),
+        CheckConstraint("(status = 'active') = is_active", name="chk_policies_status_active"),
+        CheckConstraint(
+            "(status = 'approved' AND approved_revision_id IS NOT NULL"
+            " AND approved_at IS NOT NULL)"
+            " OR (status <> 'approved' AND approved_revision_id IS NULL"
+            " AND approved_at IS NULL)",
+            name="chk_policies_approved_revision",
+        ),
     )
 
     id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
@@ -566,10 +586,164 @@ class Policy(Base):
     updated_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc, onupdate=now_utc)
     activated_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
     deactivated_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
+    # --- M15 policy governance ---
+    # status is the governance view; is_active is the runtime view.  The CHECK
+    # constraint keeps them in agreement.  status_source is the provenance
+    # (lifecycle / legacy_active / bootstrap) and is server-owned: only the
+    # bootstrap script and the migration ever write it.
+    status: Mapped[str] = Column(Text, nullable=False, default="draft", server_default="draft")
+    status_source: Mapped[str] = Column(
+        Text, nullable=False, default="lifecycle", server_default="lifecycle"
+    )
+    # No FK to policy_revisions: the reference is circular by nature and the
+    # integrity is provided by policy_revisions.policy_id plus the application
+    # (see docs/v3.4/M15/03-database-and-migration.md §2.1).
+    current_revision_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    approved_revision_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    approved_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
+    superseded_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
 
     login_attempts: Mapped[List["LoginAttempt"]] = relationship("LoginAttempt", back_populates="policy")
     risk_assessments: Mapped[List["RiskAssessment"]] = relationship("RiskAssessment", back_populates="policy")
     alerts: Mapped[List["Alert"]] = relationship("Alert", back_populates="policy")
+
+
+@event.listens_for(Policy, "before_insert")
+@event.listens_for(Policy, "before_update")
+def _derive_policy_status(mapper, connection, target) -> None:
+    """Keep the governance view and the runtime view in agreement.
+
+    ``chk_policies_status_active`` requires ``(status = 'active') = is_active``.
+    A caller that sets ``is_active`` without an explicit lifecycle status
+    (fixtures, legacy code) gets the consistent status derived for it.  The
+    lifecycle routes always set ``status`` explicitly, so this never
+    overrides a deliberate transition.
+    """
+    status = target.status
+    if target.is_active:
+        if status != "active":
+            target.status = "active"
+        # An active policy that never went through an activation has
+        # bootstrap provenance: it is in force, but nobody approved it.
+        # (The column default is applied at flush time, hence the None case.)
+        if target.status_source in (None, "lifecycle") and target.activated_at is None:
+            target.status_source = "bootstrap"
+    else:
+        if status == "active":
+            target.status = "superseded"
+
+
+class PolicyRevision(Base):
+    """M15: an immutable snapshot of a policy's content at a point in time.
+
+    There is no application UPDATE or DELETE path for this table.  A
+    submitted revision is never rewritten; an approval is invalidated by
+    clearing ``policies.approved_revision_id``, never by touching the review.
+    """
+
+    __tablename__ = "policy_revisions"
+    __table_args__ = (
+        UniqueConstraint("policy_id", "revision_number", name="uq_policy_revisions_number"),
+        CheckConstraint("revision_number >= 1", name="chk_policy_revisions_number_positive"),
+        # ``trim`` exists on both SQLite and PostgreSQL; the canonical
+        # PostgreSQL schema/migration uses ``btrim``.
+        CheckConstraint("length(trim(change_reason)) > 0", name="chk_policy_revisions_change_reason"),
+        Index("idx_policy_revisions_policy", "policy_id", "revision_number"),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    policy_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("policies.id", ondelete="RESTRICT"), nullable=False
+    )
+    revision_number: Mapped[int] = Column(Integer, nullable=False)
+    content_snapshot: Mapped[dict] = Column(JSON, nullable=False)
+    content_hash: Mapped[str] = Column(Text, nullable=False)
+    change_reason: Mapped[str] = Column(Text, nullable=False)
+    validation_evidence: Mapped[dict] = Column(JSON, nullable=False, default=dict)
+    # Logical reference to users.id in core-db (no cross-database FK).
+    submitted_by_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    submitted_at: Mapped[datetime] = Column(
+        DateTime(timezone=True), nullable=False, default=now_utc
+    )
+    comparison_baseline_policy_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+
+
+class PolicyReview(Base):
+    """M15: a Manager's final decision about ONE immutable revision.
+
+    ``UNIQUE (revision_id)`` is the database arbiter of "at most one final
+    decision per revision" and the concurrency backstop for two Managers
+    deciding at once.  Reviews are never deleted.
+    """
+
+    __tablename__ = "policy_reviews"
+    __table_args__ = (
+        UniqueConstraint("revision_id", name="uq_policy_reviews_revision"),
+        CheckConstraint(
+            "decision IN ('approved', 'changes_requested')",
+            name="chk_policy_reviews_decision",
+        ),
+        CheckConstraint(
+            "decision <> 'changes_requested'"
+            " OR (review_comment IS NOT NULL AND length(trim(review_comment)) > 0)",
+            name="chk_policy_reviews_comment",
+        ),
+        Index("idx_policy_reviews_policy", "policy_id", "reviewed_at"),
+        Index("idx_policy_reviews_revision", "revision_id"),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    revision_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("policy_revisions.id", ondelete="RESTRICT"), nullable=False
+    )
+    policy_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("policies.id", ondelete="RESTRICT"), nullable=False
+    )
+    # Logical reference to users.id in core-db (no cross-database FK).
+    reviewed_by_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    decision: Mapped[str] = Column(Text, nullable=False)
+    review_comment: Mapped[Optional[str]] = Column(Text, nullable=True)
+    reviewed_at: Mapped[datetime] = Column(
+        DateTime(timezone=True), nullable=False, default=now_utc
+    )
+    revision_content_hash: Mapped[str] = Column(Text, nullable=False)
+
+
+class PolicyGovernanceEvent(Base):
+    """M15: the authoritative governance audit in the Detection context.
+
+    Written in the SAME transaction as the mutation it records.  This is a
+    local record, NOT an outbox: there is no poller, broker, worker or retry.
+    """
+
+    __tablename__ = "policy_governance_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('policy.created', 'policy.edited', 'policy.submitted',"
+            " 'policy.approved', 'policy.changes_requested',"
+            " 'policy.approval_invalidated', 'policy.activated', 'policy.superseded')",
+            name="chk_policy_governance_events_type",
+        ),
+        Index("idx_policy_governance_events_policy", "policy_id", "created_at"),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    policy_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("policies.id", ondelete="RESTRICT"), nullable=False
+    )
+    revision_id: Mapped[Optional[str]] = Column(
+        uuid_type(), ForeignKey("policy_revisions.id", ondelete="RESTRICT"), nullable=True
+    )
+    actor_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    actor_role: Mapped[str] = Column(Text, nullable=False)
+    event_type: Mapped[str] = Column(Text, nullable=False)
+    previous_state: Mapped[Optional[str]] = Column(Text, nullable=True)
+    new_state: Mapped[Optional[str]] = Column(Text, nullable=True)
+    content_hash: Mapped[Optional[str]] = Column(Text, nullable=True)
+    details: Mapped[dict] = Column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = Column(
+        DateTime(timezone=True), nullable=False, default=now_utc
+    )
 
 
 class LoginAttempt(Base):
