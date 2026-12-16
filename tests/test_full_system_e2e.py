@@ -624,14 +624,15 @@ def detection_policy(pg_engines) -> None:
     one.  Its rules and config are asserted to be unchanged afterwards.
     """
     with pg_engines["detection"].begin() as conn:
-        conn.execute(text("UPDATE policies SET is_active = FALSE"))
+        # M15: status and is_active must agree (chk_policies_status_active).
+        conn.execute(text("UPDATE policies SET is_active = FALSE, status = 'superseded'"))
         conn.execute(
             text(
                 "INSERT INTO policies "
-                "(version, name, description, rules, config, is_active, created_at) "
-                "VALUES (:v, :n, :d, CAST(:r AS jsonb), CAST(:c AS jsonb), TRUE, NOW()) "
+                "(version, name, description, rules, config, is_active, status, created_at) "
+                "VALUES (:v, :n, :d, CAST(:r AS jsonb), CAST(:c AS jsonb), TRUE, 'active', NOW()) "
                 "ON CONFLICT (version) DO UPDATE SET rules = EXCLUDED.rules, "
-                "config = EXCLUDED.config, is_active = TRUE"
+                "config = EXCLUDED.config, is_active = TRUE, status = 'active'"
             ),
             {
                 "v": E2E_POLICY_VERSION,
@@ -676,14 +677,15 @@ def clean_databases(pg_engines):
     # is only deactivated so that the deterministic policy is the single
     # active one.
     with pg_engines["detection"].begin() as conn:
-        conn.execute(text("UPDATE policies SET is_active = FALSE"))
+        # M15: status and is_active must agree (chk_policies_status_active).
+        conn.execute(text("UPDATE policies SET is_active = FALSE, status = 'superseded'"))
         conn.execute(
             text(
                 "INSERT INTO policies "
-                "(version, name, description, rules, config, is_active, created_at) "
-                "VALUES (:v, :n, :d, CAST(:r AS jsonb), CAST(:c AS jsonb), TRUE, NOW()) "
+                "(version, name, description, rules, config, is_active, status, created_at) "
+                "VALUES (:v, :n, :d, CAST(:r AS jsonb), CAST(:c AS jsonb), TRUE, 'active', NOW()) "
                 "ON CONFLICT (version) DO UPDATE SET rules = EXCLUDED.rules, "
-                "config = EXCLUDED.config, is_active = TRUE"
+                "config = EXCLUDED.config, is_active = TRUE, status = 'active'"
             ),
             {
                 "v": E2E_POLICY_VERSION,

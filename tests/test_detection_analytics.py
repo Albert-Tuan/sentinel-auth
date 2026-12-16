@@ -214,7 +214,11 @@ def _seed_rows(conn) -> Dict[str, Any]:
             description="fixture",
             rules=[],
             config={},
+            # M15: ``chk_policies_status_active`` requires the lifecycle
+            # view to agree with the runtime view.  A Core insert skips
+            # the ORM event that derives it, so it is stated here.
             is_active=True,
+            status="active",
             created_at=WINDOW_FROM,
             updated_at=WINDOW_FROM,
         )

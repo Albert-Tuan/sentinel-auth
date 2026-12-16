@@ -296,7 +296,7 @@ def bootstrap_done(engine):
 def reset_seed_state(engine, bootstrap_done):
     with engine.connect() as conn:
         conn.execute(text("DELETE FROM rate_limits"))
-        conn.execute(text("UPDATE policies SET is_active = TRUE WHERE version = 'v1.0'"))
+        conn.execute(text("UPDATE policies SET is_active = TRUE, status = 'active' WHERE version = 'v1.0'"))
         conn.execute(
             text(
                 "UPDATE model_versions SET status = 'active', is_production = TRUE "

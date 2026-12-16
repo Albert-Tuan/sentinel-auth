@@ -122,7 +122,7 @@ def bootstrap_done(engine: sa.Engine):
 @pytest.fixture(autouse=True)
 def reset_seed_state(engine: sa.Engine, bootstrap_done):
     with engine.connect() as conn:
-        conn.execute(text("UPDATE policies SET is_active = TRUE WHERE version = 'v1.0'"))
+        conn.execute(text("UPDATE policies SET is_active = TRUE, status = 'active' WHERE version = 'v1.0'"))
         conn.execute(
             text(
                 "UPDATE model_versions SET status = 'active', is_production = TRUE "
