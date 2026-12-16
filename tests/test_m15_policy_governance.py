@@ -720,3 +720,46 @@ def test_pol20_repeated_activation_does_not_double_supersede(client, act, db, ad
         PolicyGovernanceEvent.policy_id == uuid.UUID(policy_id),
     ).count()
     assert activated == 1
+
+
+def test_pol14b_supersession_preserves_historical_approval(client, act, db, admin, manager):
+    """Create -> submit -> approve -> activate -> supersede.
+
+    Supersession alone is not an approval invalidation, and a superseded
+    policy is still refused for reactivation.
+    """
+    from app.policy_governance import approval_state
+
+    first_id, first_revision = _governed_active(client, act, admin, manager, "v9.1")
+    second_id, second_revision = _governed_active(client, act, admin, manager, "v9.2")
+
+    db.expire_all()
+    first = db.query(Policy).filter(Policy.id == uuid.UUID(first_id)).first()
+    assert first.status == "superseded"
+    assert first.is_active is False
+    # The reviewed content is unchanged: the historical approval survives.
+    assert approval_state(db, first) == "approved"
+    # ... and it cannot be reactivated.
+    assert _activate(client, act, admin, first_id, first_revision).status_code == 409
+
+    # A superseded BOOTSTRAP policy never acquires a fabricated approval.
+    seed = Policy(version="v9.3", name="bootstrap", rules=[dict(VALID_RULE)], config={},
+                  is_active=False, status="superseded", status_source="bootstrap",
+                  created_by=admin.id)
+    db.add(seed)
+    db.commit()
+    assert approval_state(db, seed) == "never_reviewed"
+
+    # A meaningful edit of an APPROVED policy still invalidates the approval.
+    editable = _create(client, act, admin, version="v9.4")
+    editable_revision = _submit(client, act, admin, editable["id"])
+    assert _approve(client, act, manager, editable["id"], editable_revision).status_code == 200
+    db.expire_all()
+    editable_row = db.query(Policy).filter(Policy.id == uuid.UUID(editable["id"])).first()
+    assert approval_state(db, editable_row) == "approved"
+    assert _edit(client, act, admin, editable["id"],
+                 rules=[dict(VALID_RULE, weight=0.55)]).status_code == 200
+    db.expire_all()
+    editable_row = db.query(Policy).filter(Policy.id == uuid.UUID(editable["id"])).first()
+    assert approval_state(db, editable_row) == "approval_invalidated"
+    assert second_revision

@@ -38,7 +38,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
@@ -218,15 +218,21 @@ def approval_state(db: OrmSession, policy: Policy) -> str:
     if last.decision == "changes_requested":
         return "changes_requested"
 
-    # The last decision was an approval.  It is live only while the policy
-    # still points at that revision (or has already been activated from it)
-    # and the content still matches it.  Activation clears the pointer to
-    # satisfy chk_policies_approved_revision, so the history is the source.
+    # The last decision was an approval.  It is live while the policy still
+    # points at that revision, or has already been activated from it
+    # (activation clears the pointer to satisfy chk_policies_approved_revision,
+    # so the history is the source).  A SUPERSEDED policy keeps its historical
+    # approval evidence -- supersession is not a content-edit invalidation --
+    # but it can never acquire one it did not have: a bootstrap/legacy policy
+    # that was superseded without a review stays never_reviewed (above).
     revision = db.query(PolicyRevision).filter(
         PolicyRevision.id == last.revision_id
     ).first()
     if revision is not None and revision.content_hash == policy_content_hash(policy):
-        if policy.approved_revision_id == revision.id or policy.status == "active":
+        if (
+            policy.approved_revision_id == revision.id
+            or policy.status in ("active", "superseded")
+        ):
             return "approved"
     return "approval_invalidated"
 
@@ -470,11 +476,12 @@ def _now() -> datetime:
 
 
 #: SQLSTATEs that mean "a concurrent transaction changed the row".
-#: serialization_failure / deadlock_detected: retryable conflicts.
-#: unique_violation / exclusion_violation / check_violation: the constraint was
-#: the final arbiter, under the locked re-read the only possible cause is a
-#: concurrent writer (the race tests depend on this 409).
-_CONFLICT_SQLSTATES = frozenset({"23505", "23P01", "40001", "40P01"})
+#: serialization_failure / deadlock_detected: retryable conflicts, handled
+#: on their own (the transaction was aborted by PostgreSQL).
+#: unique_violation / exclusion_violation: a conflict ONLY when the violated
+#: constraint is one this operation expects (see ``expected_constraints``).
+_CONFLICT_SQLSTATES = frozenset({"40001", "40P01"})
+_CONSTRAINT_SQLSTATES = frozenset({"23505", "23P01"})
 
 
 def _database_sqlstate(exc: BaseException) -> Optional[str]:
@@ -487,9 +494,37 @@ def _database_sqlstate(exc: BaseException) -> Optional[str]:
     return None
 
 
-def _is_expected_conflict(exc: BaseException) -> bool:
-    """True only for a REAL concurrency conflict, judged by SQLSTATE."""
-    return _database_sqlstate(exc) in _CONFLICT_SQLSTATES
+def _violated_constraint(exc: BaseException) -> Optional[str]:
+    """The name of the constraint the database actually rejected, if known."""
+    original = getattr(exc, "orig", None)
+    for candidate in (original, exc):
+        diag = getattr(candidate, "diag", None)
+        name = getattr(diag, "constraint_name", None) if diag is not None else None
+        if not name:
+            name = getattr(candidate, "constraint_name", None)
+        if name:
+            return str(name)
+    return None
+
+
+def _is_expected_conflict(
+    exc: BaseException, expected_constraints: Optional[Iterable[str]] = None,
+) -> bool:
+    """True only for a REAL concurrency conflict of THIS operation.
+
+    * serialization failure / deadlock -> yes (the transaction was aborted
+      by PostgreSQL; a retry is the controlled remedy);
+    * unique / exclusion violation -> only when the violated constraint is
+      one the caller expects.  A foreign-key or CHECK violation, or an
+      unexpected unique constraint, is NOT a concurrent user edit.
+    """
+    sqlstate = _database_sqlstate(exc)
+    if sqlstate in _CONFLICT_SQLSTATES:
+        return True
+    if sqlstate in _CONSTRAINT_SQLSTATES:
+        constraint = _violated_constraint(exc)
+        return bool(constraint and constraint in set(expected_constraints or ()))
+    return False
 
 
 def _rollback(db: OrmSession) -> None:
@@ -507,17 +542,20 @@ def _commit_conflict(
     operation: str,
     message: str,
     problem: str,
+    expected_constraints: Optional[Iterable[str]] = None,
 ) -> HTTPException:
-    """Classify a failed COMMIT and return the safe HTTP error.
+    """Classify a failed FLUSH/COMMIT and return the safe HTTP error.
 
-    An expected conflict (SQLSTATE) is a 409.  Anything else -- a foreign-key
-    or CHECK violation, a connection loss, a disk error, an uncertain commit
-    outcome -- is a 5xx, and the message says only that the operation did not
-    succeed: it never claims the durable state is unchanged, because after an
-    uncertain COMMIT that cannot be known.
+    An expected conflict -- a serialization/deadlock failure, or a unique/
+    exclusion violation of a constraint THIS operation expects -- is a 409.
+    Anything else -- a foreign-key or CHECK violation, an unexpected unique
+    constraint, a connection loss, a disk error, an uncertain commit outcome --
+    is a 5xx, and the message says only that the operation did not succeed: it
+    never claims the durable state is unchanged, because after an uncertain
+    COMMIT that cannot be known.
     """
     _rollback(db)
-    if _is_expected_conflict(exc):
+    if _is_expected_conflict(exc, expected_constraints):
         logger.warning("%s conflict: sqlstate=%s error=%s",
                        operation, _database_sqlstate(exc), type(exc).__name__)
         return HTTPException(
@@ -829,7 +867,15 @@ async def submit_policy(
         ),
     )
     db.add(revision)
-    db.flush()
+    try:
+        db.flush()
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _commit_conflict(
+            db, exc, operation="policy submission (flush)",
+            message="This revision has already been reviewed",
+            problem="a concurrent submission won",
+            expected_constraints=["uq_policy_revisions_number"],
+        ) from exc
 
     previous = policy.status
     policy.current_revision_id = revision.id
@@ -859,6 +905,7 @@ async def submit_policy(
             db, exc, operation="policy submission",
             message="This revision has already been reviewed",
             problem="a concurrent submission won",
+            expected_constraints=["uq_policy_revisions_number"],
         ) from exc
 
     db.refresh(revision)
@@ -978,6 +1025,7 @@ def _review_policy(
             db, exc, operation="policy review",
             message="This revision has already been reviewed",
             problem="another decision on this revision was committed first",
+            expected_constraints=["uq_policy_reviews_revision"],
         ) from exc
 
     db.refresh(policy)
@@ -1160,7 +1208,15 @@ async def activate_policy(
             "version": previous_active.version,
             "status": "superseded",
         }
-        db.flush()
+        try:
+            db.flush()
+        except Exception as exc:  # noqa: BLE001 - classified below
+            raise _commit_conflict(
+                db, exc, operation=f"policy activation supersede (correlation_id={correlation})",
+                message="Invalid lifecycle transition",
+                problem="another activation won the active slot",
+                expected_constraints=["idx_policies_single_active"],
+            ) from exc
 
     previous = policy.status
     policy.is_active = True
@@ -1195,6 +1251,7 @@ async def activate_policy(
             db, exc, operation=f"policy activation (correlation_id={correlation})",
             message="Invalid lifecycle transition",
             problem="another activation won the active slot",
+            expected_constraints=["idx_policies_single_active"],
         ) from exc
 
     db.refresh(policy)

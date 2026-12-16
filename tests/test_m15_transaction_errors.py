@@ -156,16 +156,29 @@ def _activate(policy_id, revision_id, ctx, maker):
         session.close()
 
 
-def _unique_conflict() -> IntegrityError:
+def _unique_conflict(constraint: str = "uq_policy_revisions_number") -> IntegrityError:
     """An IntegrityError carrying a REAL unique_violation SQLSTATE (23505)."""
-    return IntegrityError("INSERT ...", {}, _FakePgError("23505"))
+    return IntegrityError("INSERT ...", {}, _FakePgError("23505", constraint))
+
+
+def _check_violation(constraint: str = "chk_policies_status") -> IntegrityError:
+    """A REAL check_violation SQLSTATE (23514): never a concurrency conflict."""
+    return IntegrityError("UPDATE ...", {}, _FakePgError("23514", constraint))
 
 
 class _FakePgError(Exception):
-    def __init__(self, sqlstate):
-        super().__init__("duplicate key value violates unique constraint")
+    def __init__(self, sqlstate, constraint=None):
+        super().__init__("the database rejected the statement")
         self.sqlstate = sqlstate
         self.pgcode = sqlstate
+        self.constraint_name = constraint
+
+        class _Diag:
+            def __init__(self, name, code):
+                self.constraint_name = name
+                self.pgcode = code
+
+        self.diag = _Diag(constraint, sqlstate)
 
 
 class _FakeOperational(Exception):
@@ -307,3 +320,207 @@ def test_a_failure_after_the_supersede_writes_leaves_no_false_evidence(
     assert engine.connect().execute(
         text("SELECT superseded_at FROM policies WHERE id = :p"),
         {"p": uuid.UUID(previous_policy)}).scalar() is None
+
+
+# ---------------------------------------------------------------------------
+# Task 1 (residual): the create flush, the edit failure, the misclassification
+# ---------------------------------------------------------------------------
+
+def test_a_duplicate_version_at_create_flush_is_a_409(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyCreateRequest
+
+    admin = _admin()
+    session = maker()
+    try:
+        # The pre-check SELECT passes; the flush hits the unique constraint.
+        monkeypatch.setattr(session, "flush",
+                            lambda *a, **k: (_ for _ in ()).throw(_unique_conflict("policies_version_key")))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.create_policy(
+                body=PolicyCreateRequest(version=f"v{uuid.uuid4().int % 10 ** 12}",
+                                         name="flush race", rules=[dict(RULE)]),
+                ctx=admin, db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 409
+    assert engine.connect().execute(text("SELECT count(*) FROM policies")).scalar() == 0
+    assert engine.connect().execute(
+        text("SELECT count(*) FROM policy_governance_events")).scalar() == 0
+
+
+def test_an_unexpected_edit_database_failure_is_a_safe_5xx(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyUpdateRequest
+    from app.models import Policy
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        token = policy.updated_at
+        monkeypatch.setattr(session, "commit",
+                            lambda *a, **k: (_ for _ in ()).throw(_check_violation()))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.edit_policy(
+                uuid.UUID(policy_id),
+                body=PolicyUpdateRequest(expected_updated_at=token, name="unexpected"),
+                ctx=admin, db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 500
+    body = str(exc.value.detail)
+    for leak in ("UPDATE", "INSERT", "chk_policies_status", "IntegrityError"):
+        assert leak not in body, (leak, body)
+    # The edit was rolled back: nothing durable changed.
+    assert engine.connect().execute(
+        text("SELECT name FROM policies WHERE id = :p"), {"p": uuid.UUID(policy_id)}).scalar() != "unexpected"
+
+
+def test_an_unexpected_constraint_violation_is_not_a_concurrency_conflict(
+    maker, engine, monkeypatch,
+):
+    """A CHECK violation with a 23514 SQLSTATE is a 5xx, not a 409."""
+    from fastapi import HTTPException
+    import app.policy_governance as governance
+    from app.schemas import PolicySubmitRequest
+    from app.models import Policy
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    _broken_commit(monkeypatch, governance, _check_violation())
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(governance.submit_policy(
+                uuid.UUID(policy_id),
+                body=PolicySubmitRequest(change_reason="check",
+                                         expected_updated_at=policy.updated_at),
+                ctx=admin, db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 500
+    # And a unique violation of a constraint this operation does NOT expect
+    # is not a concurrency conflict either.
+    from app.policy_governance import _is_expected_conflict
+
+    assert _is_expected_conflict(_unique_conflict("some_other_unique_key"),
+                                 ["uq_policy_revisions_number"]) is False
+    assert _is_expected_conflict(_unique_conflict("uq_policy_revisions_number"),
+                                 ["uq_policy_revisions_number"]) is True
+    assert _is_expected_conflict(_unique_conflict("policies_version_key")) is False
+
+
+def test_a_submit_flush_failure_rolls_back_without_false_evidence(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.policy_governance as governance
+    from app.schemas import PolicySubmitRequest
+    from app.models import Policy
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        original_flush = session.flush
+
+        def _failing_flush(*args, **kwargs):
+            raise _unique_conflict("uq_policy_revisions_number")
+
+        monkeypatch.setattr(session, "flush", _failing_flush)
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(governance.submit_policy(
+                uuid.UUID(policy_id),
+                body=PolicySubmitRequest(change_reason="flush", expected_updated_at=policy.updated_at),
+                ctx=admin, db=session, core_db=None,
+            ))
+        monkeypatch.setattr(session, "flush", original_flush)
+    finally:
+        session.close()
+    assert exc.value.status_code == 409
+    # No revision, no submitted event, the policy is still a draft.
+    assert engine.connect().execute(text("SELECT count(*) FROM policy_revisions")).scalar() == 0
+    assert engine.connect().execute(text(
+        "SELECT count(*) FROM policy_governance_events WHERE event_type = 'policy.submitted'"
+    )).scalar() == 0
+    assert engine.connect().execute(
+        text("SELECT status FROM policies WHERE id = :p"), {"p": uuid.UUID(policy_id)}).scalar() == "draft"
+
+
+# ---------------------------------------------------------------------------
+# Task 3 (residual): the event id in the audit log, after create and edit
+# ---------------------------------------------------------------------------
+
+class _BrokenCore:
+    def __getattr__(self, name):
+        raise RuntimeError("core is down")
+
+
+def test_a_core_audit_failure_after_create_logs_the_event_id(maker, engine, caplog):
+    import app.detection as detection
+    from app.schemas import PolicyCreateRequest
+
+    version = f"v{uuid.uuid4().int % 10 ** 12}"
+    session = maker()
+    try:
+        with caplog.at_level("ERROR"):
+            asyncio.run(detection.create_policy(
+                body=PolicyCreateRequest(version=version, name="create audit",
+                                         rules=[dict(RULE)]),
+                ctx=_admin(), db=session, core_db=_BrokenCore(),
+            ))
+    finally:
+        session.close()
+    # The Detection mutation is committed.
+    assert engine.connect().execute(
+        text("SELECT count(*) FROM policies WHERE version = :v"), {"v": version}).scalar() == 1
+    event_id, correlation = engine.connect().execute(text(
+        "SELECT id, details->>'correlation_id' FROM policy_governance_events "
+        "WHERE event_type = 'policy.created'"
+    )).fetchone()
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "cross-context audit failed" in logged
+    assert str(event_id) in logged
+    assert correlation in logged
+    assert "action=policy.create" in logged
+
+
+def test_a_core_audit_failure_after_edit_logs_the_event_id(maker, engine, caplog):
+    import app.detection as detection
+    from app.schemas import PolicyUpdateRequest
+    from app.models import Policy
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        with caplog.at_level("ERROR"):
+            asyncio.run(detection.edit_policy(
+                uuid.UUID(policy_id),
+                body=PolicyUpdateRequest(expected_updated_at=policy.updated_at,
+                                         name="edited with a broken audit"),
+                ctx=admin, db=session, core_db=_BrokenCore(),
+            ))
+    finally:
+        session.close()
+    # The edit is committed.
+    assert engine.connect().execute(
+        text("SELECT name FROM policies WHERE id = :p"),
+        {"p": uuid.UUID(policy_id)}).scalar() == "edited with a broken audit"
+    event_id, correlation = engine.connect().execute(text(
+        "SELECT id, details->>'correlation_id' FROM policy_governance_events "
+        "WHERE event_type = 'policy.edited'"
+    )).fetchone()
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "cross-context audit failed" in logged
+    assert str(event_id) in logged
+    assert correlation in logged
+    assert "action=policy.edit" in logged

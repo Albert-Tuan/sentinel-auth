@@ -558,3 +558,13 @@ they are recorded so the Leader can reverse them before the gate opens.
 | POL matrix redefined to match easier tests | **FIXED** — the original meanings are restored in `07-test-report.md` §2 |
 
 Still open by design (unchanged): F-06, F-07, F-08, F-11.
+
+### Residual patch
+
+- Unique/exclusion conflicts are now classified by the **actual violated
+  constraint**, not by SQLSTATE alone; serialization and deadlock failures
+  remain controlled 409s; unexpected violations are safe 5xx.
+- A superseded policy keeps its historical approval evidence (it is never
+  re-presented as approval_invalidated by supersession alone) while staying
+  immutable and ineligible for reactivation. A bootstrap/legacy policy still
+  never acquires a fabricated approval (F-06 remains open by design).

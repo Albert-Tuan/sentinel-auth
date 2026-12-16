@@ -1522,20 +1522,11 @@ async def create_policy(
         status_source="lifecycle",
     )
     db.add(policy)
-    db.flush()
-    from app.policy_governance import _correlation_id, _governance_event
-
-    create_correlation = _correlation_id()
-    _governance_event(
-        db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
-        event_type="policy.created", previous_state=None, new_state="draft",
-        details={"version": policy.version, "correlation_id": create_correlation},
-    )
     try:
-        db.commit()
-    except IntegrityError:
-        # Another request inserted the same version between the SELECT
-        # above and this COMMIT.  The unique index is the final arbiter.
+        db.flush()
+    except IntegrityError as exc:
+        # The duplicate-version unique constraint is the arbiter: another
+        # request inserted the same version between the SELECT and this flush.
         db.rollback()
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
@@ -1543,7 +1534,24 @@ async def create_policy(
                 "message": "Policy version already exists",
                 "problems": [f"version {body.version!r} is already used by another policy"],
             },
-        )
+        ) from exc
+    from app.policy_governance import _correlation_id, _commit_conflict, _governance_event
+
+    create_correlation = _correlation_id()
+    create_event = _governance_event(
+        db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
+        event_type="policy.created", previous_state=None, new_state="draft",
+        details={"version": policy.version, "correlation_id": create_correlation},
+    )
+    try:
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        raise _commit_conflict(
+            db, exc, operation="policy create",
+            message="Policy version already exists",
+            problem=f"version {body.version!r} is already used by another policy",
+            expected_constraints=["policies_version_key"],
+        ) from exc
 
     # The Core audit copy is attempted AFTER the Detection commit, with no
     # lock held.  A failure there never implies a Detection rollback.
@@ -1555,6 +1563,7 @@ async def create_policy(
         after_state={"status": policy.status, "version": policy.version,
                      "content_hash": policy_content_hash(policy)},
         reason=None, correlation_id=create_correlation,
+        governance_event_ids=[str(create_event.id)],
     )
 
     return PolicyDetail(**_policy_detail(policy))
@@ -1741,9 +1750,22 @@ async def edit_policy(
     try:
         db.commit()
     except IntegrityError as exc:
+        # A unique violation of the policy/revision constraints is a
+        # client-visible conflict with a KNOWN cause.  Anything else (a
+        # foreign-key or CHECK violation) is an unexpected database failure.
         db.rollback()
-        # A CHECK/UNIQUE violation is a client-visible conflict with a
-        # KNOWN cause; the raw SQL is never returned.
+        from app.policy_governance import _is_expected_conflict
+
+        if not _is_expected_conflict(exc, ["policies_version_key"]):
+            logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
+                         "correlation_id=%s error=%s: %s", policy_id, event_id,
+                         correlation, type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={"message": "The policy could not be saved",
+                        "problems": ["an unexpected error occurred; the operation "
+                                     "did not succeed"]},
+            ) from exc
         logger.warning("policy edit rejected by the database: policy_id=%s "
                        "correlation_id=%s error=%s", policy_id, correlation, type(exc).__name__)
         raise HTTPException(
@@ -1751,7 +1773,7 @@ async def edit_policy(
             detail={"message": "Policy was modified by someone else",
                     "problems": ["the edit conflicts with the stored policy; "
                                  "re-read the policy and retry"]},
-        )
+        ) from exc
     except Exception as exc:  # noqa: BLE001 - unexpected infrastructure failure
         db.rollback()
         logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
@@ -1760,8 +1782,9 @@ async def edit_policy(
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"message": "The policy could not be saved",
-                    "problems": ["an unexpected error occurred; the policy was not changed"]},
-        )
+                    "problems": ["an unexpected error occurred; the operation "
+                                 "did not succeed"]},
+        ) from exc
 
     from app.policy_governance import _cross_context_audit
 
@@ -1773,5 +1796,6 @@ async def edit_policy(
         after_state={"status": policy.status, "content_hash": new_hash,
                      "governance_event_id": event_id},
         reason=None, correlation_id=correlation,
+        governance_event_ids=[event_id],
     )
     return PolicyDetail(**_policy_detail(policy, db))

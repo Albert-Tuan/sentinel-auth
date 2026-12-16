@@ -37,10 +37,10 @@ The environments are distinguished explicitly:
 
 | Layer | Command | Result |
 |---|---|---|
-| Backend M15 acceptance (SQLITE) | `pytest -q tests/test_m15_policy_governance.py` | **25 passed** |
+| Backend M15 acceptance (SQLITE) | `pytest -q tests/test_m15_policy_governance.py` | **26 passed** |
 | Backend M15 concurrency (PG-PRODUCTION) | `pytest -q tests/test_m15_concurrency_acceptance.py` | **24 passed** |
 | Backend M15 migration (PG-MIGRATION) | `pytest -q tests/test_m15_migration_acceptance.py` | **10 passed** |
-| Backend M15 transaction error boundary (PG) | `pytest -q tests/test_m15_transaction_errors.py` | **3 passed** |
+| Backend M15 transaction error boundary (PG) | `pytest -q tests/test_m15_transaction_errors.py` | **9 passed** |
 | Backend M15 lock/decision evidence (PG, owned DB) | `pytest -q tests/test_postgres_policy_governance.py` | **6 passed** |
 | Backend M15 schema parity (STATIC + PG-CONSTRAINT) | `pytest -q tests/test_m15_governance_database.py` | passed |
 | PostgreSQL policy CRUD reconciliation | `pytest -q tests/test_postgres_policy_crud.py` | **69 passed** |
@@ -53,6 +53,16 @@ The PostgreSQL suites ran against the local disposable stack
 The M15-R1 concurrency and migration modules create their **own** owned
 disposable databases (exact per-run ownership token); they never touch the
 shared bootstrap database.
+
+### Residual patch (f84c5ef → this commit)
+
+| Correction | Where | Focused evidence |
+|---|---|---|
+| Constraint-aware conflict classification: unique/exclusion is a 409 only for the constraint the operation expects; serialization/deadlock stay 409; everything else is a safe 5xx | `app/policy_governance.py` (`_is_expected_conflict`, `_commit_conflict`), create/submit/review/activate | `test_an_unexpected_constraint_violation_is_not_a_concurrency_conflict` |
+| The create flush and the submit/activation flushes are inside the error boundary | `app/detection.py:create_policy`, `app/policy_governance.py:submit_policy`, `activate_policy` | `test_a_duplicate_version_at_create_flush_is_a_409`, `test_a_submit_flush_failure_rolls_back_without_false_evidence` |
+| An unexpected edit database failure is a safe 5xx | `app/detection.py:edit_policy` | `test_an_unexpected_edit_database_failure_is_a_safe_5xx` |
+| Supersession keeps historical approval evidence, but never fabricates one | `app/policy_governance.py:approval_state` | `test_pol14b_supersession_preserves_historical_approval` |
+| The persisted governance event id reaches the Core audit failure log for create and edit | `app/detection.py:create_policy`, `edit_policy` | `test_a_core_audit_failure_after_create_logs_the_event_id`, `test_a_core_audit_failure_after_edit_logs_the_event_id` |
 
 ---
 
