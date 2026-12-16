@@ -206,9 +206,11 @@ this milestone). No scoring or ML code was modified to satisfy a test.
 
 ## 7. What was NOT run in this local session
 
-- Browser E2E (Playwright) in this local session: **NOT RUN locally**; it is
-  run by CI on the pushed head (Task 9) and the result is recorded with the
-  head SHA.
+- Browser E2E (Playwright): **RUN BY CI**, PASS on head `85caa57` (real
+  Chromium, 27 tests including the E2E-07 RBAC probes and the E2E-11 policy
+  lifecycle), workflow
+  `49803567756`.
+- The one transient backend teardown error
 - A full `pytest -q` run was executed on this machine: **1904 passed, 17
   skipped, 3 failed** — and the 3 failures are the environmental
   target-guard failures explained in §6, which pass with the canonical
