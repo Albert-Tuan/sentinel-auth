@@ -3,7 +3,13 @@
 > **Milestone:** M15 — Policy Governance, Independent Approval and Controlled Activation
 > **Date:** 2026-12-08
 > **Phase:** **DESIGN** — corrected by the M15-D1 Leader review
-> **Status:** the M15 implementation gate is **CLOSED**
+> **Status:** the M15 implementation gate is **OPEN** — the implementation
+> was completed on `feature/v3.4-m15-policy-governance` on 2026-12-15.
+> See `07-test-report.md` and `08-implementation-handoff.md`.
+>
+> **Update 2026-12-15 (implementation).** F-01 … F-05 are closed in the
+> branch. F-06, F-07, F-08, F-11 remain **open by design**, exactly as
+> classified below; nothing in the implementation claims otherwise.
 >
 > **Nothing in this document is presented as implemented when it was not.**
 > M15's implementation has not started; every entry below is either a
