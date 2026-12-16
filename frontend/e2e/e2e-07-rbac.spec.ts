@@ -356,10 +356,13 @@ test.describe('E2E-07 — RBAC', () => {
     expect(auditRead.status, auditRead.raw).toBe(200)
     const usersRead = await apiRequest('/admin/users', { token: managerToken })
     expect(usersRead.status, usersRead.raw).toBe(403)
-    const userCreate = await apiRequest('/admin/users', {
+    // There is no user-CREATE route; the role grant is the privileged
+    // write. The body is valid-shaped so a 403 proves the RBAC refusal
+    // rather than a schema rejection.
+    const userCreate = await apiRequest(`/admin/users/${manifest.core.user_ids.user}/roles`, {
       method: 'POST',
       token: managerToken,
-      body: { username: 'nope', email: 'nope@example.com', role_ids: ['USER'] },
+      body: { role_ids: ['SECURITY_ADMIN'] },
     })
     expect(userCreate.status, userCreate.raw).toBe(403)
 
