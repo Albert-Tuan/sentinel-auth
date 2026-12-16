@@ -96,6 +96,35 @@ const GUARDED_SECTIONS: Section[] = [
 /** The heading of the forbidden screen the guard redirects to. */
 const FORBIDDEN_HEADING = 'Không đủ quyền truy cập'
 
+/**
+ * A minimal VALID policy rule.
+ *
+ * The RBAC probes must reach the authorization layer: a malformed body would
+ * be refused with 422 by schema validation before RBAC is consulted, and the
+ * test would pass or fail for the wrong reason. `fail_count_24h` is a real
+ * detection feature, always non-negative.
+ */
+const VALID_PROBE_RULE = {
+  name: 'fail_count_24h',
+  field: 'fail_count_24h',
+  operator: '>=',
+  value: 0,
+  weight: 1.0,
+  score: 0.5,
+  enabled: true,
+}
+
+/**
+ * A unique, schema-valid policy version.
+ *
+ * A fixed version would collide with any policy another spec created first
+ * (the API answers 409), and the probe needs a 201 to have a draft to test.
+ */
+function uniqueProbeVersion(): string {
+  const stamp = Date.now()
+  return `v9.${Math.floor(stamp / 1000) % 1000}.${stamp % 1000}`
+}
+
 /** Assert that the guard redirected the browser to the forbidden screen. */
 async function expectForbidden(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
@@ -265,6 +294,77 @@ test.describe('E2E-07 — RBAC', () => {
 
     const stillForbidden = await apiRequest('/admin/users', { token: analystToken })
     expect(stillForbidden.status, stillForbidden.raw).toBe(403)
+
+    // --- the SOC may READ a draft policy but never MUTATE one ---------
+    //
+    // The target is an EDITABLE draft: a SOC refusal on an already-active
+    // policy would only prove that active policies are immutable, not
+    // that the SOC is restricted.
+    const adminToken = await tokenFor(manifest, 'admin')
+    const draft = await apiRequest('/policies', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        version: uniqueProbeVersion(),
+        name: 'SOC read-only probe',
+        rules: [VALID_PROBE_RULE],
+        config: {},
+      },
+    })
+    expect(draft.status, draft.raw).toBe(201)
+    const draftId = (draft.body as { id: string }).id
+    const draftDetail = await apiRequest(`/policies/${draftId}`, {
+      token: adminToken,
+    })
+    const token = (draftDetail.body as { updated_at: string }).updated_at
+
+    const socRead = await apiRequest(`/policies/${draftId}`, { token: analystToken })
+    expect(socRead.status, socRead.raw).toBe(200)
+
+    for (const [path, method, body] of [
+      [`/policies/${draftId}`, 'PUT', { expected_updated_at: token, name: 'soc wrote' }],
+      [`/policies/${draftId}/submit`, 'POST', {
+        change_reason: 'soc', expected_updated_at: token,
+      }],
+      [`/policies/${draftId}/activate`, 'POST', {
+        expected_revision_id: '00000000-0000-0000-0000-000000000000',
+      }],
+      [`/policies/${draftId}/approve`, 'POST', {
+        expected_revision_id: '00000000-0000-0000-0000-000000000000',
+      }],
+    ] as const) {
+      const refused = await apiRequest(path, { method, token: analystToken, body })
+      expect(refused.status, `${method} ${path} answered ${refused.raw}`).toBe(403)
+    }
+
+    // The SOC cannot CREATE either.
+    const socCreate = await apiRequest('/policies', {
+      method: 'POST',
+      token: analystToken,
+      body: { version: uniqueProbeVersion(), name: 'soc', rules: [VALID_PROBE_RULE], config: {} },
+    })
+    expect(socCreate.status, socCreate.raw).toBe(403)
+
+    // The draft was not changed by any of it.
+    const after = await apiRequest(`/policies/${draftId}`, { token: adminToken })
+    expect((after.body as { name: string }).name).toBe('SOC read-only probe')
+    expect((after.body as { status: string }).status).toBe('draft')
+
+    // --- the Manager reads the audit trail, never the IAM surface ----
+    const managerToken = await tokenFor(manifest, 'manager')
+    const auditRead = await apiRequest('/admin/audit-logs', { token: managerToken })
+    expect(auditRead.status, auditRead.raw).toBe(200)
+    const usersRead = await apiRequest('/admin/users', { token: managerToken })
+    expect(usersRead.status, usersRead.raw).toBe(403)
+    // There is no user-CREATE route; the role grant is the privileged
+    // write. The body is valid-shaped so a 403 proves the RBAC refusal
+    // rather than a schema rejection.
+    const userCreate = await apiRequest(`/admin/users/${manifest.core.user_ids.user}/roles`, {
+      method: 'POST',
+      token: managerToken,
+      body: { role_ids: ['SECURITY_ADMIN'] },
+    })
+    expect(userCreate.status, userCreate.raw).toBe(403)
 
     // --- a GARBAGE token is a 401, not a 403 -------------------------
     //

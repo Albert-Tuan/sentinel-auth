@@ -14,6 +14,7 @@ from app.readiness import readiness_payload_async
 from app.auth import router as auth_router
 from app.iam import router as iam_router
 from app.detection import router as detection_router, policy_router
+from app.policy_governance import policy_router as policy_governance_router
 from app.internal_actions import router as internal_actions_router
 from app.ml import router as ml_router
 from app.alerts import router as alerts_router
@@ -117,6 +118,7 @@ app.include_router(auth_router)
 app.include_router(iam_router)
 app.include_router(detection_router)
 app.include_router(policy_router)
+app.include_router(policy_governance_router)
 app.include_router(internal_actions_router)
 app.include_router(ml_router)
 app.include_router(alerts_router)

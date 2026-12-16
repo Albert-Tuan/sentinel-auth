@@ -41,6 +41,10 @@ export const PATHS = {
 export const PATH_PATTERNS = {
   alertDetail: '/alerts/:alertId',
   policyDetail: '/policies/:policyId',
+  /** M15: the immutable revision history of one policy. */
+  policyRevisions: '/policies/:policyId/revisions',
+  /** M15: the review decisions and the governance events of one policy. */
+  policyReviews: '/policies/:policyId/reviews',
 } as const
 
 /** Build a concrete path from a pattern and its params. */
@@ -58,6 +62,16 @@ export function alertDetailPath(alertId: string): string {
 /** The policy detail path for a given policy. */
 export function policyDetailPath(policyId: string): string {
   return buildPath(PATH_PATTERNS.policyDetail, { policyId })
+}
+
+/** The revision-history path for a given policy (M15). */
+export function policyRevisionsPath(policyId: string): string {
+  return buildPath(PATH_PATTERNS.policyRevisions, { policyId })
+}
+
+/** The review-history path for a given policy (M15). */
+export function policyReviewsPath(policyId: string): string {
+  return buildPath(PATH_PATTERNS.policyReviews, { policyId })
 }
 
 /** Where an unauthenticated visitor is sent. */

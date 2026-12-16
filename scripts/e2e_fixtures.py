@@ -379,6 +379,36 @@ def delete_policy(version: str) -> Dict[str, Any]:
     engine = _detection_engine()
     try:
         with engine.begin() as connection:
+            # M15: the governance trail references the policy with ON
+            # DELETE RESTRICT.  The trail of an E2E-owned policy is
+            # E2E-owned too, so it is removed with it -- the seeded
+            # policies are never in this namespace.  The order is the
+            # reverse of the creation order: events, reviews,
+            # revisions, then the policy.
+            connection.execute(
+                text(
+                    "DELETE FROM policy_governance_events "
+                    "WHERE policy_id IN "
+                    "(SELECT id FROM policies WHERE version = :version)"
+                ),
+                {"version": version},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM policy_reviews "
+                    "WHERE policy_id IN "
+                    "(SELECT id FROM policies WHERE version = :version)"
+                ),
+                {"version": version},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM policy_revisions "
+                    "WHERE policy_id IN "
+                    "(SELECT id FROM policies WHERE version = :version)"
+                ),
+                {"version": version},
+            )
             removed = connection.execute(
                 text("DELETE FROM policies WHERE version = :version RETURNING id"),
                 {"version": version},
@@ -452,13 +482,13 @@ def restore_active_policy() -> Dict[str, Any]:
 
             connection.execute(
                 text(
-                    "UPDATE policies SET is_active = FALSE, "
+                    "UPDATE policies SET is_active = FALSE, status = 'superseded', "
                     "deactivated_at = now() WHERE is_active = TRUE"
                 )
             )
             connection.execute(
                 text(
-                    "UPDATE policies SET is_active = TRUE, "
+                    "UPDATE policies SET is_active = TRUE, status = 'active', "
                     "activated_at = now() - interval '24 hours', "
                     "deactivated_at = NULL WHERE id = :id"
                 ),

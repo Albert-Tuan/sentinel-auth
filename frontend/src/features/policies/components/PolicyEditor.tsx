@@ -34,7 +34,7 @@ import { Button } from '@/shared/components/Button'
 import { updatePolicy } from '@/lib/api/policies.api'
 import { formatDateTime } from '@/lib/datetime'
 import { toApiError } from '@/lib/errors'
-import type { PolicyDetail, PolicyRule } from '@/types/api'
+import type { PolicyDetail, PolicyRule, PolicyStatus } from '@/types/api'
 
 import {
   ALLOWED_FEATURE_FIELDS,
@@ -45,11 +45,20 @@ import {
   validateThresholds,
   validateWeights,
 } from '@/features/policies/policyValidation'
+import { isEditableStatus } from '@/features/policies/policyLifecycle'
 
 export interface PolicyEditorProps {
   policy: PolicyDetail
   /** The editor renders but does not submit. */
   readOnly?: boolean
+  /**
+   * The lifecycle state, used for the read-only banner.
+   *
+   * M15: a policy is editable only in `draft` and `changes_requested`.
+   * Any other state is read-only, and the banner names the real reason
+   * instead of assuming "frozen".
+   */
+  lifecycleStatus?: PolicyStatus
   /**
    * Why the editor is read-only.
    *
@@ -209,6 +218,7 @@ function snapshotsEqual(a: DraftSnapshot, b: DraftSnapshot): boolean {
 export function PolicyEditor({
   policy,
   readOnly = false,
+  lifecycleStatus,
   readOnlyNote,
   onDirtyChange,
 }: PolicyEditorProps) {
@@ -489,7 +499,9 @@ export function PolicyEditor({
           className="border border-l-4 border-border border-l-warning bg-surface-raised p-3 text-sm text-text-muted"
         >
           {readOnlyNote ??
-            'Chế độ chỉ đọc — chính sách đã từng được kích hoạt nên không thể sửa.'}
+            (lifecycleStatus && !isEditableStatus(lifecycleStatus)
+              ? `Chế độ chỉ đọc — chính sách đang ở trạng thái ${lifecycleStatus} nên nội dung không thể sửa.`
+              : 'Chế độ chỉ đọc — chính sách đã từng được kích hoạt nên không thể sửa.')}
         </div>
       )}
 

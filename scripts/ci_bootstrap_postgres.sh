@@ -5,7 +5,7 @@
 # each one from its canonical schema file:
 #
 #   sentinel_core_test      <- infra/postgres/schema-core-v3.4.sql
-#   sentinel_detection_test <- infra/postgres/schema-detection-v3.3.sql
+#   sentinel_detection_test <- infra/postgres/schema-detection-v3.4.sql
 #   sentinel_ml_test        <- infra/postgres/schema-ml-service-v3.3.sql
 #
 # The script is idempotent: it drops and recreates the three databases, so a
@@ -70,7 +70,7 @@ command -v psql >/dev/null 2>&1 || fail "psql is not on PATH - install the Postg
 
 for schema_file in \
     "schema-core-v3.4.sql" \
-    "schema-detection-v3.3.sql" \
+    "schema-detection-v3.4.sql" \
     "schema-ml-service-v3.3.sql"
 do
     [ -f "${SCHEMA_DIR}/${schema_file}" ] \
@@ -160,7 +160,7 @@ load_schema() {
 }
 
 load_schema "${CORE_DB}"      "schema-core-v3.4.sql"
-load_schema "${DETECTION_DB}" "schema-detection-v3.3.sql"
+load_schema "${DETECTION_DB}" "schema-detection-v3.4.sql"
 load_schema "${ML_DB}"        "schema-ml-service-v3.3.sql"
 
 # The legacy database gets all three schemas, exactly like the historical
@@ -170,14 +170,14 @@ load_schema "${ML_DB}"        "schema-ml-service-v3.3.sql"
 log "  loading the three schemas into ${LEGACY_DB} (legacy single-database layout)"
 for schema_file in \
     "schema-core-v3.4.sql" \
-    "schema-detection-v3.3.sql" \
+    "schema-detection-v3.4.sql" \
     "schema-ml-service-v3.3.sql"
 do
     psql -v ON_ERROR_STOP=1 -q -d "${LEGACY_DB}" -f "${SCHEMA_DIR}/${schema_file}" \
         >/dev/null 2>&1 || true
 done
 legacy_tables="$(count_base_tables "${LEGACY_DB}")"
-log "  ${LEGACY_DB}: ${legacy_tables} base tables (expected 23)"
+log "  ${LEGACY_DB}: ${legacy_tables} base tables (expected 26)"
 
 # --- Verify the topology ----------------------------------------------------
 # The table counts are the same ones the canonical init script asserts, so CI
@@ -189,11 +189,11 @@ ml_tables="$(count_base_tables "${ML_DB}")"
 ml_views="$(count_views "${ML_DB}")"
 
 log "sentinel_core_test:      ${core_tables} base tables (expected 13)"
-log "sentinel_detection_test: ${detection_tables} base tables (expected 7)"
+log "sentinel_detection_test: ${detection_tables} base tables (expected 10)"
 log "sentinel_ml_test:        ${ml_tables} base tables (expected 3), ${ml_views} view(s) (expected 1)"
 
 [ "${core_tables}" -eq 13 ]      || fail "${CORE_DB} has ${core_tables} base tables, expected 13"
-[ "${detection_tables}" -eq 7 ]  || fail "${DETECTION_DB} has ${detection_tables} base tables, expected 7"
+[ "${detection_tables}" -eq 10 ] || fail "${DETECTION_DB} has ${detection_tables} base tables, expected 10"
 [ "${ml_tables}" -eq 3 ]         || fail "${ML_DB} has ${ml_tables} base tables, expected 3"
 [ "${ml_views}" -ge 1 ]          || fail "${ML_DB} has no view, expected at least the local_ml_stats view"
 

@@ -783,10 +783,26 @@ def test_only_one_policy_can_be_active(db, policy):
 
 
 def test_activating_a_policy_deactivates_the_previous_one(client, db, user, policy, monkeypatch):
-    """Activation keeps exactly one active policy."""
+    """Activation keeps exactly one active policy.
+
+    M15: the legacy direct activation is gone (M14 F-09).  The same
+    invariant is now proven through the full governance flow -- submit,
+    independent approve, activate of the exact approved revision -- so the
+    coverage is preserved, not reduced.
+    """
     from app.main import app
     from app.authz import AuthContext, get_current_auth_context
-    from app.models import Policy
+    from app.models import Policy, PolicyRevision, User
+
+    reviewer = User(
+        username="second_reviewer",
+        password_hash="argon2-hash",
+        email="reviewer@example.com",
+        status="active",
+    )
+    db.add(reviewer)
+    db.commit()
+    db.refresh(reviewer)
 
     second = Policy(
         version="v2.0",
@@ -804,19 +820,49 @@ def test_activating_a_policy_deactivates_the_previous_one(client, db, user, poli
     db.commit()
     db.refresh(second)
 
-    async def _ctx(request=None):
-        return AuthContext(
-            request=request, session=None, user=user,
-            roles=frozenset({"SECURITY_ADMIN"}),
-        )
+    def _as(actor, roles):
+        async def _ctx(request=None):
+            return AuthContext(
+                request=request, session=None, user=actor, roles=frozenset(roles),
+            )
+        return _ctx
 
-    app.dependency_overrides[get_current_auth_context] = _ctx
     try:
-        response = client.post(f"/api/v1/policies/{second.id}/activate")
+        app.dependency_overrides[get_current_auth_context] = _as(user, {"SECURITY_ADMIN"})
+        current = client.get(f"/api/v1/policies/{second.id}").json()
+        submitted = client.post(
+            f"/api/v1/policies/{second.id}/submit",
+            json={"change_reason": "second policy",
+                  "expected_updated_at": current["updated_at"]},
+        )
+        assert submitted.status_code == 201, submitted.text
+        revision_id = submitted.json()["current_revision"]["id"]
+
+        # Direct activation without an approval is refused.
+        direct = client.post(
+            f"/api/v1/policies/{second.id}/activate",
+            json={"expected_revision_id": revision_id},
+        )
+        assert direct.status_code == 409, direct.text
+
+        app.dependency_overrides[get_current_auth_context] = _as(
+            reviewer, {"SECURITY_MANAGER"}
+        )
+        approved = client.post(
+            f"/api/v1/policies/{second.id}/approve",
+            json={"expected_revision_id": revision_id},
+        )
+        assert approved.status_code == 200, approved.text
+
+        app.dependency_overrides[get_current_auth_context] = _as(user, {"SECURITY_ADMIN"})
+        response = client.post(
+            f"/api/v1/policies/{second.id}/activate",
+            json={"expected_revision_id": revision_id},
+        )
     finally:
         del app.dependency_overrides[get_current_auth_context]
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     db.expire_all()
     assert db.query(Policy).filter(Policy.is_active.is_(True)).count() == 1
     assert db.query(Policy).filter(Policy.id == second.id).first().is_active is True

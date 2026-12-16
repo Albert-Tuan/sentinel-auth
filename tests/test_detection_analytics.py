@@ -54,7 +54,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, insert, text
+from sqlalchemy import create_engine, insert, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
@@ -85,7 +85,7 @@ TEST_MARKER = "_test"
 INTERNAL_SECRET = "detection-analytics-contract-secret-0123456789"
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA_DETECTION = os.path.join(REPO_ROOT, "infra", "postgres", "schema-detection-v3.3.sql")
+SCHEMA_DETECTION = os.path.join(REPO_ROOT, "infra", "postgres", "schema-detection-v3.4.sql")
 
 #: The reporting window every scenario uses.  It is a fixed, absolute window
 #: so that the fixtures are deterministic and independent of the wall clock.
@@ -167,8 +167,25 @@ def seeded(pg_engine: Engine):
 
     The fixture is built with **absolute** timestamps so that every assertion
     is reproducible and independent of the moment the test runs.
+
+    M15: the canonical schema seeds the bootstrap policy and the module
+    recreates the schema, so that row is removed here -- and RESTORED
+    afterwards.  Without the restore the shared disposable database would
+    keep no policy for the next module, and a test elsewhere would skip.
     """
+    bootstrap = None
     with pg_engine.begin() as conn:
+        bootstrap = conn.execute(
+            select(
+                Policy.__table__.c.version,
+                Policy.__table__.c.name,
+                Policy.__table__.c.description,
+                Policy.__table__.c.rules,
+                Policy.__table__.c.config,
+                Policy.__table__.c.status_source,
+                Policy.__table__.c.created_at,
+            ).where(Policy.__table__.c.version == "v1.0")
+        ).first()
         conn.execute(text("DELETE FROM alert_timeline"))
         conn.execute(text("DELETE FROM detection_logs"))
         conn.execute(text("DELETE FROM alerts"))
@@ -178,7 +195,31 @@ def seeded(pg_engine: Engine):
         conn.execute(text("DELETE FROM policies"))
 
         ids = _seed_rows(conn)
-    return ids
+    yield ids
+    if bootstrap is not None:
+        with pg_engine.begin() as conn:
+            # The fixture policy is still active here, so the slot has to
+            # be freed before the bootstrap policy can take it back.
+            conn.execute(text("DELETE FROM alert_timeline"))
+            conn.execute(text("DELETE FROM detection_logs"))
+            conn.execute(text("DELETE FROM alerts"))
+            conn.execute(text("DELETE FROM risk_assessments"))
+            conn.execute(text("DELETE FROM login_attempts"))
+            conn.execute(text("DELETE FROM soc_analysts"))
+            conn.execute(text("DELETE FROM policies"))
+            conn.execute(
+                insert(Policy.__table__).values(
+                    version=bootstrap.version,
+                    name=bootstrap.name,
+                    description=bootstrap.description,
+                    rules=bootstrap.rules,
+                    config=bootstrap.config,
+                    is_active=True,
+                    status="active",
+                    status_source=bootstrap.status_source,
+                    created_at=bootstrap.created_at,
+                )
+            )
 
 
 #: A fixed namespace for the deterministic fixture identifiers.  The rows get
@@ -214,7 +255,11 @@ def _seed_rows(conn) -> Dict[str, Any]:
             description="fixture",
             rules=[],
             config={},
+            # M15: ``chk_policies_status_active`` requires the lifecycle
+            # view to agree with the runtime view.  A Core insert skips
+            # the ORM event that derives it, so it is stated here.
             is_active=True,
+            status="active",
             created_at=WINDOW_FROM,
             updated_at=WINDOW_FROM,
         )

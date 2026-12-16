@@ -35,10 +35,11 @@
  */
 
 import { expect, test, type ApiClient } from './support/fixtures'
-import { apiLogin } from './support/api'
+import { apiLogin, apiRequest } from './support/api'
 import { loginAndWait, passwordOf } from './support/login'
+import { otpOffset, waitForCode } from './support/otp'
 import { readSessionState } from './support/sessionState'
-import { restoreActivePolicy } from './support/fixtureBridge'
+import { resetRateLimits, restoreActivePolicy } from './support/fixtureBridge'
 
 /**
  * The version prefix of the policy the test creates.
@@ -317,7 +318,136 @@ test.describe('BUG-03 — the policy editor persists, syncs and freezes', () => 
 
       // -------------------------------------------------------------------
       // 9. The admin activates the policy — a SEPARATE, confirmed operation.
+      //
+      // M15: the activation requires an APPROVED revision.  The Admin
+      // submits, an INDEPENDENT Manager approves that exact revision,
+      // and the Admin then activates it.  The roles are the real ones.
       // -------------------------------------------------------------------
+      const adminBearer = await adminToken()
+      const current = await api.request(`/policies/${policyId}`, {
+        token: adminBearer,
+      })
+      expect(current.status, current.raw).toBe(200)
+      const submitted = await api.request(`/policies/${policyId}/submit`, {
+        method: 'POST',
+        token: adminBearer,
+        body: {
+          change_reason: 'BUG-03 browser acceptance',
+          // M15: the mandatory content-concurrency token.
+          expected_updated_at: (current.body as { updated_at: string }).updated_at,
+        },
+      })
+      expect(submitted.status, submitted.raw).toBe(201)
+      const revisionId = (
+        submitted.body as { current_revision: { id: string } }
+      ).current_revision.id
+
+      // The Manager is held for MFA on a fresh device, so the helper
+      // completes the real handshake through the SMTP sink.
+      const managerToken = await bearerTokenOf('manager', manifest)
+
+      const approved = await api.request(`/policies/${policyId}/approve`, {
+        method: 'POST',
+        token: managerToken,
+        body: {
+          expected_revision_id: revisionId,
+          review_comment: 'BUG-03: approved by an independent Manager',
+        },
+      })
+      expect(approved.status, approved.raw).toBe(200)
+
+      // -------------------------------------------------------------------
+      // 9b. The M15 approval-invalidation contract, through the real API.
+      //
+      //   a. A MEANINGFUL edit of the approved policy is ACCEPTED, clears the
+      //      approval and returns the policy to draft; the old revision can
+      //      no longer be activated (409), and the edit's stored token moves.
+      //   b. A NO-OP edit of the re-approved policy preserves the approval.
+      //   c. A STALE submit token is rejected with 409.
+      // -------------------------------------------------------------------
+      const approvedDetail = await api.request(`/policies/${policyId}`, {
+        token: await adminToken(),
+      })
+      expect(approvedDetail.status, approvedDetail.raw).toBe(200)
+      const approvedToken = (approvedDetail.body as { updated_at: string }).updated_at
+      expect((approvedDetail.body as { status: string }).status).toBe('approved')
+
+      const meaningful = await api.request(`/policies/${policyId}`, {
+        method: 'PUT',
+        token: await adminToken(),
+        body: {
+          expected_updated_at: approvedToken,
+          description: 'a meaningful edit invalidates the approval',
+        },
+      })
+      expect(meaningful.status, meaningful.raw).toBe(200)
+      const invalidated = meaningful.body as {
+        status: string
+        approved: boolean
+        approval_state: string
+        updated_at: string
+      }
+      expect(invalidated.status).toBe('draft')
+      expect(invalidated.approved).toBe(false)
+      expect(invalidated.approval_state).toBe('approval_invalidated')
+      expect(invalidated.updated_at).not.toBe(approvedToken)
+
+      const staleActivation = await api.request(`/policies/${policyId}/activate`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: { expected_revision_id: revisionId },
+      })
+      expect(staleActivation.status, staleActivation.raw).toBe(409)
+
+      const staleSubmit = await api.request(`/policies/${policyId}/submit`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: {
+          change_reason: 'stale token',
+          expected_updated_at: approvedToken,
+        },
+      })
+      expect(staleSubmit.status, staleSubmit.raw).toBe(409)
+
+      const resubmitted = await api.request(`/policies/${policyId}/submit`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: {
+          change_reason: 'resubmission after the edit',
+          expected_updated_at: invalidated.updated_at,
+        },
+      })
+      expect(resubmitted.status, resubmitted.raw).toBe(201)
+      const secondRevision = (
+        resubmitted.body as { current_revision: { id: string } }
+      ).current_revision.id
+      expect(secondRevision).not.toBe(revisionId)
+
+      const reapproved = await api.request(`/policies/${policyId}/approve`, {
+        method: 'POST',
+        token: managerToken,
+        body: { expected_revision_id: secondRevision },
+      })
+      expect(reapproved.status, reapproved.raw).toBe(200)
+      const reapprovedDetail = await api.request(`/policies/${policyId}`, {
+        token: await adminToken(),
+      })
+      const reapprovedToken = (reapprovedDetail.body as { updated_at: string }).updated_at
+
+      // A NO-OP edit (the same name) preserves the valid approval.
+      const noop = await api.request(`/policies/${policyId}`, {
+        method: 'PUT',
+        token: await adminToken(),
+        body: {
+          expected_updated_at: reapprovedToken,
+          name: (reapprovedDetail.body as { name: string }).name,
+        },
+      })
+      expect(noop.status, noop.raw).toBe(200)
+      expect((noop.body as { status: string }).status).toBe('approved')
+      expect((noop.body as { approved: boolean }).approved).toBe(true)
+
+      await page.reload()
       await page.getByRole('button', { name: /kích hoạt chính sách/i }).click()
 
       const dialog = page.getByRole('dialog')
@@ -400,6 +530,38 @@ async function countAlerts(api: ApiClient, token: string): Promise<number> {
   if (response.status !== 200) return 0
   const body = response.body as { alerts?: unknown[]; total?: number }
   return body.total ?? body.alerts?.length ?? 0
+}
+
+/**
+ * The bearer token of a demo account, through the REAL handshake.
+ *
+ * `apiLogin` can only handle an account that is not held for MFA.  The
+ * Manager (and the Admin) can be challenged, so this helper completes
+ * the OTP step through the SMTP sink when the login asks for it --
+ * exactly the way the browser does.
+ */
+async function bearerTokenOf(
+  key: 'admin' | 'manager',
+  manifest: { core: { users: Record<string, { username: string; email: string }> } },
+): Promise<string> {
+  const account = manifest.core.users[key]
+  const offset = otpOffset()
+  await resetRateLimits()
+
+  const login = await apiRequest('/auth/login', {
+    method: 'POST',
+    body: { username: account.username, password: passwordOf(key) },
+  })
+  const body = (login.body ?? {}) as Record<string, unknown>
+  if (!body.mfa_required) return String(body.access_token ?? '')
+
+  const code = await waitForCode(account.email, offset)
+  const verified = await apiRequest('/auth/mfa/verify', {
+    method: 'POST',
+    body: { session_id: body.session_id, mfa_code: code },
+  })
+  expect(verified.status, verified.raw).toBe(200)
+  return String((verified.body as Record<string, unknown>).access_token ?? '')
 }
 
 /**

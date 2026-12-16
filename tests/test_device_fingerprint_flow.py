@@ -280,7 +280,7 @@ class TestSchemaParity:
 
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(
-            os.path.join(root, "infra", "postgres", "schema-detection-v3.3.sql"),
+            os.path.join(root, "infra", "postgres", "schema-detection-v3.4.sql"),
             encoding="utf-8",
         ) as handle:
             sql = handle.read()
@@ -295,7 +295,7 @@ class TestSchemaParity:
 
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(
-            os.path.join(root, "infra", "postgres", "schema-detection-v3.3.sql"),
+            os.path.join(root, "infra", "postgres", "schema-detection-v3.4.sql"),
             encoding="utf-8",
         ) as handle:
             sql = handle.read()

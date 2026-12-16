@@ -53,7 +53,12 @@ export const ENDPOINTS = {
   policies: {
     list: '/policies',
     detail: (policyId: string) => `/policies/${policyId}`,
+    submit: (policyId: string) => `/policies/${policyId}/submit`,
+    approve: (policyId: string) => `/policies/${policyId}/approve`,
+    requestChanges: (policyId: string) => `/policies/${policyId}/request-changes`,
     activate: (policyId: string) => `/policies/${policyId}/activate`,
+    revisions: (policyId: string) => `/policies/${policyId}/revisions`,
+    reviews: (policyId: string) => `/policies/${policyId}/reviews`,
   },
   devices: {
     list: '/devices',

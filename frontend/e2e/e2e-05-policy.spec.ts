@@ -157,6 +157,44 @@ test.describe('E2E-05 — Policy Management', () => {
       .toBe('M13.2 E2E-05 policy — edited')
 
     // --- activate -------------------------------------------------------
+    //
+    // M15: activation is no longer a direct Admin action.  The Admin
+    // SUBMITS the revision, an INDEPENDENT Manager APPROVES that exact
+    // revision, and only then can the Admin activate it.  The flow runs
+    // through the real governance routes, with the real roles.
+    const current = await apiRequest(`/policies/${policyId}`, { token })
+    expect(current.status, current.raw).toBe(200)
+    const submitted = await apiRequest(`/policies/${policyId}/submit`, {
+      method: 'POST',
+      token,
+      body: {
+        change_reason: 'M13.2 E2E-05 browser scenario',
+        // M15: the mandatory content-concurrency token.
+        expected_updated_at: String(
+          (current.body as Record<string, unknown>)?.updated_at,
+        ),
+      },
+    })
+    expect(submitted.status, submitted.raw).toBe(201)
+    const revisionId = String(
+      ((submitted.body as Record<string, unknown>)?.current_revision as
+        | Record<string, unknown>
+        | undefined)?.id,
+    )
+    expect(revisionId, submitted.raw).toBeTruthy()
+
+    const manager = await managerToken(manifest)
+    const approved = await apiRequest(`/policies/${policyId}/approve`, {
+      method: 'POST',
+      token: manager,
+      body: {
+        expected_revision_id: revisionId,
+        review_comment: 'E2E-05: approved by an independent Manager',
+      },
+    })
+    expect(approved.status, approved.raw).toBe(200)
+
+    await page.reload()
     await page.getByRole('button', { name: 'Kích hoạt chính sách' }).click()
 
     const dialog = page.getByRole('dialog')
@@ -186,15 +224,15 @@ test.describe('E2E-05 — Policy Management', () => {
     await expect(page.locator('#policy-name')).toBeDisabled()
     await expect(page.getByText('Chế độ chỉ đọc')).toBeVisible()
 
-    // The seeded policy of the demo stack was deactivated by the
+    // The seeded policy of the demo stack was superseded by the
     // activation — that is what "only one policy may be in service"
-    // means — and it is now FROZEN rather than active.
+    // means — and M15 shows it with its real lifecycle badge.
     await navigateTo(page, '/policies')
     const seededCard = page
       .locator('article')
       .filter({ hasText: 'M13 demo active policy' })
       .first()
-    await expect(seededCard.getByText('ĐÃ ĐÓNG BĂNG', { exact: true })).toBeVisible({
+    await expect(seededCard.getByText('ĐÃ BỊ THAY THẾ', { exact: true })).toBeVisible({
       timeout: 15_000,
     })
 
@@ -307,6 +345,39 @@ async function adminToken(manifest: FixtureManifest): Promise<string> {
   }
 
   const code = await waitForCode(admin.email, offset)
+  const verified = await apiRequest('/auth/mfa/verify', {
+    method: 'POST',
+    body: { session_id: body.session_id, mfa_code: code },
+  })
+
+  expect(verified.status, verified.raw).toBe(200)
+  return String((verified.body as Record<string, unknown>).access_token ?? '')
+}
+
+/**
+ * The bearer token of the demo manager.
+ *
+ * M15 made the review a Manager-only write, so the activation scenario
+ * needs an INDEPENDENT reviewer's token.  The manager is held for an MFA
+ * challenge on a fresh device, so the handshake runs through the SMTP
+ * sink exactly like the admin's.
+ */
+async function managerToken(manifest: FixtureManifest): Promise<string> {
+  const manager = manifest.core.users.manager
+  const offset = otpOffset()
+  await resetRateLimits()
+
+  const login = await apiRequest('/auth/login', {
+    method: 'POST',
+    body: { username: manager.username, password: passwordOf('manager') },
+  })
+
+  const body = (login.body ?? {}) as Record<string, unknown>
+  if (!body.mfa_required) {
+    return String(body.access_token ?? '')
+  }
+
+  const code = await waitForCode(manager.email, offset)
   const verified = await apiRequest('/auth/mfa/verify', {
     method: 'POST',
     body: { session_id: body.session_id, mfa_code: code },

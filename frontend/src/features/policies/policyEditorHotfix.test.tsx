@@ -367,8 +367,48 @@ describe('B03-5 a frozen policy stays read-only', () => {
     ).toBeNull()
   })
 
-  it('still offers the activation for a policy that was NEVER activated', async () => {
-    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+  it('does not offer the activation of a policy that is not approved', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
+      200,
+      makeDetail({ activated_at: '2026-11-05T00:00:00.000000+00:00' }),
+    )
+
+    renderDetail()
+
+    await screen.findByLabelText('Tên quy tắc')
+
+    // The policy is not in service, so the pre-M15 code offered the
+    // activation. A policy that has ALREADY been activated is frozen
+    // (`superseded`): re-activating it would silently reactivate a policy
+    // whose rules back historical assessments.
+    expect(
+      screen.queryByRole('button', { name: /kích hoạt chính sách/i }),
+    ).toBeNull()
+  })
+
+  it('offers the activation of an APPROVED revision', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
+      200,
+      makeDetail({
+        status: 'approved',
+        approval_state: 'approved',
+        revision_number: 1,
+        current_revision: {
+          id: 'r000000-0000-0000-0000-000000000001',
+          revision_number: 1,
+          content_hash: 'sha256:abc123',
+          change_reason: 'siết ngưỡng',
+          submitted_by_user_id: 'a000000-0000-0000-0000-000000000009',
+          submitted_at: '2026-11-20T09:00:00.000000+00:00',
+          validation_evidence: {},
+          is_current: true,
+          is_approved: true,
+          decision: 'approved',
+          reviewed_by_user_id: 'a000000-0000-0000-0000-000000000010',
+          reviewed_at: '2026-11-20T10:00:00.000000+00:00',
+        },
+      }),
+    )
 
     renderDetail()
 
@@ -377,6 +417,19 @@ describe('B03-5 a frozen policy stays read-only', () => {
     expect(
       screen.getByRole('button', { name: /kích hoạt chính sách/i }),
     ).toBeInTheDocument()
+  })
+
+  it('does not offer the activation of a DRAFT policy', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+
+    renderDetail()
+
+    await screen.findByLabelText('Tên quy tắc')
+
+    // Nothing was approved yet, so there is nothing to activate.
+    expect(
+      screen.queryByRole('button', { name: /kích hoạt chính sách/i }),
+    ).toBeNull()
   })
 })
 
@@ -412,7 +465,28 @@ describe('the invariants survive the fix', () => {
   })
 
   it('keeps Save and Activate as two separate operations', async () => {
-    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
+      200,
+      makeDetail({
+        status: 'approved',
+        approval_state: 'approved',
+        revision_number: 1,
+        current_revision: {
+          id: 'r000000-0000-0000-0000-000000000001',
+          revision_number: 1,
+          content_hash: 'sha256:abc123',
+          change_reason: 'siết ngưỡng',
+          submitted_by_user_id: 'a000000-0000-0000-0000-000000000009',
+          submitted_at: '2026-11-20T09:00:00.000000+00:00',
+          validation_evidence: {},
+          is_current: true,
+          is_approved: true,
+          decision: 'approved',
+          reviewed_by_user_id: 'a000000-0000-0000-0000-000000000010',
+          reviewed_at: '2026-11-20T10:00:00.000000+00:00',
+        },
+      }),
+    )
     mock.onPut(ENDPOINTS.policies.detail(POLICY_ID)).reply(
       200,
       makeDetail({ updated_at: SAVED_AT }),
@@ -427,12 +501,6 @@ describe('the invariants survive the fix', () => {
 
     await screen.findByLabelText('Tên quy tắc')
 
-    // The save does not activate anything.
-    await user.click(screen.getByRole('button', { name: /lưu thay đổi/i }))
-    await waitFor(() => {
-      expect(mock.history.post).toHaveLength(0)
-    })
-
     // The activation asks first, and only then does it call the endpoint.
     await user.click(screen.getByRole('button', { name: /kích hoạt chính sách/i }))
     const dialog = await screen.findByRole('dialog')
@@ -441,6 +509,9 @@ describe('the invariants survive the fix', () => {
     await waitFor(() => {
       expect(mock.history.post).toHaveLength(1)
     })
+
+    // The activation is not a save: no content write was sent.
+    expect(mock.history.put).toHaveLength(0)
   })
 })
 
@@ -556,12 +627,8 @@ describe('B03-6 the draft survives a background refetch', () => {
     ).toBeInTheDocument()
   })
 
-  it('warns before the activation while the draft holds unsaved changes', async () => {
+  it('warns before the SUBMIT while the draft holds unsaved changes', async () => {
     mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(200, makeDetail())
-    mock.onPost(ENDPOINTS.policies.activate(POLICY_ID)).reply(
-      200,
-      makeDetail({ is_active: true }),
-    )
 
     const user = userEvent.setup()
     renderDetail()
@@ -570,14 +637,29 @@ describe('B03-6 the draft survives a background refetch', () => {
     await user.clear(nameField)
     await user.type(nameField, 'chưa lưu')
 
-    await user.click(screen.getByRole('button', { name: /kích hoạt chính sách/i }))
+    await user.click(screen.getByRole('button', { name: /gửi duyệt phiên bản/i }))
 
     const dialog = await screen.findByRole('dialog')
     // The confirmation says the unsaved draft will NOT be part of the
-    // activated version.
+    // submitted revision.
     expect(
-      within(dialog).getByText(/thay đổi chưa lưu sẽ không có hiệu lực/i),
+      within(dialog).getByText(/thay đổi chưa lưu sẽ không được đưa vào/i),
     ).toBeInTheDocument()
+  })
+
+  it('keeps an APPROVED policy EDITABLE: the Admin may still change it before activation', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
+      200,
+      makeDetail({ status: 'approved', approval_state: 'approved' }),
+    )
+
+    renderDetail()
+
+    // `approved` is editable: a meaningful edit invalidates the approval
+    // (the policy returns to draft, needing a fresh review), a no-op edit
+    // preserves it. Only active/superseded are frozen.
+    expect(await screen.findByLabelText('Tên chính sách')).toBeEnabled()
+    expect(screen.getByRole('button', { name: /lưu thay đổi/i })).toBeInTheDocument()
   })
 
   it('sends the token of the version the draft was based on, after a reload', async () => {

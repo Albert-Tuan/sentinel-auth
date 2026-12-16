@@ -490,12 +490,12 @@ stage_schemas() {
     local init_script="${repo_schema_dir}/init/00-init-databases.sh"
     local schemas=(
         "schema-core-v3.4.sql"
-        "schema-detection-v3.3.sql"
+        "schema-detection-v3.4.sql"
         "schema-ml-service-v3.3.sql"
     )
 
     for required in "${init_script}" "${repo_schema_dir}/schema-core-v3.4.sql" \
-                     "${repo_schema_dir}/schema-detection-v3.3.sql" \
+                     "${repo_schema_dir}/schema-detection-v3.4.sql" \
                      "${repo_schema_dir}/schema-ml-service-v3.3.sql"; do
         [ -f "${required}" ] || fail "the canonical schema file is missing: ${required}"
     done

@@ -3,7 +3,16 @@
 > **Milestone:** M15 — Policy Governance, Independent Approval and Controlled Activation
 > **Date:** 2026-12-08
 > **Phase:** **DESIGN** — corrected by the M15-D1 Leader review
-> **Status:** the M15 implementation gate is **CLOSED**
+> **Status:** the M15 implementation gate is **OPEN** — the implementation
+> was completed on `feature/v3.4-m15-policy-governance` on 2026-12-15.
+> See `07-test-report.md` and `08-implementation-handoff.md`.
+>
+> **Update 2026-12-15 (implementation).** F-01 … F-05 are closed in the
+> branch. F-06, F-07, F-08, F-11 remain **open by design**, exactly as
+> classified below; nothing in the implementation claims otherwise.
+>
+> **Update 2026-12-16 (M15-R1).** The review of head `28ce979` raised six
+> findings (F-M15-01 … F-M15-06). Their disposition is in §10.
 >
 > **Nothing in this document is presented as implemented when it was not.**
 > M15's implementation has not started; every entry below is either a
@@ -70,10 +79,16 @@ revision and the Admin could change the content **afterwards**, so the
 approved content and the activated content would differ — and nothing in
 the system would have noticed.
 
-**Fix:** the `pending_review` and `approved` states are not editable
-(`02-state-machine-and-rbac.md` §2.4). The edit route returns **409**.
+**Fix:** `pending_review` (and `active`/`superseded`) are not editable
+(`02-state-machine-and-rbac.md` §2.4); the edit route returns **409**. An
+`approved` policy **is** editable (M15-R1, F-M15-01): a no-op edit preserves
+the approval, and a meaningful content edit returns it to `draft`, clears
+`approved_revision_id`/`approved_at`, keeps the immutable history and
+records a `policy.approval_invalidated` governance event. Activation of the
+invalidated revision is refused with **409**.
 
-**Proof (planned):** POL-12, POL-13.
+**Proof:** POL-10, POL-10b, POL-10c, POL-11, POL-11a, POL-11b, T7 (and the
+browser E2E approved-edit scenario).
 
 ### F-03 — An approval would have been attached to a policy rather than to a content
 
@@ -516,3 +531,40 @@ they are recorded so the Leader can reverse them before the gate opens.
 | **Design decisions taken** | **20** (I-01 … I-20) |
 | **Concurrency tests planned** | **20** (T1 … T20, with T12-A and T12-B) |
 | **Source modifications so far** | **NONE** — the M14 acceptance gate is still closed |
+
+---
+
+## 10. M15-R1 dispositions (review of head `28ce979`)
+
+| Finding | Disposition | Evidence |
+|---|---|---|
+| **F-M15-01** approved edit / approval invalidation | **FIXED** — `approved` is editable; a meaningful edit invalidates the approval, a no-op preserves it | `test_pol10b_approved_policy_is_editable_and_a_noop_keeps_the_approval`, `test_pol11_meaningful_edit_invalidates_approval`, `test_pol11a_invalidation_is_recorded_as_governance_evidence`, `test_t7_activation_after_invalidation_is_refused` |
+| **F-M15-02** edit/submit optimistic concurrency | **FIXED** — mandatory `expected_updated_at` in `PolicySubmitRequest`, validated under the policy row lock with the canonical comparison; 409 stale / 422 missing | `test_t1_edit_and_submit_exactly_one_succeeds`, `test_t1_real_race_exactly_one_wins`, `test_pol04_submit_error_matrix` |
+| **F-M15-03** PostgreSQL concurrency matrix | **FIXED** — T1 … T20 (with T6b, T12-A, T12-B) through the production paths; T5 now requires both activations to succeed | `tests/test_m15_concurrency_acceptance.py` (24 passed) |
+| **F-M15-04** migration execution and parity | **FIXED** — real migration on owned databases, normalised catalogue comparison | `tests/test_m15_migration_acceptance.py` (10 passed) |
+| **F-M15-05** governance evidence and safe errors | **FIXED** — canonical `content_diff`, full event evidence, Core audit after the Detection commit, classified DB errors | `test_t16_core_audit_failure_does_not_roll_back_detection`, `test_pol11a_invalidation_is_recorded_as_governance_evidence`, `test_t9_failed_activation_rolls_back_the_whole_transaction` |
+| **F-M15-06** review accuracy and frontend evidence | **FIXED** — modified rules in `PolicyComparison`, accurate approval state, corrected `comparison_baseline_changed`, completed E2E | `frontend/src/features/policies/policyContentComparison.test.ts`, `frontend/e2e/e2e-07-rbac.spec.ts`, `frontend/e2e/e2e-11-policy-editor.spec.ts` |
+
+### Final gate (M15 closure)
+
+| Item | Disposition |
+|---|---|
+| Arbitrary `Exception` → 409 on activation | **FIXED** — SQLSTATE classification; unexpected failures are safe 5xx |
+| First submission reported as `never_reviewed` | **FIXED** — `pending` is checked first |
+| Baseline change hidden when `comparison_baseline` is null | **FIXED** (frontend) |
+| T5 order from worker completion; T6/T6b/T17 random UUID; T14 sleep; T18 post-commit read; T16 manual mutation | **FIXED** — see `07-test-report.md` §3 |
+| Core audit failure log without the event id | **FIXED** — the actual persisted event id(s) and correlation id are logged |
+| `test_postgres_policy_governance.py` on the shared database | **FIXED** — moved to an owned disposable database |
+| POL matrix redefined to match easier tests | **FIXED** — the original meanings are restored in `07-test-report.md` §2 |
+
+Still open by design (unchanged): F-06, F-07, F-08, F-11.
+
+### Residual patch
+
+- Unique/exclusion conflicts are now classified by the **actual violated
+  constraint**, not by SQLSTATE alone; serialization and deadlock failures
+  remain controlled 409s; unexpected violations are safe 5xx.
+- A superseded policy keeps its historical approval evidence (it is never
+  re-presented as approval_invalidated by supersession alone) while staying
+  immutable and ineligible for reactivation. A bootstrap/legacy policy still
+  never acquires a fabricated approval (F-06 remains open by design).
