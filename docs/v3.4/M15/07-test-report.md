@@ -97,15 +97,38 @@ reproduce in isolation.
 
 ---
 
-## 5. What was NOT run
+## 5. CI
 
-- No CI pipeline result is recorded here; the PR's CI is the authority.
+The PR's CI (run after the last commit) is green on all five jobs:
+
+| Job | Result |
+|---|---|
+| Test & Smoke (py3.11) | pass |
+| Test & Smoke (py3.12) | pass |
+| Browser E2E (real Chromium) | pass |
+| Frontend (real HTTP integration) | pass |
+| Frontend (unit & build) | pass |
+
+The first CI runs on this branch were **red**, and they caught what a
+local run could not: the local test databases had been created from the
+pre-M15 schema, so the new CHECK constraint was never exercised. Three
+fixes followed, each committed:
+
+1. the raw writers of `is_active` (the analytics seed, the full-system E2E
+   policy setup, the auth/MFA resets and the pre-token probe) now write
+   `status` too;
+2. the analytics module restores the bootstrap policy after recreating the
+   schema;
+3. the activation-race cleanup no longer deletes the bootstrap policy.
+
+## 6. What was NOT run
+
 - No deployment, no merge into `dev` or `main`.
 - M16 was not started.
 
 ---
 
-## 6. Reproduction
+## 7. Reproduction
 
 ```bash
 # backend

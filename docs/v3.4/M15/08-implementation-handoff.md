@@ -127,5 +127,9 @@ Per the Leader's decisions and the M15 scope:
 | `e8d626e` | the PostgreSQL policy suites reconciled |
 | `0e6bac0` | provenance badges, never status-driven |
 | `fd8647e` | the browser E2E reconciled with the governed activation |
+| `b57b226` | the M15 documentation |
+| `8fa8db3` | raw policy writes kept consistent with the lifecycle |
+| `145cd6a` | the bootstrap policy restored after the analytics seed |
+| `26a4f97` | the bootstrap policy kept after the activation race |
 
 The PR targets `dev`. Nothing was merged and nothing was deployed.
