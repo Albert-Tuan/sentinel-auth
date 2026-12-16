@@ -83,7 +83,13 @@ Both were verified to produce the same catalogue.
   history pages.
 - The list page has the six-state filter; the Manager's default filter is
   the pending-review queue.
-- The editor is read-only outside `draft`/`changes_requested`.
+- The editor is read-only outside `draft`/`changes_requested`/`approved`.
+- The submit body carries the mandatory `expected_updated_at` concurrency
+  token (the policy's `updated_at`); a stale token is a **409** and a
+  missing one a **422** (M15-R1, F-M15-02).
+- An approved policy stays editable: a no-op edit keeps the approval, and a
+  meaningful edit returns it to draft and invalidates the approval
+  (M15-R1, F-M15-01).
 
 ---
 
@@ -131,5 +137,8 @@ Per the Leader's decisions and the M15 scope:
 | `8fa8db3` | raw policy writes kept consistent with the lifecycle |
 | `145cd6a` | the bootstrap policy restored after the analytics seed |
 | `26a4f97` | the bootstrap policy kept after the activation race |
+| `cbf0e46` | **M15-R1** — restore approval invalidation and submit concurrency (F-M15-01, F-M15-02) |
+| `799d76e` | **M15-R1** — complete PostgreSQL concurrency and migration acceptance (F-M15-03, F-M15-04) |
+| `983833e` | **M15-R1** — complete governance evidence and review accuracy (F-M15-05, F-M15-06) |
 
 The PR targets `dev`. Nothing was merged and nothing was deployed.
