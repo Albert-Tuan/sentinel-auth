@@ -829,9 +829,11 @@ def test_activating_a_policy_deactivates_the_previous_one(client, db, user, poli
 
     try:
         app.dependency_overrides[get_current_auth_context] = _as(user, {"SECURITY_ADMIN"})
+        current = client.get(f"/api/v1/policies/{second.id}").json()
         submitted = client.post(
             f"/api/v1/policies/{second.id}/submit",
-            json={"change_reason": "second policy"},
+            json={"change_reason": "second policy",
+                  "expected_updated_at": current["updated_at"]},
         )
         assert submitted.status_code == 201, submitted.text
         revision_id = submitted.json()["current_revision"]["id"]

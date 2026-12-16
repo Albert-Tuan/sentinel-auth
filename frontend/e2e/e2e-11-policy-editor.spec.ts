@@ -323,10 +323,19 @@ test.describe('BUG-03 — the policy editor persists, syncs and freezes', () => 
       // submits, an INDEPENDENT Manager approves that exact revision,
       // and the Admin then activates it.  The roles are the real ones.
       // -------------------------------------------------------------------
+      const adminBearer = await adminToken()
+      const current = await api.request(`/policies/${policyId}`, {
+        token: adminBearer,
+      })
+      expect(current.status, current.raw).toBe(200)
       const submitted = await api.request(`/policies/${policyId}/submit`, {
         method: 'POST',
-        token: await adminToken(),
-        body: { change_reason: 'BUG-03 browser acceptance' },
+        token: adminBearer,
+        body: {
+          change_reason: 'BUG-03 browser acceptance',
+          // M15: the mandatory content-concurrency token.
+          expected_updated_at: (current.body as { updated_at: string }).updated_at,
+        },
       })
       expect(submitted.status, submitted.raw).toBe(201)
       const revisionId = (

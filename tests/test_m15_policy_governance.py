@@ -120,8 +120,10 @@ def _create(client, act, admin, version="v5.0", rules=None, config=None):
 
 def _submit(client, act, admin, policy_id, reason="first submission"):
     act(admin)
+    current = client.get(f"/api/v1/policies/{policy_id}").json()
     response = client.post(f"/api/v1/policies/{policy_id}/submit",
-                           json={"change_reason": reason})
+                           json={"change_reason": reason,
+                                 "expected_updated_at": current["updated_at"]})
     assert response.status_code == 201, response.text
     return response.json()["current_revision"]["id"]
 
@@ -182,8 +184,10 @@ def test_pol02_submit_creates_one_immutable_revision(client, act, db, admin):
 
     # A second submit is refused: the policy is no longer a draft.
     act(admin)
+    current = client.get(f"/api/v1/policies/{policy['id']}").json()
     again = client.post(f"/api/v1/policies/{policy['id']}/submit",
-                        json={"change_reason": "again"})
+                        json={"change_reason": "again",
+                              "expected_updated_at": current["updated_at"]})
     assert again.status_code == 409
 
 
@@ -210,36 +214,55 @@ def test_pol03_approve_requires_the_exact_current_revision(client, act, db, admi
 
 def test_pol04_submit_error_matrix(client, act, db, admin, manager, analyst):
     policy = _create(client, act, admin)
+    token = client.get(f"/api/v1/policies/{policy['id']}").json()["updated_at"]
 
     act(admin)
     empty = client.post(f"/api/v1/policies/{policy['id']}/submit",
-                        json={"change_reason": "   "})
+                        json={"change_reason": "   ", "expected_updated_at": token})
     assert empty.status_code == 422
 
     act(admin)
+    # The token is mandatory: without it the body is invalid (422), never a
+    # silent blind submit.
     missing = client.post(f"/api/v1/policies/{policy['id']}/submit", json={})
     assert missing.status_code == 422
 
     act(admin)
+    missing_token = client.post(f"/api/v1/policies/{policy['id']}/submit",
+                                json={"change_reason": "x"})
+    assert missing_token.status_code == 422
+
+    act(admin)
+    invalid_token = client.post(f"/api/v1/policies/{policy['id']}/submit",
+                                json={"change_reason": "x", "expected_updated_at": "not-a-date"})
+    assert invalid_token.status_code == 422
+
+    act(admin)
+    stale_token = client.post(f"/api/v1/policies/{policy['id']}/submit",
+                              json={"change_reason": "x",
+                                    "expected_updated_at": "2026-01-01T00:00:00+00:00"})
+    assert stale_token.status_code == 409
+
+    act(admin)
     server_owned = client.post(f"/api/v1/policies/{policy['id']}/submit", json={
-        "change_reason": "x", "content_hash": "sha256:dead",
+        "change_reason": "x", "expected_updated_at": token, "content_hash": "sha256:dead",
     })
     assert server_owned.status_code == 422
     assert "content_hash" in str(server_owned.json())
 
     act(manager)
     forbidden = client.post(f"/api/v1/policies/{policy['id']}/submit",
-                            json={"change_reason": "x"})
+                            json={"change_reason": "x", "expected_updated_at": token})
     assert forbidden.status_code == 403
 
     act(analyst)
     assert client.post(f"/api/v1/policies/{policy['id']}/submit",
-                       json={"change_reason": "x"}).status_code == 403
+                       json={"change_reason": "x", "expected_updated_at": token}).status_code == 403
 
     act(admin)
     assert client.post(
         "/api/v1/policies/00000000-0000-0000-0000-000000000000/submit",
-        json={"change_reason": "x"},
+        json={"change_reason": "x", "expected_updated_at": token},
     ).status_code == 404
 
 
@@ -355,42 +378,52 @@ def test_pol09_activation_supersedes_the_previous_policy(client, act, db, admin,
 # ---------------------------------------------------------------------------
 
 def test_pol10_noop_edit_preserves_approval(client, act, db, admin, manager):
-    """An identical edit does not invalidate an approval.
-
-    §4.1 freezes 'approved', so the no-op rule is proven where an edit is
-    allowed: a changes_requested policy is edited back to draft, and its
-    review history is preserved untouched.
-    """
+    """An identical edit of an APPROVED policy preserves the valid approval."""
     policy = _create(client, act, admin)
     revision_id = _submit(client, act, admin, policy["id"])
-    act(manager)
-    assert client.post(f"/api/v1/policies/{policy['id']}/request-changes",
-                       json={"expected_revision_id": revision_id,
-                             "review_comment": "review"}).status_code == 200
+    assert _approve(client, act, manager, policy["id"], revision_id).status_code == 200
 
-    # The same content, edited: the revision hash did not move.
+    # The same content, edited: the canonical hash did not move.
     response = _edit(client, act, admin, policy["id"], name=policy["name"])
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["status"] == "draft"
+    assert body["status"] == "approved"
+    assert body["approved"] is True
+    assert body["approval_state"] == "approved"
+    assert body["approved_revision"]["id"] == revision_id
+
     # No second review was invented, and the existing one is intact.
     db.expire_all()
     assert db.query(PolicyReview).filter(
         PolicyReview.policy_id == uuid.UUID(policy["id"])).count() == 1
 
     # A no-op edit of a plain draft keeps it a draft.
-    again = _edit(client, act, admin, policy["id"], name=policy["name"])
+    draft = _create(client, act, admin, version="v5.5")
+    again = _edit(client, act, admin, draft["id"], name=draft["name"])
     assert again.status_code == 200
     assert again.json()["status"] == "draft"
 
 
-def test_pol10b_approved_policy_cannot_be_edited(client, act, db, admin, manager):
+def test_pol10b_approved_policy_is_editable_and_a_noop_keeps_the_approval(
+    client, act, db, admin, manager
+):
+    """The approved state is EDITABLE: only active/superseded are frozen."""
     policy = _create(client, act, admin)
     revision_id = _submit(client, act, admin, policy["id"])
     assert _approve(client, act, manager, policy["id"], revision_id).status_code == 200
+
+    response = _edit(client, act, admin, policy["id"], description="same content, new text")
+    # The description IS reviewable content, so this edit is meaningful.
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "draft"
+
+
+def test_pol10c_pending_review_policy_cannot_be_edited(client, act, db, admin):
+    policy = _create(client, act, admin)
+    _submit(client, act, admin, policy["id"])
     response = _edit(client, act, admin, policy["id"], name="renamed")
     assert response.status_code == 409
-    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "approved"
+    assert response.json()["detail"]["message"] == "Invalid lifecycle transition"
 
 
 def test_pol11_meaningful_edit_invalidates_approval(client, act, db, admin, manager):
@@ -398,38 +431,54 @@ def test_pol11_meaningful_edit_invalidates_approval(client, act, db, admin, mana
     revision_id = _submit(client, act, admin, policy["id"])
     assert _approve(client, act, manager, policy["id"], revision_id).status_code == 200
 
-    # A meaningful edit of an approved policy is refused (409): the content
-    # is frozen while the approval is live.
-    frozen = _edit(client, act, admin, policy["id"], rules=[dict(VALID_RULE, weight=0.5)])
-    assert frozen.status_code == 409
-
-    # A second edit is refused the same way (the state did not move).
-    assert _edit(client, act, admin, policy["id"],
-                 rules=[dict(VALID_RULE, weight=0.6)]).status_code == 409
-
-    # The reviewer asks for changes on a FRESH submission of another policy,
-    # and the Admin's edit then returns it to draft.
-    other = _create(client, act, admin, version="v5.7")
-    other_revision = _submit(client, act, admin, other["id"])
-    db.expire_all()
-    act(manager)
-    changed = client.post(f"/api/v1/policies/{other['id']}/request-changes",
-                          json={"expected_revision_id": other_revision,
-                                "review_comment": "tighten the threshold"})
-    assert changed.status_code == 200, changed.text
-
-    edited = _edit(client, act, admin, other["id"], rules=[dict(VALID_RULE, weight=0.5)])
+    # A MEANINGFUL edit of an approved policy is accepted, and invalidates
+    # the approval: the policy goes back to draft for a fresh submission.
+    edited = _edit(client, act, admin, policy["id"],
+                   rules=[dict(VALID_RULE, weight=0.5)])
     assert edited.status_code == 200, edited.text
     body = edited.json()
     assert body["status"] == "draft"
-    assert body["approved"] is False  # the approval is no longer live
-    assert body["approval_state"] == "changes_requested"
+    assert body["approved"] is False
+    assert body["approval_state"] == "approval_invalidated"
+    assert body["approved_at"] is None
 
-    # The review is never deleted: it stays visible in the history.
-    reviews = client.get(f"/api/v1/policies/{other['id']}/reviews").json()
-    assert len(reviews["reviews"]) == 1
-    assert reviews["reviews"][0]["decision"] == "changes_requested"
-    assert reviews["approval_state"] == "changes_requested"
+    # The immutable review and revision records are preserved.
+    db.expire_all()
+    policy_uuid = uuid.UUID(policy["id"])
+    assert db.query(PolicyReview).filter(PolicyReview.policy_id == policy_uuid).count() == 1
+    assert db.query(PolicyRevision).filter(PolicyRevision.policy_id == policy_uuid).count() == 1
+
+    # The invalidated revision can no longer be activated (409).
+    stale = _activate(client, act, admin, policy["id"], revision_id)
+    assert stale.status_code == 409
+
+    # The changed content needs a NEW submission and a NEW approval.
+    second = _submit(client, act, admin, policy["id"], reason="after the edit")
+    assert second != revision_id
+    assert _approve(client, act, manager, policy["id"], second).status_code == 200
+    assert _activate(client, act, admin, policy["id"], second).status_code == 200
+
+
+def test_pol11a_invalidation_is_recorded_as_governance_evidence(client, act, db, admin, manager):
+    policy = _create(client, act, admin)
+    revision_id = _submit(client, act, admin, policy["id"])
+    assert _approve(client, act, manager, policy["id"], revision_id).status_code == 200
+    edited = _edit(client, act, admin, policy["id"], rules=[dict(VALID_RULE, weight=0.7)])
+    assert edited.status_code == 200, edited.text
+
+    db.expire_all()
+    events = (db.query(PolicyGovernanceEvent)
+              .filter(PolicyGovernanceEvent.policy_id == uuid.UUID(policy["id"]),
+                      PolicyGovernanceEvent.event_type == "policy.approval_invalidated")
+              .all())
+    assert len(events) == 1
+    details = events[0].details
+    assert details["changed"] is True
+    assert "rules" in details["changed_fields"]
+    assert details["rules"]["modified"][0]["name"] == "unusual_hour"
+    assert details["previous_content_hash"] != details["resulting_content_hash"]
+    assert details["invalidated_revision_id"] == revision_id
+    assert details["correlation_id"] and details["concurrency_token"]
 
 
 def test_pol11b_hash_sensitivity_is_exact(client, act, db, admin, manager):

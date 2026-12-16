@@ -524,10 +524,18 @@ class PolicySubmitRequest(BaseModel):
         max_length=2000,
         description="Why the content changed. Required, and must not be whitespace-only.",
     )
+    expected_updated_at: datetime = Field(
+        ...,
+        description=(
+            "Mandatory content-concurrency token: the policy's updated_at as the client "
+            "last read it. The server compares it under the policy row lock and refuses "
+            "a stale one with 409. A committed edit always advances it, even a no-op one."
+        ),
+    )
     current_revision_id: Optional[UUID] = Field(
         default=None,
         description=(
-            "Optional concurrency token: the current revision the client last read. "
+            "Optional additional check: the current revision the client last read. "
             "When supplied, the server refuses a stale one with 409."
         ),
     )

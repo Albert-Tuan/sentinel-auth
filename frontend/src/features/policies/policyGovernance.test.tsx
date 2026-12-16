@@ -229,7 +229,7 @@ describe('M15 lifecycle presentation', () => {
 })
 
 describe('M15 submit', () => {
-  it('submits a draft with a mandatory change reason and the current revision', async () => {
+  it('submits a draft with a mandatory change reason, token and the current revision', async () => {
     mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
       200,
       makeDetail({ revision_number: 1, current_revision: revision }),
@@ -263,8 +263,10 @@ describe('M15 submit', () => {
       expect(body).not.toEqual({})
     })
     expect(body.change_reason).toBe('Siết ngưỡng HIGH')
-    // The submission names the revision it is based on, so a concurrent
-    // edit is detected by the backend.
+    // The mandatory content-concurrency token: the updated_at the client
+    // last read. A concurrent edit advances it and the submit is refused.
+    expect(body.expected_updated_at).toBe(UPDATED_AT)
+    // The submission also names the revision it is based on.
     expect(body.current_revision_id).toBe(REVISION_ID)
   })
 

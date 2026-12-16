@@ -514,7 +514,7 @@ class TestAuthorizationMatrix:
         db.refresh(draft)
         resp = self._do_post(
             client, f"/api/v1/policies/{draft.id}/submit", sec_admin_user, db,
-            {"change_reason": "rbac"},
+            {"change_reason": "rbac", "expected_updated_at": draft.updated_at.isoformat()},
         )
         assert resp.status_code == 201, resp.json()
 

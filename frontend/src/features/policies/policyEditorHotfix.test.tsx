@@ -647,7 +647,7 @@ describe('B03-6 the draft survives a background refetch', () => {
     ).toBeInTheDocument()
   })
 
-  it('keeps an APPROVED policy read-only: there is nothing left to edit before activation', async () => {
+  it('keeps an APPROVED policy EDITABLE: the Admin may still change it before activation', async () => {
     mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
       200,
       makeDetail({ status: 'approved', approval_state: 'approved' }),
@@ -655,11 +655,11 @@ describe('B03-6 the draft survives a background refetch', () => {
 
     renderDetail()
 
-    // The content is frozen in `approved`: the Admin activates the exact
-    // revision that was approved, so no unsaved draft can exist at that
-    // point and the activation has nothing to discard.
-    expect(await screen.findByLabelText('Tên chính sách')).toBeDisabled()
-    expect(screen.queryByRole('button', { name: /lưu thay đổi/i })).toBeNull()
+    // `approved` is editable: a meaningful edit invalidates the approval
+    // (the policy returns to draft, needing a fresh review), a no-op edit
+    // preserves it. Only active/superseded are frozen.
+    expect(await screen.findByLabelText('Tên chính sách')).toBeEnabled()
+    expect(screen.getByRole('button', { name: /lưu thay đổi/i })).toBeInTheDocument()
   })
 
   it('sends the token of the version the draft was based on, after a reload', async () => {

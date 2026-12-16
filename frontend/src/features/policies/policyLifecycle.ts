@@ -110,7 +110,10 @@ export function approvalStateOf(
 
 /** May the content of this policy be edited? Mirrors `EDITABLE_STATES`. */
 export function isEditableStatus(status: PolicyStatus): boolean {
-  return status === 'draft' || status === 'changes_requested'
+  // 'approved' is editable: a MEANINGFUL edit invalidates the approval and
+  // returns the policy to draft; a no-op edit preserves it (backend
+  // `edit_policy`). Active and superseded stay frozen.
+  return status === 'draft' || status === 'changes_requested' || status === 'approved'
 }
 
 /**

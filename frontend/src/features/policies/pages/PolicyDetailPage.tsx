@@ -98,10 +98,11 @@ export function PolicyDetailPage() {
   }
 
   const submitMutation = useMutation({
-    mutationFn: (currentRevisionId: string | undefined) =>
+    mutationFn: (payload: { currentRevisionId: string | undefined; updatedAt: string }) =>
       submitPolicy(policyId, {
         change_reason: changeReason.trim(),
-        current_revision_id: currentRevisionId,
+        expected_updated_at: payload.updatedAt,
+        current_revision_id: payload.currentRevisionId,
       }),
     onSuccess: async () => {
       setSubmitOpen(false)
@@ -291,7 +292,12 @@ export function PolicyDetailPage() {
         busy={submitMutation.isPending}
         confirmDisabled={changeReason.trim().length === 0}
         onCancel={() => setSubmitOpen(false)}
-        onConfirm={() => submitMutation.mutate(currentRevisionId)}
+        onConfirm={() =>
+          submitMutation.mutate({
+            currentRevisionId,
+            updatedAt: policy.updated_at,
+          })
+        }
       />
 
       <ConfirmDialog

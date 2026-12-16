@@ -162,10 +162,18 @@ test.describe('E2E-05 — Policy Management', () => {
     // SUBMITS the revision, an INDEPENDENT Manager APPROVES that exact
     // revision, and only then can the Admin activate it.  The flow runs
     // through the real governance routes, with the real roles.
+    const current = await apiRequest(`/policies/${policyId}`, { token })
+    expect(current.status, current.raw).toBe(200)
     const submitted = await apiRequest(`/policies/${policyId}/submit`, {
       method: 'POST',
       token,
-      body: { change_reason: 'M13.2 E2E-05 browser scenario' },
+      body: {
+        change_reason: 'M13.2 E2E-05 browser scenario',
+        // M15: the mandatory content-concurrency token.
+        expected_updated_at: String(
+          (current.body as Record<string, unknown>)?.updated_at,
+        ),
+      },
     })
     expect(submitted.status, submitted.raw).toBe(201)
     const revisionId = String(

@@ -69,8 +69,10 @@ LIFECYCLE_STATES = frozenset(
     {"draft", "pending_review", "changes_requested", "approved", "active", "superseded"}
 )
 
-#: The states from which an Admin may edit.
-EDITABLE_STATES = frozenset({"draft", "changes_requested"})
+#: The states from which an Admin may edit.  ``approved`` is editable: a
+#: MEANINGFUL edit invalidates the approval and returns the policy to draft
+#: (see ``app.detection.edit_policy``), a no-op edit preserves it.
+EDITABLE_STATES = frozenset({"draft", "changes_requested", "approved"})
 
 READ_ROLES = ("SECURITY_ADMIN", "SECURITY_MANAGER", "SOC_ANALYST")
 
@@ -116,6 +118,75 @@ def content_hash(content: Dict[str, Any]) -> str:
 
 def policy_content_hash(policy: Policy) -> str:
     return content_hash(canonical_content(policy))
+
+
+def _rule_identity(rule: Any, position: int) -> str:
+    """A stable identity for a rule: its name, or its position without one."""
+    if isinstance(rule, dict) and rule.get("name"):
+        return str(rule["name"])
+    return f"#{position}"
+
+
+def _rule_changes(before: List[Any], after: List[Any]) -> Dict[str, List[Any]]:
+    """Added, removed and modified rules, compared canonically by identity.
+
+    A rule is *modified* when it exists on both sides under the same identity
+    but its canonical serialization differs (a changed weight, score,
+    operator, value or enabled flag).  Order is significant when the two
+    lists have the same identities in a different order.
+    """
+    before_index = {_rule_identity(r, i): r for i, r in enumerate(before)}
+    after_index = {_rule_identity(r, i): r for i, r in enumerate(after)}
+    added = [after_index[k] for k in after_index if k not in before_index]
+    removed = [before_index[k] for k in before_index if k not in after_index]
+    modified = []
+    for key in after_index:
+        if key in before_index and (
+            canonical_serialization(before_index[key]) != canonical_serialization(after_index[key])
+        ):
+            modified.append({
+                "name": key,
+                "before": before_index[key],
+                "after": after_index[key],
+            })
+    reordered = (
+        not added and not removed
+        and [_rule_identity(r, i) for i, r in enumerate(before)]
+        != [_rule_identity(r, i) for i, r in enumerate(after)]
+    )
+    result: Dict[str, List[Any]] = {
+        "added": added, "removed": removed, "modified": modified,
+    }
+    if reordered:
+        result["reordered"] = True  # type: ignore[assignment]
+    return result
+
+
+def content_diff(
+    after: Dict[str, Any], before: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The structured evidence of an edit: what actually changed.
+
+    Both arguments are canonical content dictionaries (see
+    ``canonical_content``).  The comparison is canonical -- a dict key order
+    or a re-serialization is never reported as a change.
+    """
+    changed_fields = [
+        field for field in ("version", "name", "description", "rules", "config")
+        if canonical_serialization(before.get(field)) != canonical_serialization(after.get(field))
+    ]
+    rules = _rule_changes(
+        before.get("rules") or [], after.get("rules") or []
+    )
+    return {
+        "changed_fields": changed_fields,
+        "rules": rules,
+        "config": {
+            "before": before.get("config") or {},
+            "after": after.get("config") or {},
+            "changed": "config" in changed_fields,
+        },
+    }
 
 
 # =============================================================================
@@ -621,6 +692,20 @@ async def submit_policy(
 
     if policy.status != "draft":
         raise _invalid_transition(policy, "pending_review")
+
+    # Content concurrency: the token is validated under the row lock, with
+    # the same canonical instant comparison the edit route uses.  A stale
+    # token means the content the reviewer would see is not what the
+    # submitter read.
+    from app.detection import _same_instant
+
+    if not _same_instant(policy.updated_at, body.expected_updated_at):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"message": "Policy was modified by someone else",
+                    "problems": ["expected_updated_at does not match the current "
+                                 "policy; re-read the policy and retry"]},
+        )
 
     if body.current_revision_id is not None and policy.current_revision_id != body.current_revision_id:
         raise HTTPException(

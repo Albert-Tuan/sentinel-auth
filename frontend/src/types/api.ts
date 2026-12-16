@@ -636,6 +636,8 @@ export interface PolicyComparisonBaseline {
 
 export interface PolicySubmitRequest {
   change_reason: string
+  /** Mandatory content-concurrency token: the policy's updated_at as last read. */
+  expected_updated_at: string
   current_revision_id?: string
 }
 

@@ -282,9 +282,16 @@ class _PolicyTestBase:
         without bypassing the governance the backend now enforces.
         """
         manager = self._token(client, "f1_manager")
+        admin = self._token(client, "f1_admin")
+        current = client.get(
+            f"/api/v1/policies/{policy_id}", headers=_auth(admin)
+        ).json()
         submitted = client.post(
             f"/api/v1/policies/{policy_id}/submit",
-            json={"change_reason": "activation in a pre-M15 regression test"},
+            json={
+                "change_reason": "activation in a pre-M15 regression test",
+                "expected_updated_at": current["updated_at"],
+            },
             headers=_auth(token),
         )
         assert submitted.status_code == 201, submitted.text
@@ -831,6 +838,10 @@ class TestPolicyLifecycle(_PolicyTestBase):
                 "rules": VALID_RULES,
                 "config": VALID_CONFIG,
             }, headers=_auth(token)).json()
+            # _activate logs in as the Manager/Admin again, so the per-IP
+            # login limit is reset between the three round trips.
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM rate_limits"))
             self._activate(pg_client, token, created['id'])
 
         with engine.connect() as conn:
@@ -931,19 +942,34 @@ class TestHistoricalAssessmentsAreNotRewritten(_PolicyTestBase):
 # ---------------------------------------------------------------------------
 
 class TestBoundedContextIsolation(_PolicyTestBase):
-    """A policy write must not touch the Core or the ML database."""
+    """A policy write must not touch the Core or the ML database.
+
+    M15: the policy mutation stays in Detection, but the Core ``audit_logs``
+    copy is an intentional cross-context write performed AFTER the commit.
+    The isolation assertion is therefore on the Core IDENTITY tables (users,
+    sessions): those must never change.  The audit copy is asserted
+    separately below.
+    """
+
+    def _audit_count(self, engine) -> int:
+        with engine.connect() as conn:
+            return conn.execute(text("SELECT count(*) FROM audit_logs")).scalar_one()
 
     def test_a_create_does_not_write_to_the_core_tables(self, pg_client, engine):
         token = self._token(pg_client, "f1_admin")
-        before = self._counts(engine, ("users", "sessions", "audit_logs"))
-        pg_client.post("/api/v1/policies", json={
+        before = self._counts(engine, ("users", "sessions"))
+        audits_before = self._audit_count(engine)
+        response = pg_client.post("/api/v1/policies", json={
             "version": _version(),
             "name": "isolation",
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token))
-        after = self._counts(engine, ("users", "sessions", "audit_logs"))
+        assert response.status_code == 201, response.text
+        after = self._counts(engine, ("users", "sessions"))
         assert after == before
+        # The Core audit copy is written, with the policy action.
+        assert self._audit_count(engine) == audits_before + 1
 
     def test_an_edit_does_not_write_to_the_core_tables(self, pg_client, engine):
         token = self._token(pg_client, "f1_admin")
@@ -953,14 +979,17 @@ class TestBoundedContextIsolation(_PolicyTestBase):
             "rules": VALID_RULES,
             "config": VALID_CONFIG,
         }, headers=_auth(token)).json()
-        before = self._counts(engine, ("users", "sessions", "audit_logs"))
-        pg_client.put(
+        before = self._counts(engine, ("users", "sessions"))
+        audits_before = self._audit_count(engine)
+        response = pg_client.put(
             f"/api/v1/policies/{created['id']}",
             json={"expected_updated_at": created["updated_at"], "name": "renamed"},
             headers=_auth(token),
         )
-        after = self._counts(engine, ("users", "sessions", "audit_logs"))
+        assert response.status_code == 200, response.text
+        after = self._counts(engine, ("users", "sessions"))
         assert after == before
+        assert self._audit_count(engine) == audits_before + 1
 
     def test_a_create_does_not_write_to_the_ml_tables(self, pg_client, engine):
         token = self._token(pg_client, "f1_admin")

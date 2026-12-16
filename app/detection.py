@@ -29,7 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
-from app.db import get_detection_db
+from app.db import get_core_db, get_detection_db
 from app.internal_auth import get_internal_secret, InternalAuthConfigurationError, verify_internal_secret
 from app import internal_client
 from app.models import (
@@ -1466,6 +1466,7 @@ async def create_policy(
     body: PolicyCreateRequest,
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_detection_db),
+    core_db=Depends(get_core_db),
 ) -> PolicyDetail:
     """Create a new detection policy.  SECURITY_ADMIN only.
 
@@ -1544,6 +1545,18 @@ async def create_policy(
             },
         )
 
+    # The Core audit copy is attempted AFTER the Detection commit, with no
+    # lock held.  A failure there never implies a Detection rollback.
+    from app.policy_governance import _cross_context_audit, policy_content_hash
+
+    _cross_context_audit(
+        core_db, actor=ctx, action="policy.create", policy=policy,
+        before_state=None,
+        after_state={"status": policy.status, "version": policy.version,
+                     "content_hash": policy_content_hash(policy)},
+        reason=None, correlation_id=create_correlation,
+    )
+
     return PolicyDetail(**_policy_detail(policy))
 
 
@@ -1553,14 +1566,21 @@ async def edit_policy(
     body: PolicyUpdateRequest,
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_detection_db),
+    core_db=Depends(get_core_db),
 ) -> PolicyDetail:
-    """Edit a draft detection policy.  SECURITY_ADMIN only.
+    """Edit a detection policy.  SECURITY_ADMIN only.
 
     Only a policy that has NEVER been active can be edited.  A policy that
     is active right now, or that has been active at some point in the
     past, is frozen: its rules are referenced by the risk assessments it
     produced, and changing them would rewrite history.  To change a
     policy that is in service, create a new version and activate that.
+
+    An APPROVED policy is editable.  An identical (no-op) edit preserves the
+    approval; a MEANINGFUL edit clears the approval pointer and returns the
+    policy to 'draft', so the changed content needs a new submission and an
+    independent approval before it can be activated.  The immutable revision
+    and review history is never deleted.
 
     The write is guarded by an optimistic-concurrency token
     (``expected_updated_at``).  When it does not match the stored value,
@@ -1572,6 +1592,11 @@ async def edit_policy(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail={"message": "Policy is invalid", "problems": problems},
         )
+
+    from app.policy_governance import (
+        EDITABLE_STATES, _correlation_id, _governance_event,
+        canonical_content, content_diff, content_hash,
+    )
 
     # Row lock: two concurrent edits of the SAME policy must not both read
     # the old row and both write.  The loser sees the winner's
@@ -1630,11 +1655,6 @@ async def edit_policy(
             },
         )
 
-    from app.policy_governance import (
-        EDITABLE_STATES, _correlation_id, _governance_event,
-        canonical_content, content_hash,
-    )
-
     if policy.status not in EDITABLE_STATES:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
@@ -1642,7 +1662,7 @@ async def edit_policy(
                 "message": "Invalid lifecycle transition",
                 "problems": [
                     f"a policy in {policy.status!r} cannot be edited; "
-                    "only 'draft' and 'changes_requested' are editable"
+                    "only 'draft', 'changes_requested' and 'approved' are editable"
                 ],
             },
         )
@@ -1661,6 +1681,9 @@ async def edit_policy(
             )
 
     previous_status = policy.status
+    previous_hash = content_hash(canonical_content(policy))
+    before_content = canonical_content(policy)
+    before_approved_revision_id = policy.approved_revision_id
 
     if body.name is not None:
         policy.name = body.name
@@ -1677,34 +1700,78 @@ async def edit_policy(
     # one invalidates it and returns the policy to draft.  The review rows
     # are never deleted -- only the approval pointer is cleared.
     new_hash = content_hash(canonical_content(policy))
+    changed = new_hash != previous_hash
     approval_invalidated = False
-    if policy.approved_revision_id is not None:
-        approved_revision_hash = (
-            db.query(PolicyRevision.content_hash)
-            .filter(PolicyRevision.id == policy.approved_revision_id)
-            .scalar()
-        )
-        if approved_revision_hash != new_hash:
-            # Clear the pointer BEFORE the status: both must be empty when
-            # the row reaches the database (chk_policies_approved_revision).
-            policy.approved_revision_id = None
-            policy.approved_at = None
-            policy.status = "draft"
-            approval_invalidated = True
+    if policy.status == "approved" and changed:
+        # Clear the pointer BEFORE the status: both must be empty when
+        # the row reaches the database (chk_policies_approved_revision).
+        policy.approved_revision_id = None
+        policy.approved_at = None
+        policy.status = "draft"
+        approval_invalidated = True
     elif policy.status == "changes_requested":
         # Editing a changes-requested policy returns it to draft: the next
         # step is a fresh submission, not a review of the old revision.
         policy.status = "draft"
 
     correlation = _correlation_id()
-    _governance_event(
+    after_content = canonical_content(policy)
+    diff = content_diff(after_content, before_content)
+    event = _governance_event(
         db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
         event_type="policy.approval_invalidated" if approval_invalidated else "policy.edited",
         previous_state=previous_status, new_state=policy.status,
         content_hash_value=new_hash,
-        details={"correlation_id": correlation,
-                 "changed": previous_status != policy.status or approval_invalidated},
+        details={
+            "correlation_id": correlation,
+            "changed": changed,
+            "changed_fields": diff["changed_fields"],
+            "rules": diff["rules"],
+            "config": diff["config"],
+            "previous_content_hash": previous_hash,
+            "resulting_content_hash": new_hash,
+            "concurrency_token": policy.updated_at.isoformat(),
+            "invalidated_revision_id": (
+                str(before_approved_revision_id) if approval_invalidated else None
+            ),
+        },
     )
+    event_id = str(event.id)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        # A CHECK/UNIQUE violation is a client-visible conflict with a
+        # KNOWN cause; the raw SQL is never returned.
+        logger.warning("policy edit rejected by the database: policy_id=%s "
+                       "correlation_id=%s error=%s", policy_id, correlation, type(exc).__name__)
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"message": "Policy was modified by someone else",
+                    "problems": ["the edit conflicts with the stored policy; "
+                                 "re-read the policy and retry"]},
+        )
+    except Exception as exc:  # noqa: BLE001 - unexpected infrastructure failure
+        db.rollback()
+        logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
+                     "correlation_id=%s error=%s: %s", policy_id, event_id,
+                     correlation, type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"message": "The policy could not be saved",
+                    "problems": ["an unexpected error occurred; the policy was not changed"]},
+        )
+
+    from app.policy_governance import _cross_context_audit
+
+    _cross_context_audit(
+        core_db, actor=ctx,
+        action="policy.edit" if not approval_invalidated else "policy.approval_invalidate",
+        policy=policy,
+        before_state={"status": previous_status, "content_hash": previous_hash},
+        after_state={"status": policy.status, "content_hash": new_hash,
+                     "governance_event_id": event_id},
+        reason=None, correlation_id=correlation,
+    )
     return PolicyDetail(**_policy_detail(policy, db))
