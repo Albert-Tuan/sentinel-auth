@@ -524,3 +524,128 @@ def test_a_core_audit_failure_after_edit_logs_the_event_id(maker, engine, caplog
     assert str(event_id) in logged
     assert correlation in logged
     assert "action=policy.edit" in logged
+
+
+# ---------------------------------------------------------------------------
+# Final alignment: the create flush and the edit retryable conflicts
+# ---------------------------------------------------------------------------
+
+class _FakeSerialization(Exception):
+    """A serialization failure, as psycopg2 wraps it in an OperationalError."""
+
+    def __init__(self, sqlstate="40001"):
+        super().__init__("could not serialize access due to concurrent update")
+        self.sqlstate = sqlstate
+        self.pgcode = sqlstate
+
+        class _Diag:
+            def __init__(self, code):
+                self.constraint_name = None
+                self.pgcode = code
+
+        self.diag = _Diag(sqlstate)
+
+
+def test_an_unexpected_create_flush_failure_is_a_safe_5xx(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyCreateRequest
+
+    session = maker()
+    try:
+        monkeypatch.setattr(
+            session, "flush",
+            lambda *a, **k: (_ for _ in ()).throw(_check_violation("chk_policies_status")),
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.create_policy(
+                body=PolicyCreateRequest(version=f"v{uuid.uuid4().int % 10 ** 12}",
+                                         name="bad flush", rules=[dict(RULE)]),
+                ctx=_admin(), db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 500
+    assert "chk_policies_status" not in str(exc.value.detail)
+    assert engine.connect().execute(text("SELECT count(*) FROM policies")).scalar() == 0
+    assert engine.connect().execute(
+        text("SELECT count(*) FROM policy_governance_events")).scalar() == 0
+
+
+def test_an_unexpected_create_unique_constraint_is_a_safe_5xx(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyCreateRequest
+
+    session = maker()
+    try:
+        monkeypatch.setattr(
+            session, "flush",
+            lambda *a, **k: (_ for _ in ()).throw(_unique_conflict("some_other_unique_key")),
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.create_policy(
+                body=PolicyCreateRequest(version=f"v{uuid.uuid4().int % 10 ** 12}",
+                                         name="other unique", rules=[dict(RULE)]),
+                ctx=_admin(), db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 500
+    assert engine.connect().execute(
+        text("SELECT count(*) FROM policy_governance_events")).scalar() == 0
+
+
+def test_an_edit_serialization_failure_is_a_retryable_409(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyUpdateRequest
+    from app.models import Policy
+    from sqlalchemy.exc import OperationalError
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        monkeypatch.setattr(session, "commit", lambda *a, **k: (_ for _ in ()).throw(
+            OperationalError("COMMIT", {}, _FakeSerialization("40001"))))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.edit_policy(
+                uuid.UUID(policy_id),
+                body=PolicyUpdateRequest(expected_updated_at=policy.updated_at,
+                                         name="serialization"),
+                ctx=admin, db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 409
+    assert "modified by someone else" in str(exc.value.detail).lower()
+    assert engine.connect().execute(
+        text("SELECT name FROM policies WHERE id = :p"), {"p": uuid.UUID(policy_id)}).scalar() != "serialization"
+
+
+def test_an_edit_deadlock_failure_is_a_retryable_409(maker, engine, monkeypatch):
+    from fastapi import HTTPException
+    import app.detection as detection
+    from app.schemas import PolicyUpdateRequest
+    from app.models import Policy
+    from sqlalchemy.exc import OperationalError
+
+    admin = _admin()
+    policy_id = _seed(maker, admin)
+    session = maker()
+    try:
+        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
+        monkeypatch.setattr(session, "commit", lambda *a, **k: (_ for _ in ()).throw(
+            OperationalError("COMMIT", {}, _FakeSerialization("40P01"))))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(detection.edit_policy(
+                uuid.UUID(policy_id),
+                body=PolicyUpdateRequest(expected_updated_at=policy.updated_at,
+                                         name="deadlock"),
+                ctx=admin, db=session, core_db=None,
+            ))
+    finally:
+        session.close()
+    assert exc.value.status_code == 409

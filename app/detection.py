@@ -1521,21 +1521,22 @@ async def create_policy(
         status="draft",
         status_source="lifecycle",
     )
+    from app.policy_governance import (
+        _commit_conflict, _correlation_id, _governance_event,
+    )
+
     db.add(policy)
     try:
         db.flush()
-    except IntegrityError as exc:
-        # The duplicate-version unique constraint is the arbiter: another
-        # request inserted the same version between the SELECT and this flush.
-        db.rollback()
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={
-                "message": "Policy version already exists",
-                "problems": [f"version {body.version!r} is already used by another policy"],
-            },
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        # Another request inserted the same version between the SELECT above
+        # and this flush: only the version unique constraint is a conflict.
+        raise _commit_conflict(
+            db, exc, operation="policy create (flush)",
+            message="Policy version already exists",
+            problem=f"version {body.version!r} is already used by another policy",
+            expected_constraints=["policies_version_key"],
         ) from exc
-    from app.policy_governance import _correlation_id, _commit_conflict, _governance_event
 
     create_correlation = _correlation_id()
     create_event = _governance_event(
@@ -1749,42 +1750,26 @@ async def edit_policy(
 
     try:
         db.commit()
-    except IntegrityError as exc:
-        # A unique violation of the policy/revision constraints is a
-        # client-visible conflict with a KNOWN cause.  Anything else (a
-        # foreign-key or CHECK violation) is an unexpected database failure.
-        db.rollback()
-        from app.policy_governance import _is_expected_conflict
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        # ONE boundary: a serialization/deadlock failure or an expected unique
+        # conflict is a retryable 409; a CHECK/FK violation, an unexpected
+        # unique constraint or an infrastructure failure is a safe 5xx.
+        from app.policy_governance import _commit_conflict
 
-        if not _is_expected_conflict(exc, ["policies_version_key"]):
-            logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
-                         "correlation_id=%s error=%s: %s", policy_id, event_id,
-                         correlation, type(exc).__name__, exc)
-            raise HTTPException(
-                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={"message": "The policy could not be saved",
-                        "problems": ["an unexpected error occurred; the operation "
-                                     "did not succeed"]},
-            ) from exc
-        logger.warning("policy edit rejected by the database: policy_id=%s "
-                       "correlation_id=%s error=%s", policy_id, correlation, type(exc).__name__)
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={"message": "Policy was modified by someone else",
-                    "problems": ["the edit conflicts with the stored policy; "
-                                 "re-read the policy and retry"]},
-        ) from exc
-    except Exception as exc:  # noqa: BLE001 - unexpected infrastructure failure
-        db.rollback()
+        error = _commit_conflict(
+            db, exc, operation="policy edit",
+            message="Policy was modified by someone else",
+            problem="the edit conflicts with the stored policy; re-read the policy and retry",
+            expected_constraints=["policies_version_key"],
+        )
+        if error.status_code != http_status.HTTP_409_CONFLICT:
+            error.detail = {"message": "The policy could not be saved",
+                            "problems": ["an unexpected error occurred; the operation "
+                                         "did not succeed"]}
         logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
                      "correlation_id=%s error=%s: %s", policy_id, event_id,
                      correlation, type(exc).__name__, exc)
-        raise HTTPException(
-            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"message": "The policy could not be saved",
-                    "problems": ["an unexpected error occurred; the operation "
-                                 "did not succeed"]},
-        ) from exc
+        raise error from exc
 
     from app.policy_governance import _cross_context_audit
 
