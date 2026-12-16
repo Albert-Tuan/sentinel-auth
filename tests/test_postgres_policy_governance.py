@@ -281,12 +281,34 @@ def test_two_concurrent_activations_leave_exactly_one_active(engine):
     if any(outcome[0] == "ok" for outcome in outcomes):
         assert activated_events >= 1, outcomes
 
-    # Clean up the policies this test created.
+    # Clean up the policies this test created.  The seeded bootstrap policy
+    # (v1.0) is left in place, and put back in service if the activation
+    # superseded it: it is the baseline of the shared disposable database,
+    # and a later module would skip without it.
     with engine.begin() as conn:
-        conn.execute(text("DELETE FROM policy_governance_events"))
-        conn.execute(text("DELETE FROM policy_reviews"))
-        conn.execute(text("DELETE FROM policy_revisions"))
-        conn.execute(text("DELETE FROM policies"))
+        created = [row[0] for row in conn.execute(text(
+            "SELECT id FROM policies WHERE version LIKE :prefix"
+        ), {"prefix": f"v{prefix}.%"}).fetchall()]
+        for policy_id in created:
+            conn.execute(text(
+                "DELETE FROM policy_governance_events WHERE policy_id = :p"
+            ), {"p": policy_id})
+            conn.execute(text(
+                "DELETE FROM policy_reviews WHERE policy_id = :p"
+            ), {"p": policy_id})
+            conn.execute(text(
+                "DELETE FROM policy_revisions WHERE policy_id = :p"
+            ), {"p": policy_id})
+            conn.execute(text("DELETE FROM policies WHERE id = :p"), {"p": policy_id})
+        conn.execute(text(
+            "UPDATE policies SET is_active = TRUE, status = 'active' "
+            "WHERE version = 'v1.0' AND NOT is_active"
+        ))
+    # The bootstrap policy must be the only active one again.
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT count(*) FROM policies WHERE is_active")
+        ).scalar() == 1
 
 
 # ---------------------------------------------------------------------------
