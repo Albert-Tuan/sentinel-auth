@@ -544,3 +544,17 @@ they are recorded so the Leader can reverse them before the gate opens.
 | **F-M15-04** migration execution and parity | **FIXED** — real migration on owned databases, normalised catalogue comparison | `tests/test_m15_migration_acceptance.py` (10 passed) |
 | **F-M15-05** governance evidence and safe errors | **FIXED** — canonical `content_diff`, full event evidence, Core audit after the Detection commit, classified DB errors | `test_t16_core_audit_failure_does_not_roll_back_detection`, `test_pol11a_invalidation_is_recorded_as_governance_evidence`, `test_t9_failed_activation_rolls_back_the_whole_transaction` |
 | **F-M15-06** review accuracy and frontend evidence | **FIXED** — modified rules in `PolicyComparison`, accurate approval state, corrected `comparison_baseline_changed`, completed E2E | `frontend/src/features/policies/policyContentComparison.test.ts`, `frontend/e2e/e2e-07-rbac.spec.ts`, `frontend/e2e/e2e-11-policy-editor.spec.ts` |
+
+### Final gate (M15 closure)
+
+| Item | Disposition |
+|---|---|
+| Arbitrary `Exception` → 409 on activation | **FIXED** — SQLSTATE classification; unexpected failures are safe 5xx |
+| First submission reported as `never_reviewed` | **FIXED** — `pending` is checked first |
+| Baseline change hidden when `comparison_baseline` is null | **FIXED** (frontend) |
+| T5 order from worker completion; T6/T6b/T17 random UUID; T14 sleep; T18 post-commit read; T16 manual mutation | **FIXED** — see `07-test-report.md` §3 |
+| Core audit failure log without the event id | **FIXED** — the actual persisted event id(s) and correlation id are logged |
+| `test_postgres_policy_governance.py` on the shared database | **FIXED** — moved to an owned disposable database |
+| POL matrix redefined to match easier tests | **FIXED** — the original meanings are restored in `07-test-report.md` §2 |
+
+Still open by design (unchanged): F-06, F-07, F-08, F-11.

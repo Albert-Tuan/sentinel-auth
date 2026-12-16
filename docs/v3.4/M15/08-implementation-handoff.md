@@ -140,5 +140,20 @@ Per the Leader's decisions and the M15 scope:
 | `cbf0e46` | **M15-R1** — restore approval invalidation and submit concurrency (F-M15-01, F-M15-02) |
 | `799d76e` | **M15-R1** — complete PostgreSQL concurrency and migration acceptance (F-M15-03, F-M15-04) |
 | `983833e` | **M15-R1** — complete governance evidence and review accuracy (F-M15-05, F-M15-06) |
+| `fix(m15): finalize governance error handling and acceptance evidence` | **M15 final gate** — SQLSTATE-classified commit errors, approval-state order, T5/T6/T6b/T14/T17/T18/T16 corrections, owned database for the lock module, restored POL matrix |
+
+## 5. Final gate (2026-12-16)
+
+- **Error boundary.** The commit of every governance mutation is classified
+  by SQLSTATE: `23505 / 23P01 / 40001 / 40P01` → **409**; anything else
+  (FK/CHECK violation, connection loss, uncertain commit) → a safe **5xx**
+  that never claims the durable state is unchanged. The create/edit race
+  contracts keep their accepted 409.
+- **Approval state.** `pending` is now checked before "no reviews", so the
+  first submitted revision is `pending`, not `never_reviewed`.
+- **Frontend.** The detail page shows the informational baseline change even
+  when `comparison_baseline` is null; it never requires a re-review.
+- **Evidence.** T-scenarios corrected in `07-test-report.md` §3; the POL
+  matrix is restored to the original acceptance meanings in §2.
 
 The PR targets `dev`. Nothing was merged and nothing was deployed.

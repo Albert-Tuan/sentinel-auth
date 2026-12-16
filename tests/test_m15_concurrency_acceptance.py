@@ -207,6 +207,18 @@ def _read(engine, sql, **params):
         return conn.execute(text(sql), params).fetchall()
 
 
+def _updated_at(maker, policy_id):
+    """The stored concurrency token of a policy, read from the database."""
+    from app.models import Policy
+
+    session = maker()
+    try:
+        return session.query(Policy.updated_at).filter(
+            Policy.id == uuid.UUID(policy_id)).scalar()
+    finally:
+        session.close()
+
+
 # ---------------------------------------------------------------------------
 # T1 - edit vs submit (both orderings)
 # ---------------------------------------------------------------------------
@@ -413,20 +425,18 @@ def test_t5_two_valid_activations_both_commit_in_order(maker, engine):
     first_policy, first_revision = _governed_approved(maker, admin)
     second_policy, second_revision = _governed_approved(maker, admin)
 
-    order: list = []
     outcomes: list = []
+    outcomes_lock = threading.Lock()
     barrier = threading.Barrier(2, timeout=30)
-    lock = threading.Lock()
 
     def _worker(label, policy_id, revision_id):
         try:
             barrier.wait()
             _activate(policy_id, revision_id, admin, maker)
-            with lock:
-                order.append(label)
+            with outcomes_lock:
                 outcomes.append("ok")
         except Exception as exc:  # noqa: BLE001
-            with lock:
+            with outcomes_lock:
                 outcomes.append(f"{label}-{getattr(exc, 'status_code', type(exc).__name__)}")
 
     threads = [
@@ -441,38 +451,44 @@ def test_t5_two_valid_activations_both_commit_in_order(maker, engine):
 
     # 1. BOTH activation requests succeeded.
     assert outcomes.count("ok") == 2, outcomes
-    assert len(order) == 2
 
     # 2. Exactly one policy is active, and it is one of the intended two.
     active = _read(engine, "SELECT id FROM policies WHERE is_active")
     assert len(active) == 1
     assert str(active[0][0]) in (first_policy, second_policy)
-
-    # 3. The final active policy is the one that committed LAST.
     final = str(active[0][0])
-    last = second_policy if order[-1] == "second" else first_policy
-    assert final == last, (order, final)
+
+    # 3. The serialized order is derived from the COMMITTED state -- the
+    #    governance events' created_at -- never from the workers' completion
+    #    order.  The LAST committed activation names the final active policy.
+    activations = _read(engine,
+        "SELECT details->>'correlation_id', policy_id, created_at "
+        "FROM policy_governance_events WHERE event_type = 'policy.activated' "
+        "ORDER BY created_at")
+    assert len(activations) == 2, activations
+    assert activations[0][2] != activations[1][2], "the two activations share a timestamp"
+    committed_last = str(activations[1][1])
+    assert final == committed_last, (activations, final)
 
     # 4. The other one was superseded, with its history intact.
     superseded = first_policy if final == second_policy else second_policy
     assert _read(engine, "SELECT status FROM policies WHERE id = :p",
                  p=uuid.UUID(superseded))[0][0] == "superseded"
 
-    # 5. Two activations and one supersession were recorded, each pair
-    #    sharing the correlation id of its operation.
-    activations = _read(engine,
-        "SELECT details->>'correlation_id' FROM policy_governance_events "
-        "WHERE event_type = 'policy.activated' ORDER BY created_at")
+    # 5. The supersession event is attributed to the policy that replaced it,
+    #    and shares the correlation id of the SECOND activation.
     supersessions = _read(engine,
-        "SELECT details->>'correlation_id' FROM policy_governance_events "
-        "WHERE event_type = 'policy.superseded' ORDER BY created_at")
-    assert len(activations) == 2, activations
+        "SELECT details->>'correlation_id', policy_id, "
+        "details->>'replaced_by_policy_id' "
+        "FROM policy_governance_events WHERE event_type = 'policy.superseded' "
+        "ORDER BY created_at")
     assert len(supersessions) == 1, supersessions
-    assert supersessions[0][0] in [a[0] for a in activations]
+    corr, superseded_policy, replaced_by = supersessions[0]
+    assert str(superseded_policy) == superseded
+    assert replaced_by == final
+    assert corr == activations[1][0], (corr, activations)
     # Each operation has its own correlation id.
     assert activations[0][0] != activations[1][0]
-    # The supersession belongs to the SECOND activation.
-    assert supersessions[0][0] == activations[1][0]
 
     # 6. The committed state is consistent: the superseded policy was
     #    deactivated before the winner became active.
@@ -489,33 +505,64 @@ def test_t6_stale_review_revision_is_409(maker):
     from fastapi import HTTPException
 
     admin = _admin_ctx()
+    manager = _manager_ctx()
     policy_id = _seed_draft(maker, admin)
-    revision_id = _submit(policy_id, admin, maker)["current_revision"]["id"]
-    with pytest.raises(HTTPException) as exc:
-        _review(policy_id, str(uuid.uuid4()), _manager_ctx(), maker)
-    assert exc.value.status_code == 404  # an unknown revision does not exist
-    # A revision of ANOTHER policy is a 409.
+
+    # Round 1: a legitimate review, then back to draft.
+    round_one = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    _review(policy_id, round_one, manager, maker, decision="changes_requested")
+    token = _updated_at(maker, policy_id)
+    _edit(policy_id, admin, maker, token, name="round two")
+
+    # Round 2: a new revision of the SAME policy is now current.
+    round_two = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    assert round_one != round_two
+
+    # A stale but REAL historical revision of the same policy: 409.
+    with pytest.raises(HTTPException) as stale:
+        _review(policy_id, round_one, manager, maker)
+    assert stale.value.status_code == 409
+    assert stale.value.detail["problems"] == ["expected_revision_id is not the current revision"]
+
+    # A revision of ANOTHER policy: 409, attributed to the other policy.
     other = _seed_draft(maker, admin)
     other_revision = _submit(other, admin, maker)["current_revision"]["id"]
     with pytest.raises(HTTPException) as crossed:
-        _review(policy_id, other_revision, _manager_ctx(), maker)
+        _review(policy_id, other_revision, manager, maker)
     assert crossed.value.status_code == 409
-    assert revision_id
+    assert crossed.value.detail["problems"] == ["expected_revision_id belongs to another policy"]
+
+    # A nonexistent revision follows the 404 contract.
+    with pytest.raises(HTTPException) as missing:
+        _review(policy_id, str(uuid.uuid4()), manager, maker)
+    assert missing.value.status_code == 404
+
+    # The valid current revision is still usable.
+    _review(policy_id, round_two, manager, maker, decision="approved")
 
 
 def test_t6b_stale_activation_revision_is_409(maker):
     from fastapi import HTTPException
 
     admin = _admin_ctx()
-    policy_id, revision_id = _governed_approved(maker, admin)
-    # A non-approved revision (a fresh submission on ANOTHER policy).
-    other = _seed_draft(maker, admin)
-    other_revision = _submit(other, admin, maker)["current_revision"]["id"]
-    with pytest.raises(HTTPException) as exc:
-        _activate(policy_id, other_revision, admin, maker)
-    assert exc.value.status_code == 409
+    manager = _manager_ctx()
+    policy_id = _seed_draft(maker, admin)
+
+    round_one = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    _review(policy_id, round_one, manager, maker, decision="changes_requested")
+    token = _updated_at(maker, policy_id)
+    _edit(policy_id, admin, maker, token, name="round two")
+    round_two = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    _review(policy_id, round_two, manager, maker, decision="approved")
+
+    # round_one is a REAL historical revision of the same policy, no longer
+    # approved: 409 (not a random UUID, not a 404).
+    with pytest.raises(HTTPException) as stale:
+        _activate(policy_id, round_one, admin, maker)
+    assert stale.value.status_code == 409
+
     # The approved revision is still the valid one.
-    _activate(policy_id, revision_id, admin, maker)
+    _activate(policy_id, round_two, admin, maker)
 
 
 # ---------------------------------------------------------------------------
@@ -820,33 +867,70 @@ def test_t13_concurrent_activations_from_an_empty_slot(maker, engine):
 # ---------------------------------------------------------------------------
 
 def test_t14_waiter_proceeds_after_rollback(maker, engine):
+    """The waiter is PROVEN to block on L0 before the holder rolls back."""
     admin = _admin_ctx()
     policy_id, revision_id = _governed_approved(maker, admin)
 
-    holder_done = threading.Event()
+    waiter_done = threading.Event()
     holder = engine.connect()
-    holder.execute(text("SELECT pg_advisory_xact_lock(:k)"),
-                   {"k": 0x5E0D0002})
+    holder.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": 0x5E0D0002})
     outcomes: list = []
+    worker_pid: dict = {}
 
     def _worker():
+        from app.policy_governance import activate_policy
+        from app.schemas import PolicyActivateRequest
+
+        session = maker()
         try:
-            _activate(policy_id, revision_id, admin, maker)
+            worker_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar()
+            asyncio.run(activate_policy(
+                uuid.UUID(policy_id),
+                body=PolicyActivateRequest(expected_revision_id=uuid.UUID(revision_id)),
+                ctx=admin, db=session, core_db=None,
+            ))
             outcomes.append("ok")
         except Exception as exc:  # noqa: BLE001
             outcomes.append(str(getattr(exc, "status_code", type(exc).__name__)))
         finally:
-            holder_done.set()
+            session.close()
+            waiter_done.set()
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
-    time.sleep(0.5)  # the worker is blocked on L0 (supporting evidence only)
-    holder.rollback()
-    holder.close()
+    try:
+        # Deterministic: poll pg_locks until the worker's OWN backend is
+        # WAITING on the advisory lock -- not an elapsed sleep.
+        deadline = time.monotonic() + 20
+        while "pid" not in worker_pid and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert "pid" in worker_pid, "the worker never started"
+        assert _wait_until_waiting_on_lock(engine, worker_pid["pid"], 0x5E0D0002,
+                                          timeout=20), "the worker never waited on L0"
+        assert not waiter_done.is_set()
+    finally:
+        holder.rollback()
+        holder.close()
     worker.join(60)
     assert not worker.is_alive()
+    # The waiting operation proceeds against the restored committed state.
     assert outcomes == ["ok"], outcomes
     assert _read(engine, "SELECT count(*) FROM policies WHERE is_active")[0][0] == 1
+
+
+def _wait_until_waiting_on_lock(engine, pid, key, timeout):
+    """True once ``pid`` is waiting (granted = false) for the advisory ``key``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            waiting = conn.execute(text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+                "AND NOT granted AND pid = :pid AND ((classid::bigint << 32) + objid::bigint) = :key"
+            ), {"pid": pid, "key": key}).scalar()
+        if waiting:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -884,50 +968,57 @@ def test_t15_populate_existing_sees_the_concurrent_commit(maker, engine):
 # ---------------------------------------------------------------------------
 
 def test_t16_core_audit_failure_does_not_roll_back_detection(maker, engine, caplog):
+    """The PRODUCTION submit path, with only the Core audit copy failing."""
     admin = _admin_ctx()
     policy_id = _seed_draft(maker, admin)
+    token = _updated_at(maker, policy_id)
 
-    from app.policy_governance import _cross_context_audit
-    from app.models import Policy
+    from app.schemas import PolicySubmitRequest
 
     class _BrokenCore:
         def __getattr__(self, name):
             raise RuntimeError("core is down")
 
+    from app.policy_governance import submit_policy
+
     session = maker()
     try:
-        policy = session.query(Policy).filter_by(id=uuid.UUID(policy_id)).first()
-        before = policy.name
-        policy.name = "committed despite the audit failure"
-        from datetime import datetime, timezone
-        policy.updated_at = datetime.now(timezone.utc)
-        event = __import__("app.policy_governance", fromlist=["_governance_event"])._governance_event(
-            session, policy=policy, actor=admin, actor_role="SECURITY_ADMIN",
-            event_type="policy.edited", previous_state="draft", new_state="draft",
-            details={"correlation_id": "corr-t16"},
-        )
-        event_id = str(event.id)
-        session.commit()
-        # The Core copy fails, and must not escape.
         with caplog.at_level("ERROR"):
-            _cross_context_audit(
-                _BrokenCore(), actor=admin, action="policy.edit", policy=policy,
-                before_state={"name": before}, after_state={"name": policy.name},
-                reason=None, correlation_id="corr-t16",
-            )
+            result = asyncio.run(submit_policy(
+                uuid.UUID(policy_id),
+                body=PolicySubmitRequest(change_reason="T16 audit failure",
+                                         expected_updated_at=token),
+                ctx=admin, db=session, core_db=_BrokenCore(),
+            ))
     finally:
         session.close()
 
-    # 1. The Detection mutation remains committed.
-    assert _read(engine, "SELECT name FROM policies WHERE id = :p",
-                 p=uuid.UUID(policy_id))[0][0] == "committed despite the audit failure"
-    # 2. The governance event remains committed.
-    assert _read(engine, "SELECT count(*) FROM policy_governance_events WHERE id = :e",
-                 e=uuid.UUID(event_id))[0][0] == 1
-    # 3. The failure was recorded with the correlation id and the event id.
+    # 1. The production governance mutation succeeded, and is committed.
+    assert result["status"] == "pending_review"
+    assert _read(engine, "SELECT status FROM policies WHERE id = :p",
+                 p=uuid.UUID(policy_id))[0][0] == "pending_review"
+    assert _read(engine, "SELECT count(*) FROM policy_revisions WHERE policy_id = :p",
+                 p=uuid.UUID(policy_id))[0][0] == 1
+
+    # 2. The authoritative Detection events remain persisted (the submission
+    #    event and the activation... none here: submit only).
+    events = _read(engine,
+        "SELECT id, details->>'correlation_id' FROM policy_governance_events "
+        "WHERE event_type = 'policy.submitted'")
+    assert len(events) == 1
+    event_id, correlation = str(events[0][0]), events[0][1]
+
+    # 3. The failure log carries the ACTUAL persisted event id and correlation.
     logged = "\n".join(record.getMessage() for record in caplog.records)
-    assert "corr-t16" in logged
-    assert "policy_id=" in logged
+    assert "cross-context audit failed" in logged
+    assert event_id in logged, logged
+    assert correlation in logged, logged
+    assert str(admin.user.id) in logged
+    assert str(uuid.UUID(policy_id)) in logged
+    assert "action=policy.submit" in logged
+    # 4. No false claim of a rollback or of a successful Core audit.
+    assert "rolled back" not in logged.lower()
+    assert "succeeded" not in logged.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -938,68 +1029,122 @@ def test_t17_stale_and_cross_policy_revisions(maker):
     from fastapi import HTTPException
 
     admin = _admin_ctx()
-    policy_id, revision_id = _governed_approved(maker, admin)
-    other = _seed_draft(maker, admin)
-    other_revision = _submit(other, admin, maker)["current_revision"]["id"]
+    manager = _manager_ctx()
+    policy_id = _seed_draft(maker, admin)
 
+    # Two legitimate review rounds of the SAME policy.
+    round_one = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    _review(policy_id, round_one, manager, maker, decision="changes_requested")
+    token = _updated_at(maker, policy_id)
+    _edit(policy_id, admin, maker, token, name="round two")
+    round_two = _submit(policy_id, admin, maker)["current_revision"]["id"]
+    _review(policy_id, round_two, manager, maker, decision="approved")
+
+    # Another policy's approved revision.
+    other_policy, other_revision = _governed_approved(maker, admin)
+
+    # A REAL stale revision of the same policy: 409, attributed to the policy.
+    with pytest.raises(HTTPException) as stale:
+        _activate(policy_id, round_one, admin, maker)
+    assert stale.value.status_code == 409
+    assert stale.value.detail["problems"] == ["expected_revision_id is not the approved revision"]
+
+    # A revision of ANOTHER policy: 409.
     with pytest.raises(HTTPException) as cross:
         _activate(policy_id, other_revision, admin, maker)
     assert cross.value.status_code == 409
     assert cross.value.detail["problems"] == ["expected_revision_id belongs to another policy"]
 
-    with pytest.raises(HTTPException) as stale:
+    # A nonexistent revision follows the 404 contract.
+    with pytest.raises(HTTPException) as missing:
         _activate(policy_id, str(uuid.uuid4()), admin, maker)
-    assert stale.value.status_code == 404
+    assert missing.value.status_code == 404
 
-    _activate(policy_id, revision_id, admin, maker)
+    # The valid current revision remains usable.
+    _activate(policy_id, round_two, admin, maker)
+    assert other_policy
 
 
 # ---------------------------------------------------------------------------
 # T18 - an uncommitted activation is invisible to a Detection read
 # ---------------------------------------------------------------------------
 
-def test_t18_uncommitted_activation_is_invisible(maker, engine):
+def test_t18_uncommitted_activation_is_invisible(maker, engine, monkeypatch):
+    """The PRODUCTION get_active_policy read, from an INDEPENDENT session.
+
+    The activation is paused deterministically after its writes and before
+    its COMMIT (the T11 mechanism), so the read happens while the change is
+    uncommitted -- not after it was already committed.
+    """
+    import app.policy_governance as governance
+    from app.detection import get_active_policy
+
     admin = _admin_ctx()
     previous_policy, previous_revision = _governed_approved(maker, admin)
     _activate(previous_policy, previous_revision, admin, maker)
     policy_id, revision_id = _governed_approved(maker, admin)
 
-    session = maker()
-    try:
-        from app.policy_governance import activate_policy
-        from app.schemas import PolicyActivateRequest
-        from app.detection import get_active_policy
+    reached = threading.Event()
+    release = threading.Event()
+    original = governance._governance_event
+    fail_mode = {"raise": False}
 
-        asyncio.run(activate_policy(
-            uuid.UUID(policy_id),
-            body=PolicyActivateRequest(expected_revision_id=uuid.UUID(revision_id)),
-            ctx=admin, db=session, core_db=None,
-        ))
-        # The activation committed in its own session; an independent
-        # connection now sees the NEW policy.
-        with engine.connect() as observer:
-            visible = observer.execute(text("SELECT id FROM policies WHERE is_active")).fetchall()
-        assert str(visible[0][0]) == policy_id
+    def _paused(*args, **kwargs):
+        event = original(*args, **kwargs)
+        if kwargs.get("event_type") == "policy.activated":
+            reached.set()
+            assert release.wait(30)
+            if fail_mode["raise"]:
+                raise RuntimeError("forced failure after the writes")
+        return event
 
-        # A read inside a transaction that has NOT committed the change
-        # still sees the committed state.
+    monkeypatch.setattr(governance, "_governance_event", _paused)
+
+    def _observed_active():
+        """A fresh, independent Detection session running the production read."""
         reader = maker()
         try:
-            first = get_active_policy(reader)
-            assert str(first.id) == policy_id
-            with engine.begin() as conn:
-                conn.execute(text(
-                    "UPDATE policies SET is_active = FALSE, status = 'superseded' WHERE id = :p"
-                ), {"p": uuid.UUID(policy_id)})
-            # The reader's session began before: it may still see the old row
-            # until it starts a new transaction.
-            reader.rollback()
-            second = get_active_policy(reader)
-            assert second is None
+            policy = get_active_policy(reader)
+            return str(policy.id) if policy else None
         finally:
             reader.close()
+
+    # --- the commit path -------------------------------------------------
+    result: dict = {}
+    worker = threading.Thread(target=_activation_of(policy_id, revision_id, admin, maker, result),
+                              daemon=True)
+    worker.start()
+    try:
+        assert reached.wait(10)
+        # While uncommitted: the OLD committed policy is what a reader sees.
+        assert _observed_active() == previous_policy
     finally:
-        session.close()
+        release.set()
+    worker.join(60)
+    assert not worker.is_alive()
+    assert result.get("ok") is True, result
+    # After the commit: the NEW policy.
+    assert _observed_active() == policy_id
+
+    # --- the rollback path ----------------------------------------------
+    next_policy, next_revision = _governed_approved(maker, admin)
+    reached.clear()
+    release.clear()
+    fail_mode["raise"] = True
+    result = {}
+    worker = threading.Thread(target=_activation_of(next_policy, next_revision, admin, maker, result),
+                              daemon=True)
+    worker.start()
+    try:
+        assert reached.wait(10)
+        assert _observed_active() == policy_id
+    finally:
+        release.set()
+    worker.join(60)
+    assert not worker.is_alive()
+    assert "error" in result
+    # After the confirmed rollback: the old committed policy is still visible.
+    assert _observed_active() == policy_id
 
 
 # ---------------------------------------------------------------------------

@@ -283,6 +283,26 @@ describe('S-31 / S-32 Policy Detail and Editor', () => {
     ).toBeInTheDocument()
   })
 
+  it('shows the informational baseline change even when the baseline is null', async () => {
+    mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
+      200,
+      makeDetail({
+        comparison_baseline: null,
+        comparison_baseline_changed: true,
+      }),
+    )
+
+    renderDetail()
+
+    // The recorded baseline was absent, but a policy is active now: the
+    // change is still displayed, and it never asks for a re-review.
+    expect(
+      await screen.findByText(/không còn bản đang áp dụng nào khớp với mốc so sánh/i),
+    ).toBeInTheDocument()
+    // It is informational: the exact notice says a re-review is NOT required.
+    expect(screen.getByText(/không bắt buộc duyệt lại/i)).toBeInTheDocument()
+  })
+
   it('blocks the save while the weights do not sum to 1.0', async () => {
     mock.onGet(ENDPOINTS.policies.detail(POLICY_ID)).reply(
       200,

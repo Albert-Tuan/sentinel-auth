@@ -565,6 +565,54 @@ def test_pol14_approval_state_comes_from_history_not_status(client, act, db, adm
     assert detail["approval_state"] != "approved"
 
 
+def test_pol14a_approval_state_distinguishes_pending_from_never_reviewed(
+    client, act, db, admin, manager,
+):
+    """The FIRST submitted revision is pending, not never_reviewed."""
+    policy = _create(client, act, admin, version="v5.1")
+    # Never-submitted draft.
+    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "never_reviewed"
+
+    # First pending submission: no review row exists yet.
+    first = _submit(client, act, admin, policy["id"])
+    assert db.query(PolicyReview).filter(PolicyReview.policy_id == uuid.UUID(policy["id"])).count() == 0
+    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "pending"
+
+    # Subsequent pending submission (after changes requested + edit).
+    act(manager)
+    assert client.post(
+        f"/api/v1/policies/{policy['id']}/request-changes",
+        json={"expected_revision_id": first, "review_comment": "again"},
+    ).status_code == 200
+    _edit(client, act, admin, policy["id"], name="edited")
+    second = _submit(client, act, admin, policy["id"], reason="second submission")
+    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "pending"
+
+    # An actual valid approval.
+    assert _approve(client, act, manager, policy["id"], second).status_code == 200
+    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "approved"
+
+    # A meaningful edit of the approved policy invalidates it.
+    _edit(client, act, admin, policy["id"], name="edited after approval")
+    assert client.get(f"/api/v1/policies/{policy['id']}").json()["approval_state"] == "approval_invalidated"
+
+    # Bootstrap / legacy provenance without human review: such a policy has
+    # no review rows at all, and is never presented as human-approved.
+    from app.policy_governance import approval_state as _approval_state
+
+    db.expire_all()
+    row = db.query(Policy).filter(Policy.id == uuid.UUID(policy["id"])).first()
+    assert _approval_state(db, row) == "approval_invalidated"
+    seeded = Policy(
+        version="v5.2", name="bootstrap seed", rules=[dict(VALID_RULE)], config={},
+        is_active=True, status="active", status_source="bootstrap",
+        created_by=admin.id,
+    )
+    db.add(seeded)
+    db.commit()
+    assert _approval_state(db, seeded) == "never_reviewed"
+
+
 # ---------------------------------------------------------------------------
 # POL-15 / POL-16: history is visible and never deleted
 # ---------------------------------------------------------------------------

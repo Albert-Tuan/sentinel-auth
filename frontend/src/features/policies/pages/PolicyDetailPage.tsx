@@ -237,11 +237,22 @@ export function PolicyDetailPage() {
 
       {capabilities.canReview && <PolicyReviewPanel policy={policy} />}
 
+      {/*
+        Informational only: when the recorded baseline is absent but a policy
+        is active now, comparison_baseline is null and the flag is true. It is
+        still shown, and it never requires a re-review.
+      */}
       {policy.comparison_baseline && (
         <PolicyComparison
           policy={policy}
           baseline={policy.comparison_baseline}
         />
+      )}
+      {!policy.comparison_baseline && policy.comparison_baseline_changed && (
+        <div className="rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-muted">
+          Không còn bản đang áp dụng nào khớp với mốc so sánh đã ghi nhận: một chính sách
+          khác đang áp dụng. Đây chỉ là thông tin — không bắt buộc duyệt lại.
+        </div>
       )}
 
       {submitMutation.isError && (

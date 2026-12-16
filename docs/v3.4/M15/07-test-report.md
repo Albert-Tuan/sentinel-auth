@@ -37,14 +37,16 @@ The environments are distinguished explicitly:
 
 | Layer | Command | Result |
 |---|---|---|
-| Backend M15 acceptance (SQLITE) | `pytest -q tests/test_m15_policy_governance.py` | **24 passed** |
-| Backend M15 concurrency (PG-PRODUCTION) | `pytest -q tests/test_m15_concurrency_acceptance.py` | **24 passed** (x3 repeated, deterministic) |
+| Backend M15 acceptance (SQLITE) | `pytest -q tests/test_m15_policy_governance.py` | **25 passed** |
+| Backend M15 concurrency (PG-PRODUCTION) | `pytest -q tests/test_m15_concurrency_acceptance.py` | **24 passed** |
 | Backend M15 migration (PG-MIGRATION) | `pytest -q tests/test_m15_migration_acceptance.py` | **10 passed** |
+| Backend M15 transaction error boundary (PG) | `pytest -q tests/test_m15_transaction_errors.py` | **3 passed** |
+| Backend M15 lock/decision evidence (PG, owned DB) | `pytest -q tests/test_postgres_policy_governance.py` | **6 passed** |
 | Backend M15 schema parity (STATIC + PG-CONSTRAINT) | `pytest -q tests/test_m15_governance_database.py` | passed |
 | PostgreSQL policy CRUD reconciliation | `pytest -q tests/test_postgres_policy_crud.py` | **69 passed** |
 | Protected behaviour regression | `pytest -q tests/test_detection.py tests/test_detection_regressions.py tests/test_pre_token_probe.py tests/test_pre_token_probe_hardening.py tests/test_ml.py` | **184 passed** |
-| Frontend policy feature | `npx vitest run src/features/policies` | **59 passed** (4 files) |
-| Frontend typecheck | `npx tsc --noEmit` | clean |
+| Frontend policy feature | `npx vitest run src/features/policies` | **60 passed** (4 files) |
+| Frontend typecheck | `npx tsc -b --force` | clean |
 
 The PostgreSQL suites ran against the local disposable stack
 (`POSTGRES_*` → `sentinel_legacy_test`, `M14_ALLOW_DISPOSABLE_DATABASES=1`).
@@ -54,43 +56,50 @@ shared bootstrap database.
 
 ---
 
-## 2. POL-01 … POL-20 acceptance matrix
+## 2. POL-01 … POL-20 acceptance matrix (the ORIGINAL meanings)
 
-Every criterion keeps its original meaning. Node ids are in
-`tests/test_m15_policy_governance.py`.
+The IDs keep the meanings of the official implementation authorization. The
+`test_polNN_*` names in `tests/test_m15_policy_governance.py` are historical
+and do **not** line up with these IDs; the mapping below is what matters.
 
-| ID | The criterion | Exact test node | Environment | Result |
+Env tags: **SQLITE** = the API through the TestClient; **PG-PROD** =
+`tests/test_m15_concurrency_acceptance.py` (real PostgreSQL, production
+functions); **PG** = `tests/test_postgres_policy_crud.py` /
+`test_postgres_policy_governance.py`; **MIG** =
+`tests/test_m15_migration_acceptance.py`; **FE** = `frontend/src` vitest;
+**E2E** = `frontend/e2e` (real Chromium, CI).
+
+| ID | The criterion | Test node ids | Env | Result |
 |---|---|---|---|---|
-| POL-01 | A created policy is a draft, inactive, never reviewed | `test_pol01_created_policy_is_a_draft` | SQLITE | PASS |
-| POL-02 | Submit creates exactly one immutable revision | `test_pol02_submit_creates_one_immutable_revision` | SQLITE | PASS |
-| POL-03 | Approve requires the exact current revision | `test_pol03_approve_requires_the_exact_current_revision` | SQLITE | PASS |
-| POL-04 | Submit error matrix (422/403/404, missing or stale token) | `test_pol04_submit_error_matrix` | SQLITE | PASS |
-| POL-05 | Review error matrix (403/422) | `test_pol05_review_error_matrix` | SQLITE | PASS |
-| POL-06 | The author cannot approve its own policy | `test_pol06_author_cannot_approve_own_policy` | SQLITE | PASS |
-| POL-07 | The submitter cannot approve, another Manager can | `test_pol07_submitter_cannot_approve` | SQLITE | PASS |
-| POL-08 | Activation requires the approved revision | `test_pol08_activation_requires_approved_revision` | SQLITE | PASS |
-| POL-09 | Activation supersedes the previous policy | `test_pol09_activation_supersedes_the_previous_policy` | SQLITE | PASS |
-| POL-10 | A no-op edit of an APPROVED policy preserves the approval | `test_pol10_noop_edit_preserves_approval` | SQLITE | PASS |
-| POL-10b | An approved policy is editable; a meaningful edit returns it to draft | `test_pol10b_approved_policy_is_editable_and_a_noop_keeps_the_approval` | SQLITE | PASS |
-| POL-10c | A pending-review policy is not editable | `test_pol10c_pending_review_policy_cannot_be_edited` | SQLITE | PASS |
-| POL-11 | A meaningful edit invalidates the approval and blocks activation | `test_pol11_meaningful_edit_invalidates_approval` | SQLITE | PASS |
-| POL-11a | The invalidation is recorded as governance evidence | `test_pol11a_invalidation_is_recorded_as_governance_evidence` | SQLITE | PASS |
-| POL-11b | The canonical hash is exact (noise is not a change) | `test_pol11b_hash_sensitivity_is_exact` | SQLITE | PASS |
-| POL-12 | A legacy active policy has no review and no fabricated approval | `test_pol12_legacy_active_has_no_review` | SQLITE | PASS |
-| POL-13 | Bootstrap provenance is not client-writable | `test_pol13_bootstrap_source_is_not_client_writable` | SQLITE | PASS |
-| POL-14 | The approval state comes from the history, not the status | `test_pol14_approval_state_comes_from_history_not_status` | SQLITE | PASS |
-| POL-15 | History is visible to all read roles | `test_pol15_history_is_visible_to_all_read_roles` | SQLITE | PASS |
-| POL-16 | Reviews and revisions are never deleted | `test_pol16_reviews_are_never_deleted` | SQLITE | PASS |
-| POL-17 | Scoring uses the active policy only | `test_pol17_scoring_uses_the_active_policy_only` | SQLITE | PASS |
-| POL-18 | Governance does not change the scoring | `test_pol18_governance_does_not_change_scoring` | SQLITE | PASS |
-| POL-19 | One decision per revision | `test_pol19_one_decision_per_revision` | SQLITE | PASS |
-| POL-20 | Repeated activation does not double-supersede | `test_pol20_repeated_activation_does_not_double_supersede` | SQLITE | PASS |
+| POL-01 | Admin create, edit and submit | `test_pol01_created_policy_is_a_draft`, `test_pol02_submit_creates_one_immutable_revision`, `test_allows_the_editor_to_save_a_draft_policy`, E2E-11 | SQLITE, FE, E2E | PASS |
+| POL-02 | Pending-review immutability | `test_pol10c_pending_review_policy_cannot_be_edited`, `test_t1_real_race_exactly_one_wins` | SQLITE, PG-PROD | PASS |
+| POL-03 | Manager-only review | `test_pol05_review_error_matrix`, `test_pol03_approve_requires_the_exact_current_revision`, `test_t4_two_managers_approve_the_same_revision` | SQLITE, PG-PROD | PASS |
+| POL-04 | Creator and submitter self-review refusal | `test_pol06_author_cannot_approve_own_policy`, `test_pol07_submitter_cannot_approve` | SQLITE | PASS |
+| POL-05 | Manager create/edit/activate refusal | `test_pol05_review_error_matrix`, `answers 401 without a token and 403 with the wrong role` (E2E-07), `policy.test.ts` (frontend router) | SQLITE, FE, E2E | PASS |
+| POL-06 | Unapproved activation refusal | `test_pol08_activation_requires_approved_revision`, `test_t7_activation_after_invalidation_is_refused` | SQLITE, PG-PROD | PASS |
+| POL-07 | Meaningful edit invalidates approval; no-op preserves it | `test_pol10_noop_edit_preserves_approval`, `test_pol10b_approved_policy_is_editable_and_a_noop_keeps_the_approval`, `test_pol11_meaningful_edit_invalidates_approval`, `test_pol11a_invalidation_is_recorded_as_governance_evidence`, `test_pol11b_hash_sensitivity_is_exact` | SQLITE | PASS |
+| POL-08 | Stale, mismatched and cross-policy revision refusal | `test_pol03_approve_requires_the_exact_current_revision`, `test_t6_stale_review_revision_is_409`, `test_t6b_stale_activation_revision_is_409`, `test_t17_stale_and_cross_policy_revisions` | SQLITE, PG-PROD | PASS |
+| POL-09 | Immutable revision and review history through supported operations | `test_pol16_reviews_are_never_deleted`, `test_t12b_review_rounds_number_monotonically`, `test_re_execution_after_governance_data_preserves_the_history`, `test_identifiers_and_historical_references_are_preserved` | SQLITE, PG-PROD, MIG | PASS |
+| POL-10 | Concurrent reviews produce one decision | `test_t3_approve_vs_request_changes_one_decision`, `test_t4_two_managers_approve_the_same_revision`, `test_the_unique_constraint_arbitrates_two_decisions` | PG-PROD, PG | PASS |
+| POL-11 | Concurrent activation and supersession invariants | `test_t5_two_valid_activations_both_commit_in_order`, `test_t8_second_valid_activation_supersedes_the_first`, `test_t13_concurrent_activations_from_an_empty_slot`, `test_t20_same_policy_concurrent_activation`, `test_pol09_activation_supersedes_the_previous_policy` | PG-PROD, SQLITE | PASS |
+| POL-12 | Activation rollback preserves the previous policy | `test_t9_failed_activation_rolls_back_the_whole_transaction`, `test_t11_visibility_during_replacement_and_rollback`, `test_a_failure_after_the_supersede_writes_leaves_no_false_evidence` | PG-PROD | PASS |
+| POL-13 | Active/superseded immutability and reactivation refusal | `test_pol20_repeated_activation_does_not_double_supersede`, `test_an_active_policy_cannot_be_edited`, `test_a_previously_activated_policy_cannot_be_edited` | SQLITE, PG | PASS |
+| POL-14 | Legacy/bootstrap never fabricate approval | `test_pol12_legacy_active_has_no_review`, `test_pol13_bootstrap_source_is_not_client_writable`, `test_pol14_approval_state_comes_from_history_not_status`, `test_pol14a_approval_state_distinguishes_pending_from_never_reviewed`, `test_no_approval_or_revision_is_fabricated` | SQLITE, MIG | PASS |
+| POL-15 | Runtime uses only the active policy | `test_pol17_scoring_uses_the_active_policy_only`, `test_t18_uncommitted_activation_is_invisible`, `test_the_activated_policy_is_the_one_the_engine_uses` | SQLITE, PG-PROD, PG | PASS |
+| POL-16 | Frontend role/state controls and behavior | `policies.test.tsx` (S-30/S-31/S-32), `policyGovernance.test.tsx`, `policyContentComparison.test.ts`, E2E-07, E2E-11 | FE, E2E | PASS |
+| POL-17 | Actor, revision, state and correlation evidence | `test_pol11a_invalidation_is_recorded_as_governance_evidence`, `test_t5_two_valid_activations_both_commit_in_order`, `test_t16_core_audit_failure_does_not_roll_back_detection`, `test_pol15_history_is_visible_to_all_read_roles` | SQLITE, PG-PROD | PASS |
+| POL-18 | Protected scoring/ML behavior | `test_pol18_governance_does_not_change_scoring`, `tests/test_detection.py`, `tests/test_detection_regressions.py`, `tests/test_ml.py`, `tests/test_pre_token_probe*.py` + the AST parity table (§5) | SQLITE + STATIC | PASS |
+| POL-19 | M14 protected regression | the full `pytest` suite (CI: 1924 passed, 0 failed, 0 skipped on py3.11/3.12) | ALL | PASS |
+| POL-20 | Fresh-install, migration and bootstrap consistency | `test_the_fresh_install_and_the_upgrade_have_the_same_governance_catalogue`, `test_the_single_active_index_exists_on_both`, `test_the_check_constraints_carry_the_lifecycle_and_provenance_rules`, `test_the_legacy_classification_is_correct`, `test_the_documented_rollback_removes_the_governance_schema` | MIG | PASS |
 
-**POL-10/POL-11 note (M15-R1).** The previous tests proved the no-op rule on a
-`changes_requested` policy and asserted that an approved policy was
-*frozen*. Both are corrected: the tests now start from a **real approved
-policy**, and the invalidation is proven by the approved-edit path, not by a
-changes-requested edit.
+**POL-07 note.** The earlier report proved the no-op rule on a
+`changes_requested` policy and asserted that an approved policy was frozen.
+Both were corrected: the tests now start from a real approved policy.
+
+**POL-12 / POL-15 notes (final gate).** The rollback case now also covers a
+failure *after* the supersede writes, and the T18 runtime read is the
+production `get_active_policy`, executed from an independent session while
+the activation is uncommitted (paused deterministically, see §3).
 
 ---
 
@@ -129,14 +138,33 @@ production functions (`submit_policy`, `_review_policy`, `activate_policy`,
 
 **T5 note (M15-R1).** The previous test accepted "one active row remains",
 which the unique index guarantees even when one request failed. T5 now
-requires both activations to return success, both threads to finish, the
-final active policy to be the last committer, the superseded history to be
-consistent, and each activate/supersede pair to share its own correlation
-id. An unexpected error or an unfinished thread fails the test.
+requires both activations to return success, both threads to finish, and
+the final active policy to be the LAST COMMITTER as derived from the
+committed governance events (not from worker completion order). The
+supersession is attributed to the policy it replaced, shares the second
+activation's correlation id, and the two activations have distinct ids.
 
-The earlier raw-SQL review test
+**Final-gate corrections.**
+- **T5** derives the serialized order from `policy_governance_events.created_at`
+  and the committed active row, with event-to-policy attribution.
+- **T6 / T6b / T17** use REAL historical revisions of the SAME policy (two
+  legitimate review rounds): a stale same-policy revision is 409, a
+  cross-policy revision is 409, a nonexistent revision is 404, and the
+  valid current revision remains usable.
+- **T14** proves the waiter is blocked on `L0` by polling `pg_locks` for the
+  worker's own backend (granted = false) -- not an elapsed sleep.
+- **T18** reuses the deterministic T11 pause and runs the production
+  `get_active_policy` on an independent session: the old policy is visible
+  while the replacement is uncommitted, the new one after the commit, and the
+  old one again after a confirmed rollback.
+- **T16** drives the production `submit_policy` with an injected Core audit
+  failure, and asserts that the ACTUAL persisted event id and correlation id
+  appear in the structured log.
+
+The raw-SQL review test
 (`tests/test_postgres_policy_governance.py::test_the_unique_constraint_arbitrates_two_decisions`)
-remains, as **PG-CONSTRAINT** evidence for the database uniqueness only.
+remains, as **PG-CONSTRAINT** evidence for the database uniqueness only; the
+module now runs on its own owned database.
 
 ---
 

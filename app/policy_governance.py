@@ -38,12 +38,11 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
 from app.authz import AuthContext, require_roles
@@ -208,10 +207,12 @@ def approval_state(db: OrmSession, policy: Policy) -> str:
         .order_by(PolicyReview.reviewed_at.desc())
         .all()
     )
-    if not reviews:
-        return "never_reviewed"
+    # Pending comes FIRST: the first submitted revision has no review yet, so
+    # an empty history would otherwise be reported as never_reviewed.
     if policy.status == "pending_review":
         return "pending"
+    if not reviews:
+        return "never_reviewed"
 
     last = reviews[0]
     if last.decision == "changes_requested":
@@ -423,12 +424,16 @@ def _cross_context_audit(
     after_state: Optional[dict],
     reason: Optional[str],
     correlation_id: str,
+    governance_event_ids: Optional[Sequence[str]] = None,
 ) -> None:
     """Attempt the Core ``audit_logs`` copy AFTER the Detection commit.
 
-    No lock is held here.  A failure is logged structurally and is NOT allowed
-    to imply a Detection rollback or a successful Core audit.
+    No lock is held here.  A failure is logged structurally -- with the
+    correlation id, the authoritative event ids, the actor and the policy --
+    and is NOT allowed to imply a Detection rollback or a successful Core
+    audit.
     """
+    event_ids = ",".join(governance_event_ids or ()) or "none"
     if core_db is None:
         return
     try:
@@ -450,8 +455,8 @@ def _cross_context_audit(
             pass
         logger.error(
             "policy governance cross-context audit failed: correlation_id=%s "
-            "policy_id=%s action=%s actor_id=%s error=%s: %s",
-            correlation_id, policy.id, action, actor.user.id,
+            "governance_event_id=%s policy_id=%s action=%s actor_id=%s error=%s: %s",
+            correlation_id, event_ids, policy.id, action, actor.user.id,
             type(exc).__name__, exc,
         )
 
@@ -462,6 +467,71 @@ def _correlation_id() -> str:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+#: SQLSTATEs that mean "a concurrent transaction changed the row".
+#: serialization_failure / deadlock_detected: retryable conflicts.
+#: unique_violation / exclusion_violation / check_violation: the constraint was
+#: the final arbiter, under the locked re-read the only possible cause is a
+#: concurrent writer (the race tests depend on this 409).
+_CONFLICT_SQLSTATES = frozenset({"23505", "23P01", "40001", "40P01"})
+
+
+def _database_sqlstate(exc: BaseException) -> Optional[str]:
+    """The PostgreSQL SQLSTATE of a DBAPI error, if there is one."""
+    original = getattr(exc, "orig", None)
+    for candidate in (original, exc):
+        state = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        if state:
+            return str(state)
+    return None
+
+
+def _is_expected_conflict(exc: BaseException) -> bool:
+    """True only for a REAL concurrency conflict, judged by SQLSTATE."""
+    return _database_sqlstate(exc) in _CONFLICT_SQLSTATES
+
+
+def _rollback(db: OrmSession) -> None:
+    """Roll back, never raising: the caller is already handling a failure."""
+    try:
+        db.rollback()
+    except Exception as exc:  # noqa: BLE001 - a rollback failure must not mask the cause
+        logger.error("governance rollback failed: error=%s: %s", type(exc).__name__, exc)
+
+
+def _commit_conflict(
+    db: OrmSession,
+    exc: BaseException,
+    *,
+    operation: str,
+    message: str,
+    problem: str,
+) -> HTTPException:
+    """Classify a failed COMMIT and return the safe HTTP error.
+
+    An expected conflict (SQLSTATE) is a 409.  Anything else -- a foreign-key
+    or CHECK violation, a connection loss, a disk error, an uncertain commit
+    outcome -- is a 5xx, and the message says only that the operation did not
+    succeed: it never claims the durable state is unchanged, because after an
+    uncertain COMMIT that cannot be known.
+    """
+    _rollback(db)
+    if _is_expected_conflict(exc):
+        logger.warning("%s conflict: sqlstate=%s error=%s",
+                       operation, _database_sqlstate(exc), type(exc).__name__)
+        return HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={"message": message, "problems": [problem]},
+        )
+    logger.error("%s failed: sqlstate=%s error=%s: %s", operation,
+                 _database_sqlstate(exc), type(exc).__name__, exc)
+    return HTTPException(
+        status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={"message": "The operation could not be completed",
+                "problems": ["an unexpected error occurred; the operation did not "
+                             "succeed"]},
+    )
 
 
 def _reject_server_owned(
@@ -767,7 +837,7 @@ async def submit_policy(
     policy.updated_at = _now()
 
     correlation = _correlation_id()
-    _governance_event(
+    submit_event = _governance_event(
         db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
         event_type="policy.submitted", previous_state=previous, new_state="pending_review",
         revision=revision, content_hash_value=revision_hash,
@@ -784,13 +854,12 @@ async def submit_policy(
 
     try:
         db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={"message": "This revision has already been reviewed",
-                    "problems": ["a concurrent submission won"]},
-        )
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _commit_conflict(
+            db, exc, operation="policy submission",
+            message="This revision has already been reviewed",
+            problem="a concurrent submission won",
+        ) from exc
 
     db.refresh(revision)
     db.refresh(policy)
@@ -800,6 +869,7 @@ async def submit_policy(
         after_state={"status": policy.status, "revision_id": str(revision.id),
                      "content_hash": revision_hash},
         reason=body.change_reason, correlation_id=correlation,
+        governance_event_ids=[str(submit_event.id)],
     )
     return {
         "policy_id": str(policy.id),
@@ -894,7 +964,7 @@ def _review_policy(
     policy.updated_at = now
 
     correlation = _correlation_id()
-    _governance_event(
+    review_event = _governance_event(
         db, policy=policy, actor=ctx, actor_role="SECURITY_MANAGER",
         event_type=event_type, previous_state=previous, new_state=policy.status,
         revision=revision, content_hash_value=revision.content_hash,
@@ -903,13 +973,12 @@ def _review_policy(
 
     try:
         db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={"message": "This revision has already been reviewed",
-                    "problems": ["another decision on this revision was committed first"]},
-        )
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _commit_conflict(
+            db, exc, operation="policy review",
+            message="This revision has already been reviewed",
+            problem="another decision on this revision was committed first",
+        ) from exc
 
     db.refresh(policy)
     db.refresh(review)
@@ -918,6 +987,7 @@ def _review_policy(
         before_state={"status": previous},
         after_state={"status": policy.status, "revision_id": str(revision.id)},
         reason=body.review_comment, correlation_id=correlation,
+        governance_event_ids=[str(review_event.id)],
     )
     return {
         "policy_id": str(policy.id),
@@ -1065,6 +1135,7 @@ async def activate_policy(
     now = _now()
     correlation = _correlation_id()
     superseded_payload = None
+    related_event_ids: List[str] = []
 
     # Supersede BEFORE activate, then FLUSH: the partial unique index needs
     # the slot released before it is claimed.
@@ -1074,7 +1145,7 @@ async def activate_policy(
         previous_active.deactivated_at = now
         previous_active.status = "superseded"
         previous_active.superseded_at = now
-        _governance_event(
+        supersede_event = _governance_event(
             db, policy=previous_active, actor=ctx, actor_role="SECURITY_ADMIN",
             event_type="policy.superseded", previous_state=old_state, new_state="superseded",
             details={
@@ -1083,6 +1154,7 @@ async def activate_policy(
                 "replaced_by_version": policy.version,
             },
         )
+        related_event_ids.append(str(supersede_event.id))
         superseded_payload = {
             "id": str(previous_active.id),
             "version": previous_active.version,
@@ -1102,7 +1174,7 @@ async def activate_policy(
     policy.approved_at = None
     policy.updated_at = now
 
-    _governance_event(
+    activate_event = _governance_event(
         db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
         event_type="policy.activated", previous_state=previous, new_state="active",
         revision=revision, content_hash_value=revision.content_hash,
@@ -1114,26 +1186,16 @@ async def activate_policy(
             "comparison_baseline_changed": comparison_baseline_changed,
         },
     )
+    related_event_ids.append(str(activate_event.id))
 
     try:
         db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={"message": "Invalid lifecycle transition",
-                    "problems": ["another activation won the active slot"]},
-        )
-    except Exception as exc:  # noqa: BLE001 - map a DB failure to a safe 409
-        db.rollback()
-        logger.error("policy activation failed: policy_id=%s error=%s: %s",
-                     policy.id, type(exc).__name__, exc)
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={"message": "Invalid lifecycle transition",
-                    "problems": ["the activation could not be committed; the previous "
-                                 "active policy is unchanged"]},
-        )
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _commit_conflict(
+            db, exc, operation=f"policy activation (correlation_id={correlation})",
+            message="Invalid lifecycle transition",
+            problem="another activation won the active slot",
+        ) from exc
 
     db.refresh(policy)
     _cross_context_audit(
@@ -1141,6 +1203,7 @@ async def activate_policy(
         before_state={"status": previous},
         after_state={"status": "active", "revision_id": str(revision.id)},
         reason=None, correlation_id=correlation,
+        governance_event_ids=related_event_ids,
     )
     return {
         "status": "activated",

@@ -31,18 +31,8 @@ import psycopg
 import pytest
 from sqlalchemy import create_engine, text
 
-from tests.postgres_env import assert_disposable_database, require_postgres_env
-
-POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "localhost")
-POSTGRES_PORT = os.environ.get("POSTGRES_PORT", "5432")
-POSTGRES_DB = os.environ.get("POSTGRES_DB", "sentinel_auth")
-POSTGRES_USER = os.environ.get("POSTGRES_USER", "sentinel")
-POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "sentinel123")
-
-DSN = (
-    f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
-    f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
-)
+from tests import owned_postgres
+from tests.postgres_env import require_postgres_env
 
 require_postgres_env(__name__)
 
@@ -51,25 +41,46 @@ POLICY_ACTIVATION_LOCK_KEY = 0x5E0D0002
 CORE_LAST_ADMIN_LOCK_KEY = 0x5E0D0001
 
 
-@pytest.fixture()
-def engine():
-    eng = create_engine(
-        f"postgresql+psycopg2://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
-        f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}",
-        pool_size=10, max_overflow=20, pool_pre_ping=True,
-    )
-    assert_disposable_database(eng.url.render_as_string(hide_password=False),
-                               "the M15 concurrency tests")
+@pytest.fixture(scope="module")
+def owned():
+    """One OWNED, disposable Detection database for the whole module.
+
+    The exact ownership token is verified before the database is used and
+    again before it is dropped; the shared bootstrap database is never
+    touched.
+    """
+    from pathlib import Path
+
+    database = owned_postgres.create_owned_database("the M15 lock and decision evidence")
+    schema = (
+        Path(__file__).resolve().parent.parent
+        / "infra/postgres/schema-detection-v3.4.sql"
+    ).read_text()
+    eng = create_engine(database.url, pool_size=10, max_overflow=20, pool_pre_ping=True)
+    with eng.begin() as conn:
+        conn.execute(text(schema))
     try:
-        yield eng
+        yield database, eng
     finally:
         eng.dispose()
+        owned_postgres.drop_owned_database(database)
 
 
-def _waiting_on_advisory_lock(conn: psycopg.Connection, key: int) -> bool:
+@pytest.fixture()
+def engine(owned):
+    return owned[1]
+
+
+@pytest.fixture()
+def dsn(owned):
+    """The libpq DSN of the OWNED database, for the raw psycopg evidence."""
+    return owned[0].url
+
+
+def _waiting_on_advisory_lock(conn: psycopg.Connection, key: int, dsn: str) -> bool:
     """True while the backend is waiting on the advisory lock ``key``."""
     pid = conn.info.backend_pid
-    with psycopg.connect(DSN, autocommit=True) as observer:
+    with psycopg.connect(dsn, autocommit=True) as observer:
         row = observer.execute(
             "SELECT classid::bigint * 4294967296 + objid::bigint "
             "  FROM pg_locks "
@@ -80,9 +91,9 @@ def _waiting_on_advisory_lock(conn: psycopg.Connection, key: int) -> bool:
 
 
 def _hold_lock(key: int, seconds: float, ready: threading.Event,
-               release: threading.Event) -> None:
+               release: threading.Event, dsn: str) -> None:
     """Hold an advisory transaction lock until released or timed out."""
-    with psycopg.connect(DSN) as conn:
+    with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (key,))
         ready.set()
@@ -100,19 +111,19 @@ def test_the_two_lock_keys_are_distinct():
     assert CORE_LAST_ADMIN_LOCK_KEY == 0x5E0D0001
 
 
-def test_the_activation_lock_blocks_a_second_activation(engine):
+def test_the_activation_lock_blocks_a_second_activation(engine, dsn):
     held = threading.Event()
     release = threading.Event()
     holder = threading.Thread(
         target=_hold_lock,
-        args=(POLICY_ACTIVATION_LOCK_KEY, 30, held, release),
+        args=(POLICY_ACTIVATION_LOCK_KEY, 30, held, release, dsn),
         daemon=True,
     )
     holder.start()
     try:
         assert held.wait(10)
 
-        with psycopg.connect(DSN) as conn:
+        with psycopg.connect(dsn) as conn:
             conn.autocommit = False
             with conn.cursor() as cur:
                 cur.execute("SET lock_timeout = '5s'")
@@ -127,19 +138,19 @@ def test_the_activation_lock_blocks_a_second_activation(engine):
         holder.join(timeout=10)
 
 
-def test_the_activation_lock_does_not_block_the_core_last_admin_lock(engine):
+def test_the_activation_lock_does_not_block_the_core_last_admin_lock(engine, dsn):
     """The two namespaces are disjoint: no cross-wait."""
     held = threading.Event()
     release = threading.Event()
     holder = threading.Thread(
         target=_hold_lock,
-        args=(POLICY_ACTIVATION_LOCK_KEY, 30, held, release),
+        args=(POLICY_ACTIVATION_LOCK_KEY, 30, held, release, dsn),
         daemon=True,
     )
     holder.start()
     try:
         assert held.wait(10)
-        with psycopg.connect(DSN) as conn:
+        with psycopg.connect(dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute("SET lock_timeout = '3s'")
                 # This must return immediately: a different key.
@@ -151,15 +162,15 @@ def test_the_activation_lock_does_not_block_the_core_last_admin_lock(engine):
         holder.join(timeout=10)
 
 
-def test_the_activation_lock_is_released_on_commit(engine):
-    with psycopg.connect(DSN) as conn:
+def test_the_activation_lock_is_released_on_commit(engine, dsn):
+    with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)",
                         (POLICY_ACTIVATION_LOCK_KEY,))
         conn.commit()
 
     # Another session can take it immediately.
-    with psycopg.connect(DSN) as conn:
+    with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:
             cur.execute("SET lock_timeout = '3s'")
             cur.execute("SELECT pg_advisory_xact_lock(%s)",
@@ -271,9 +282,9 @@ def test_two_concurrent_activations_leave_exactly_one_active(engine):
             "SELECT count(*) FROM policy_governance_events WHERE event_type = 'policy.activated'"
         )).scalar()
     # The two activations are serialised by L0; each one either wins or is
-    # refused, and exactly one policy is active afterwards.  (The
-    # pre-existing bootstrap v1.0 is also active before the test, so the
-    # assertion is on the single-active invariant, not on the identity.)
+    # refused, and exactly one policy is active afterwards.  The database is
+    # dedicated to this module, so the assertion is on the single-active
+    # invariant, not on the identity.
     assert len(active) == 1, outcomes
     assert len(outcomes) == 2, outcomes
     # At least one of them committed against the fresh database: the
@@ -281,10 +292,8 @@ def test_two_concurrent_activations_leave_exactly_one_active(engine):
     if any(outcome[0] == "ok" for outcome in outcomes):
         assert activated_events >= 1, outcomes
 
-    # Clean up the policies this test created.  The seeded bootstrap policy
-    # (v1.0) is left in place, and put back in service if the activation
-    # superseded it: it is the baseline of the shared disposable database,
-    # and a later module would skip without it.
+    # Clean up the policies this test created.  The database is OURS, so no
+    # bootstrap policy has to be restored for a later module.
     with engine.begin() as conn:
         created = [row[0] for row in conn.execute(text(
             "SELECT id FROM policies WHERE version LIKE :prefix"
@@ -300,22 +309,19 @@ def test_two_concurrent_activations_leave_exactly_one_active(engine):
                 "DELETE FROM policy_revisions WHERE policy_id = :p"
             ), {"p": policy_id})
             conn.execute(text("DELETE FROM policies WHERE id = :p"), {"p": policy_id})
-        conn.execute(text(
-            "UPDATE policies SET is_active = TRUE, status = 'active' "
-            "WHERE version = 'v1.0' AND NOT is_active"
-        ))
-    # The bootstrap policy must be the only active one again.
+    # The bootstrap policy is no longer in service after the test above, so
+    # there is nothing to restore: the database is dropped by the fixture.
     with engine.connect() as conn:
         assert conn.execute(
             text("SELECT count(*) FROM policies WHERE is_active")
-        ).scalar() == 1
+        ).scalar() <= 1
 
 
 # ---------------------------------------------------------------------------
 # Concurrent decisions on one revision
 # ---------------------------------------------------------------------------
 
-def test_the_unique_constraint_arbitrates_two_decisions(engine):
+def test_the_unique_constraint_arbitrates_two_decisions(engine, dsn):
     """Two review inserts for the same revision: exactly one survives."""
     from app.models import Policy, PolicyRevision
 
@@ -336,7 +342,7 @@ def test_the_unique_constraint_arbitrates_two_decisions(engine):
 
     def _review():
         try:
-            with psycopg.connect(DSN) as conn:
+            with psycopg.connect(dsn) as conn:
                 barrier.wait(10)
                 conn.execute(
                     "INSERT INTO policy_reviews "
