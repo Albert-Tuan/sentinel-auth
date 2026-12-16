@@ -114,6 +114,17 @@ const VALID_PROBE_RULE = {
   enabled: true,
 }
 
+/**
+ * A unique, schema-valid policy version.
+ *
+ * A fixed version would collide with any policy another spec created first
+ * (the API answers 409), and the probe needs a 201 to have a draft to test.
+ */
+function uniqueProbeVersion(): string {
+  const stamp = Date.now()
+  return `v9.${Math.floor(stamp / 1000) % 1000}.${stamp % 1000}`
+}
+
 /** Assert that the guard redirected the browser to the forbidden screen. */
 async function expectForbidden(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
@@ -294,7 +305,7 @@ test.describe('E2E-07 — RBAC', () => {
       method: 'POST',
       token: adminToken,
       body: {
-        version: 'v1.0',
+        version: uniqueProbeVersion(),
         name: 'SOC read-only probe',
         rules: [VALID_PROBE_RULE],
         config: {},
@@ -330,7 +341,7 @@ test.describe('E2E-07 — RBAC', () => {
     const socCreate = await apiRequest('/policies', {
       method: 'POST',
       token: analystToken,
-      body: { version: 'v1.0', name: 'soc', rules: [VALID_PROBE_RULE], config: {} },
+      body: { version: uniqueProbeVersion(), name: 'soc', rules: [VALID_PROBE_RULE], config: {} },
     })
     expect(socCreate.status, socCreate.raw).toBe(403)
 
