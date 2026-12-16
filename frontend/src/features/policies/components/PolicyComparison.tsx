@@ -22,6 +22,7 @@ import { Spinner } from '@/shared/components/Spinner'
 
 import { fetchPolicy } from '@/lib/api/policies.api'
 import { errorMessage } from '@/lib/errors'
+import { canonical } from '@/features/policies/policyContentComparison'
 import type { PolicyComparisonBaseline, PolicyDetail } from '@/types/api'
 
 export interface PolicyComparisonProps {
@@ -114,10 +115,28 @@ function PolicyDiff({
     ],
   ]
 
-  const baselineRules = new Set(baseline.rules.map((rule) => rule.name))
-  const currentRules = new Set(current.rules.map((rule) => rule.name))
-  const added = [...currentRules].filter((name) => !baselineRules.has(name))
-  const removed = [...baselineRules].filter((name) => !currentRules.has(name))
+  const baselineRules = new Map(
+    baseline.rules.map((rule, i) => [rule.name ?? `#${i}`, rule]),
+  )
+  const currentRules = new Map(
+    current.rules.map((rule, i) => [rule.name ?? `#${i}`, rule]),
+  )
+  const added = [...currentRules.keys()].filter((name) => !baselineRules.has(name))
+  const removed = [...baselineRules.keys()].filter((name) => !currentRules.has(name))
+  // A rule present on both sides whose reviewable properties differ. The
+  // comparison is canonical: a key order is never a change.
+  const modified = [...currentRules.entries()]
+    .filter(([name, rule]) => {
+      const before = baselineRules.get(name)
+      return before !== undefined && canonical(before) !== canonical(rule)
+    })
+    .map(([name, rule]) => {
+      const before = baselineRules.get(name) as Record<string, unknown>
+      const fields = [...new Set([...Object.keys(before), ...Object.keys(rule)])]
+        .filter((field) => canonical(before[field]) !== canonical(rule[field]))
+        .sort()
+      return { name, fields }
+    })
 
   return (
     <div className="flex flex-col gap-3">
@@ -161,6 +180,15 @@ function PolicyDiff({
         <span>
           Quy tắc bị bỏ:{' '}
           {removed.length ? removed.slice(0, RULE_LIMIT).join(', ') : '—'}
+        </span>
+        <span>
+          Quy tắc bị sửa:{' '}
+          {modified.length
+            ? modified
+                .slice(0, RULE_LIMIT)
+                .map(({ name, fields }) => `${name} (${fields.join(', ')})`)
+                .join('; ')
+            : '—'}
         </span>
       </div>
     </div>

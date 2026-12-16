@@ -266,6 +266,74 @@ test.describe('E2E-07 — RBAC', () => {
     const stillForbidden = await apiRequest('/admin/users', { token: analystToken })
     expect(stillForbidden.status, stillForbidden.raw).toBe(403)
 
+    // --- the SOC may READ a draft policy but never MUTATE one ---------
+    //
+    // The target is an EDITABLE draft: a SOC refusal on an already-active
+    // policy would only prove that active policies are immutable, not
+    // that the SOC is restricted.
+    const adminToken = await tokenFor(manifest, 'admin')
+    const draft = await apiRequest('/policies', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        version: `v-soc-${Date.now()}`,
+        name: 'SOC read-only probe',
+        rules: [],
+        config: {},
+      },
+    })
+    expect(draft.status, draft.raw).toBe(201)
+    const draftId = (draft.body as { id: string }).id
+    const draftDetail = await apiRequest(`/policies/${draftId}`, {
+      token: adminToken,
+    })
+    const token = (draftDetail.body as { updated_at: string }).updated_at
+
+    const socRead = await apiRequest(`/policies/${draftId}`, { token: analystToken })
+    expect(socRead.status, socRead.raw).toBe(200)
+
+    for (const [path, method, body] of [
+      [`/policies/${draftId}`, 'PUT', { expected_updated_at: token, name: 'soc wrote' }],
+      [`/policies/${draftId}/submit`, 'POST', {
+        change_reason: 'soc', expected_updated_at: token,
+      }],
+      [`/policies/${draftId}/activate`, 'POST', {
+        expected_revision_id: '00000000-0000-0000-0000-000000000000',
+      }],
+      [`/policies/${draftId}/approve`, 'POST', {
+        expected_revision_id: '00000000-0000-0000-0000-000000000000',
+      }],
+    ] as const) {
+      const refused = await apiRequest(path, { method, token: analystToken, body })
+      expect(refused.status, `${method} ${path} answered ${refused.raw}`).toBe(403)
+    }
+
+    // The SOC cannot CREATE either.
+    const socCreate = await apiRequest('/policies', {
+      method: 'POST',
+      token: analystToken,
+      body: { version: `v-soc-create-${Date.now()}`, name: 'soc', rules: [], config: {} },
+    })
+    expect(socCreate.status, socCreate.raw).toBe(403)
+
+    // The draft was not changed by any of it.
+    const after = await apiRequest(`/policies/${draftId}`, { token: adminToken })
+    expect((after.body as { name: string }).name).toBe('SOC read-only probe')
+    expect((after.body as { status: string }).status).toBe('draft')
+
+    // --- the Manager reads the audit trail, never the IAM surface ----
+    const managerToken = await tokenFor(manifest, 'manager')
+    const auditRead = await apiRequest('/admin/audit-logs', { token: managerToken })
+    expect(auditRead.status, auditRead.raw).toBe(200)
+    const usersRead = await apiRequest('/admin/users', { token: managerToken })
+    expect(usersRead.status, usersRead.raw).toBe(403)
+    const userCreate = await apiRequest('/admin/users', {
+      method: 'POST',
+      token: managerToken,
+      body: { username: 'nope', email: 'nope@example.com', role_ids: ['USER'] },
+    })
+    expect(userCreate.status, userCreate.raw).toBe(403)
+
     // --- a GARBAGE token is a 401, not a 403 -------------------------
     //
     // The distinction matters: a malformed token is an UNAUTHENTICATED

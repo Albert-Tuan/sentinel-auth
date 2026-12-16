@@ -356,6 +356,97 @@ test.describe('BUG-03 — the policy editor persists, syncs and freezes', () => 
       })
       expect(approved.status, approved.raw).toBe(200)
 
+      // -------------------------------------------------------------------
+      // 9b. The M15 approval-invalidation contract, through the real API.
+      //
+      //   a. A MEANINGFUL edit of the approved policy is ACCEPTED, clears the
+      //      approval and returns the policy to draft; the old revision can
+      //      no longer be activated (409), and the edit's stored token moves.
+      //   b. A NO-OP edit of the re-approved policy preserves the approval.
+      //   c. A STALE submit token is rejected with 409.
+      // -------------------------------------------------------------------
+      const approvedDetail = await api.request(`/policies/${policyId}`, {
+        token: await adminToken(),
+      })
+      expect(approvedDetail.status, approvedDetail.raw).toBe(200)
+      const approvedToken = (approvedDetail.body as { updated_at: string }).updated_at
+      expect((approvedDetail.body as { status: string }).status).toBe('approved')
+
+      const meaningful = await api.request(`/policies/${policyId}`, {
+        method: 'PUT',
+        token: await adminToken(),
+        body: {
+          expected_updated_at: approvedToken,
+          description: 'a meaningful edit invalidates the approval',
+        },
+      })
+      expect(meaningful.status, meaningful.raw).toBe(200)
+      const invalidated = meaningful.body as {
+        status: string
+        approved: boolean
+        approval_state: string
+        updated_at: string
+      }
+      expect(invalidated.status).toBe('draft')
+      expect(invalidated.approved).toBe(false)
+      expect(invalidated.approval_state).toBe('approval_invalidated')
+      expect(invalidated.updated_at).not.toBe(approvedToken)
+
+      const staleActivation = await api.request(`/policies/${policyId}/activate`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: { expected_revision_id: revisionId },
+      })
+      expect(staleActivation.status, staleActivation.raw).toBe(409)
+
+      const staleSubmit = await api.request(`/policies/${policyId}/submit`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: {
+          change_reason: 'stale token',
+          expected_updated_at: approvedToken,
+        },
+      })
+      expect(staleSubmit.status, staleSubmit.raw).toBe(409)
+
+      const resubmitted = await api.request(`/policies/${policyId}/submit`, {
+        method: 'POST',
+        token: await adminToken(),
+        body: {
+          change_reason: 'resubmission after the edit',
+          expected_updated_at: invalidated.updated_at,
+        },
+      })
+      expect(resubmitted.status, resubmitted.raw).toBe(201)
+      const secondRevision = (
+        resubmitted.body as { current_revision: { id: string } }
+      ).current_revision.id
+      expect(secondRevision).not.toBe(revisionId)
+
+      const reapproved = await api.request(`/policies/${policyId}/approve`, {
+        method: 'POST',
+        token: managerToken,
+        body: { expected_revision_id: secondRevision },
+      })
+      expect(reapproved.status, reapproved.raw).toBe(200)
+      const reapprovedDetail = await api.request(`/policies/${policyId}`, {
+        token: await adminToken(),
+      })
+      const reapprovedToken = (reapprovedDetail.body as { updated_at: string }).updated_at
+
+      // A NO-OP edit (the same name) preserves the valid approval.
+      const noop = await api.request(`/policies/${policyId}`, {
+        method: 'PUT',
+        token: await adminToken(),
+        body: {
+          expected_updated_at: reapprovedToken,
+          name: (reapprovedDetail.body as { name: string }).name,
+        },
+      })
+      expect(noop.status, noop.raw).toBe(200)
+      expect((noop.body as { status: string }).status).toBe('approved')
+      expect((noop.body as { approved: boolean }).approved).toBe(true)
+
       await page.reload()
       await page.getByRole('button', { name: /kích hoạt chính sách/i }).click()
 

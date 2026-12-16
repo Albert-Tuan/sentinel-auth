@@ -264,17 +264,22 @@ def _comparison_baseline(
     """The comparison baseline of a revision, and whether it changed (B-01).
 
     ``changed`` is informational only: it never invalidates an approval and
-    never blocks an activation.
+    never blocks an activation.  It is also true when the submission recorded
+    NO baseline (nothing was active then) but an active policy exists now.
     """
-    if revision is None or revision.comparison_baseline_policy_id is None:
+    if revision is None:
         return None, False
-    baseline = db.query(Policy).filter(
-        Policy.id == revision.comparison_baseline_policy_id
-    ).first()
     active = db.query(Policy).filter(Policy.is_active.is_(True)).first()
-    changed = (active.id if active else None) != revision.comparison_baseline_policy_id
+    active_id = active.id if active else None
+    recorded = revision.comparison_baseline_policy_id
+    changed = active_id != recorded
+    if recorded is None:
+        # No baseline was recorded; the flag still reports that the world
+        # moved on (an active policy now exists).
+        return None, changed
+    baseline = db.query(Policy).filter(Policy.id == recorded).first()
     if baseline is None:
-        return {"policy_id": str(revision.comparison_baseline_policy_id),
+        return {"policy_id": str(recorded),
                 "version": None, "changed": changed}, changed
     return {"policy_id": str(baseline.id), "version": baseline.version,
             "changed": changed}, changed
@@ -1052,12 +1057,10 @@ async def activate_policy(
         .with_for_update()
         .first()
     )
-    comparison_baseline_changed = False
-    if revision.comparison_baseline_policy_id is not None:
-        comparison_baseline_changed = (
-            (previous_active.id if previous_active else None)
-            != revision.comparison_baseline_policy_id
-        )
+    comparison_baseline_changed = (
+        (previous_active.id if previous_active else None)
+        != revision.comparison_baseline_policy_id
+    )
 
     now = _now()
     correlation = _correlation_id()
