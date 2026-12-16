@@ -131,9 +131,10 @@ function PolicyDiff({
       return before !== undefined && canonical(before) !== canonical(rule)
     })
     .map(([name, rule]) => {
-      const before = baselineRules.get(name) as Record<string, unknown>
-      const fields = [...new Set([...Object.keys(before), ...Object.keys(rule)])]
-        .filter((field) => canonical(before[field]) !== canonical(rule[field]))
+      const before = (baselineRules.get(name) ?? {}) as unknown as Record<string, unknown>
+      const after = rule as unknown as Record<string, unknown>
+      const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+        .filter((field) => canonical(before[field]) !== canonical(after[field]))
         .sort()
       return { name, fields }
     })

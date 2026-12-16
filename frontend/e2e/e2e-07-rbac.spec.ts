@@ -96,6 +96,24 @@ const GUARDED_SECTIONS: Section[] = [
 /** The heading of the forbidden screen the guard redirects to. */
 const FORBIDDEN_HEADING = 'Không đủ quyền truy cập'
 
+/**
+ * A minimal VALID policy rule.
+ *
+ * The RBAC probes must reach the authorization layer: a malformed body would
+ * be refused with 422 by schema validation before RBAC is consulted, and the
+ * test would pass or fail for the wrong reason. `fail_count_24h` is a real
+ * detection feature, always non-negative.
+ */
+const VALID_PROBE_RULE = {
+  name: 'fail_count_24h',
+  field: 'fail_count_24h',
+  operator: '>=',
+  value: 0,
+  weight: 1.0,
+  score: 0.5,
+  enabled: true,
+}
+
 /** Assert that the guard redirected the browser to the forbidden screen. */
 async function expectForbidden(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/forbidden/, { timeout: 20_000 })
@@ -276,9 +294,9 @@ test.describe('E2E-07 — RBAC', () => {
       method: 'POST',
       token: adminToken,
       body: {
-        version: `v-soc-${Date.now()}`,
+        version: 'v1.0',
         name: 'SOC read-only probe',
-        rules: [],
+        rules: [VALID_PROBE_RULE],
         config: {},
       },
     })
@@ -312,7 +330,7 @@ test.describe('E2E-07 — RBAC', () => {
     const socCreate = await apiRequest('/policies', {
       method: 'POST',
       token: analystToken,
-      body: { version: `v-soc-create-${Date.now()}`, name: 'soc', rules: [], config: {} },
+      body: { version: 'v1.0', name: 'soc', rules: [VALID_PROBE_RULE], config: {} },
     })
     expect(socCreate.status, socCreate.raw).toBe(403)
 
