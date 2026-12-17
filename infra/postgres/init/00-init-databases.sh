@@ -104,12 +104,12 @@ ml_tables=$(count_base_tables "$ML_DB")
 ml_views=$(count_views "$ML_DB")
 
 echo "[init] sentinel_core:       $core_tables base tables (expected 13)"
-echo "[init] sentinel_detection:  $detection_tables base tables (expected 10)"
+echo "[init] sentinel_detection:  $detection_tables base tables (expected 12)"
 echo "[init] sentinel_ml:        $ml_tables base tables (expected 3)"
 echo "[init] sentinel_ml views:  $ml_views (expected 1 — local_ml_stats)"
 
 if [[ "$core_tables" -eq 13 ]] && \
-   [[ "$detection_tables" -eq 10 ]] && \
+   [[ "$detection_tables" -eq 12 ]] && \
    [[ "$ml_tables" -eq 3 ]] && \
    [[ "$ml_views" -ge 1 ]]; then
     echo "[init] ====================="

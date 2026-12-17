@@ -207,11 +207,16 @@ class TestRbac01ManagerForbiddenMutations:
         assert resp.status_code == 403, resp.json()
 
     def test_resolve_is_forbidden(self, client, db, manager, open_alert):
+        """M16: the direct closure route is disabled for EVERY role (410).
+
+        The Manager is still refused closure without a reviewed investigation;
+        the route itself no longer closes anything.
+        """
         resp = _call(
             client, "POST", f"/api/v1/alerts/{open_alert.id}/resolve",
             manager, db, {"resolution": "true_attack"},
         )
-        assert resp.status_code == 403, resp.json()
+        assert resp.status_code == 410, resp.json()
 
     def test_assign_is_forbidden(self, client, db, manager, open_alert):
         resp = _call(

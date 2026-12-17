@@ -607,7 +607,8 @@ class TestContractShape:
         assert set(login["by_risk_level"]) == {"low", "medium", "high", "critical"}
         assert set(login["by_decision"]) == {"allow", "challenge", "block"}
         assert set(body["alerts"]["by_status"]) == {
-            "open", "acknowledged", "resolved", "false_positive",
+            "open", "acknowledged", "in_progress", "pending_review",
+            "reopened", "resolved", "false_positive",
         }
         assert set(body["alerts"]["by_risk_level"]) == {
             "low", "medium", "high", "critical",
@@ -1080,7 +1081,8 @@ class TestBucketing:
             }
             assert set(item["by_risk_level"]) == {"low", "medium", "high", "critical"}
             assert set(item["alerts_by_status"]) == {
-                "open", "acknowledged", "resolved", "false_positive",
+                "open", "acknowledged", "in_progress", "pending_review",
+                "reopened", "resolved", "false_positive",
             }
 
     def test_bucket_auto_resolves_from_the_window_length(self, get):

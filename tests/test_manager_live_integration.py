@@ -1495,7 +1495,9 @@ class TestLiveAlerts:
             "false_positive": 1,
         }
         assert body["by_status"] == {
-            "open": 2, "acknowledged": 1, "resolved": 1, "false_positive": 1,
+            "open": 2, "acknowledged": 1, "in_progress": 0,
+            "pending_review": 0, "reopened": 0,
+            "resolved": 1, "false_positive": 1,
         }
         assert body["by_risk_level"] == {
             "low": 1, "medium": 1, "high": 2, "critical": 1,

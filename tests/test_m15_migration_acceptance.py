@@ -203,7 +203,10 @@ def _snapshot(engine) -> dict:
         "columns": [tuple(row) for row in columns],
         "constraints": [tuple(row) for row in constraints],
         "indexes": [tuple(row) for row in indexes],
-        "tables": all_tables,
+        # M15 scope only: later milestones add their own tables to the FRESH
+        # schema, and this acceptance is about the M15 governance catalogue.
+        # The M16 upgrade parity is asserted by tests/test_m16_migration_acceptance.py.
+        "tables": [name for name in all_tables if name in GOVERNANCE_TABLES],
     }
 
 

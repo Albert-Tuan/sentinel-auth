@@ -232,6 +232,23 @@ def create_alert(
     engine = _engine()
     try:
         with engine.begin() as connection:
+            # M16: the fixture alert is the suite's own, so its governance
+            # history is re-armed with it.  The re-arm below resets the
+            # alert to round 0; the investigations and reviews of earlier
+            # runs must go too, or the next submission reuses round 1 and
+            # violates UNIQUE (alert_id, round_number).
+            connection.execute(
+                text(
+                    "DELETE FROM alert_reviews WHERE alert_id = :id"
+                ),
+                {"id": alert_id},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM alert_investigations WHERE alert_id = :id"
+                ),
+                {"id": alert_id},
+            )
             connection.execute(
                 text(
                     "INSERT INTO login_attempts "
@@ -285,7 +302,14 @@ def create_alert(
                     "ON CONFLICT (id) DO UPDATE SET "
                     " status = :status, risk_level = :risk_level, "
                     " resolved_by_id = NULL, resolved_at = NULL, "
-                    " resolution = NULL, created_at = now(), updated_at = now()"
+                    " resolution = NULL, created_at = now(), updated_at = now(), "
+                    # M16: the governance state is part of the re-arm.  Without
+                    # this a rerun would inherit the previous run's frozen
+                    # investigation (pending_review), and the scenario would
+                    # fail on a state it did not create in this run.
+                    " investigation_round = 0, current_investigation_id = NULL, "
+                    " closed_by_manager_id = NULL, closed_at = NULL, "
+                    " assigned_to_id = NULL"
                 ),
                 {
                     "id": alert_id,

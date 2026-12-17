@@ -46,6 +46,13 @@ export interface ApiErrorInit {
   problems?: string[]
   /** Underlying error, kept for logging only. Never rendered. */
   cause?: unknown
+  /**
+   * The logical-operation identity of a protective action (M16).
+   *
+   * A 504 "unknown outcome" carries it in `X-Sentinel-Operation-Id` so the
+   * client can retry the SAME operation instead of enforcing it twice.
+   */
+  operationId?: string
 }
 
 /** Default, non-sensitive message per error kind. */
@@ -181,6 +188,8 @@ export class ApiError extends Error {
   readonly detail?: string
   /** The actionable problems of a structured backend detail. */
   readonly problems: string[]
+  /** The operation identity of an `unknown` protective action (M16). */
+  readonly operationId?: string
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -191,6 +200,7 @@ export class ApiError extends Error {
     this.issues = init.issues ?? []
     this.detail = init.detail
     this.problems = init.problems ?? []
+    this.operationId = init.operationId
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -292,15 +302,35 @@ export function toApiError(error: unknown): ApiError {
     const candidate = error as {
       isAxiosError?: boolean
       code?: string
-      response?: { status?: number; data?: unknown }
+      response?: {
+        status?: number
+        data?: unknown
+        headers?: Record<string, unknown>
+      }
       message?: string
     }
     if (candidate.response?.status) {
-      return apiErrorFromResponse(
+      const headers = candidate.response.headers ?? {}
+      const rawOperation =
+        headers['x-sentinel-operation-id'] ?? headers['X-Sentinel-Operation-Id']
+      const operationId =
+        typeof rawOperation === 'string' && rawOperation ? rawOperation : undefined
+      const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,
         error,
       )
+      if (!operationId) return normalized
+      return new ApiError({
+        kind: normalized.kind,
+        status: normalized.status,
+        userMessage: normalized.userMessage,
+        issues: normalized.issues,
+        detail: normalized.detail,
+        problems: normalized.problems,
+        cause: error,
+        operationId,
+      })
     }
     if (candidate.code === 'ERR_CANCELED' || candidate.code === 'ECONNABORTED') {
       return new ApiError({

@@ -267,7 +267,11 @@ def test_every_action_writes_a_timeline_entry(client, db, user, core_receiver):
         assert r.status_code == 200, f"{action}: {r.text}"
 
     entries = db.query(AlertTimeline).filter(AlertTimeline.alert_id == alert_id).all()
-    assert len(entries) == 4
+    # M16: each protective action records its ATTEMPT and its OUTCOME
+    # (action_attempted + action_applied), so four actions write eight events.
+    assert len(entries) == 8
+    assert sum(1 for e in entries if e.event_type == "action_attempted") == 4
+    assert sum(1 for e in entries if e.event_type == "action_applied") == 4
 
 
 def test_unknown_action_is_rejected(client, db, user):
@@ -319,8 +323,10 @@ def test_action_payload_uses_the_documented_contract(
     assert body["target_user_id"] == str(user.id)
     assert body["reason"] == "brute force"
     assert body["alert_id"] == str(alert_id)
-    # The idempotency key ties the action to the alert, so a retry of the
-    # same SOC action is a no-op on the Core side.
-    assert body["idempotency_key"] == f"alert:{alert_id}:LOCK_USER"
+    # M16: the idempotency key ties the action to ONE explicit operation
+    # identity, so a retry of the same operation is a no-op on the Core side
+    # while a genuinely new operation gets its own key.
+    operation_id = r.json()["operation_id"]
+    assert body["idempotency_key"] == f"alert:{alert_id}:action:{operation_id}"
     # The Detection-owned observation time travels with the action.
     assert body["detected_at"]

@@ -380,14 +380,16 @@ class TestAuthorizationMatrix:
         resp = self._do_post(client, f"/api/v1/alerts/{alert.id}/acknowledge", sec_manager_user, db, {"notes": "ok"})
         assert resp.status_code == 403, resp.json()
 
-    # ---- POST /api/v1/alerts/{id}/resolve ----
+    # ---- POST /api/v1/alerts/{id}/resolve (DISABLED in M16, D04) ----
     def test_resolve_user_forbidden(self, client, db, role_user, alert):
         resp = self._do_post(client, f"/api/v1/alerts/{alert.id}/resolve", role_user, db, {"resolution": "true_attack"})
         assert resp.status_code == 403
 
-    def test_resolve_soc_analyst_allowed(self, client, db, soc_analyst_user, alert):
+    def test_resolve_soc_analyst_is_disabled(self, client, db, soc_analyst_user, alert):
+        """M16 / D04: direct resolution is gone; only the review workflow closes."""
         resp = self._do_post(client, f"/api/v1/alerts/{alert.id}/resolve", soc_analyst_user, db, {"resolution": "true_attack"})
-        assert resp.status_code == 200
+        assert resp.status_code == 410, resp.json()
+        assert "submit-review" in resp.json()["detail"]
 
     # ---- POST /api/v1/alerts/{id}/assign ----
     def test_assign_user_forbidden(self, client, db, role_user, alert, soc_analyst_user):
@@ -426,7 +428,7 @@ class TestAuthorizationMatrix:
             db,
             {"assigned_to_id": str(uuid4())},
         )
-        assert resp.status_code == 400, resp.json()
+        assert resp.status_code == 422, resp.json()
 
     # ---- POST /api/v1/alerts/{id}/actions ----
     def test_actions_user_forbidden(self, client, db, role_user, alert):
@@ -617,29 +619,60 @@ class TestAuditActorIdentity:
             f"actor_id should be {soc_analyst_user.id}, got {timeline.actor_id}"
         )
 
-    def test_resolve_writes_soc_analyst_id_not_user_id(self, client, db, soc_analyst_user, alert):
-        """Alert.resolved_by_id == SocAnalyst.id (not User.id)."""
-        _apply_auth(soc_analyst_user, db)
-        try:
-            resp = client.post(
-                f"/api/v1/alerts/{alert.id}/resolve",
-                json={"resolution": "true_attack", "notes": "investigated"},
-            )
-            assert resp.status_code == 200, resp.json()
-        finally:
-            _remove_auth()
+    def test_approval_writes_soc_analyst_id_not_user_id(
+        self, client, db, soc_analyst_user, sec_manager_user, alert
+    ):
+        """M16: on approval Alert.resolved_by_id == SocAnalyst.id (not User.id).
 
-        db.expire_all()
-        from app.models import Alert as AlertModel
-        updated = db.query(AlertModel).filter(AlertModel.id == alert.id).first()
+        The SOC submits, the Manager approves; the historical SOC reference on
+        the alert stays a ``soc_analysts`` row while the closing Manager id is
+        the Manager's ``users.id`` account.
+        """
+        from app.models import AlertInvestigation, Alert as AlertModel
+        from app.alert_governance import approve, start_investigation, submit_investigation
+        from app.authz import AuthContext
+
         analyst = db.query(SocAnalyst).filter(SocAnalyst.user_id == soc_analyst_user.id).first()
         assert analyst is not None, "soc_analyst_user must have a SocAnalyst profile"
+
+        # Put the alert in the assignment state the lifecycle requires.
+        alert.status = "acknowledged"
+        alert.assigned_to_id = analyst.id
+        db.commit()
+
+        def _ctx(user, roles):
+            return AuthContext(
+                request=None, session=None, user=user, roles=frozenset(roles)
+            )
+
+        soc_ctx = _ctx(soc_analyst_user, {"SOC_ANALYST"})
+        start_investigation(db, soc_ctx, alert.id)
+        investigation = submit_investigation(
+            db, soc_ctx, alert.id,
+            summary="Suspicious login from a new IP",
+            reasoning="The risk score is critical and the IP is unknown",
+            proposed_conclusion="confirmed_attack",
+            no_action_rationale="The attempt was rejected by MFA; no live session existed",
+        )
+
+        manager_ctx = _ctx(sec_manager_user, {"SECURITY_MANAGER"})
+        approve(db, manager_ctx, alert.id, investigation.id)
+
+        db.expire_all()
+        updated = db.query(AlertModel).filter(AlertModel.id == alert.id).first()
+        assert updated.status == "resolved"
         assert updated.resolved_by_id == analyst.id, (
             f"resolved_by_id should be SocAnalyst.id {analyst.id}, got {updated.resolved_by_id}"
         )
         assert updated.resolved_by_id != soc_analyst_user.id, (
             "resolved_by_id must be SocAnalyst.id, not User.id"
         )
+        assert updated.closed_by_manager_id == sec_manager_user.id, (
+            "closed_by_manager_id must be the reviewing Manager's users.id"
+        )
+        assert updated.closed_at is not None
+        # The immutable investigation and review survive.
+        assert db.query(AlertInvestigation).filter_by(alert_id=alert.id).count() == 1
 
 
 # =============================================================================

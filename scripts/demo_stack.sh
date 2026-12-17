@@ -605,7 +605,7 @@ verify_topology() {
     log "verifying the three-database topology"
 
     local db tables expected
-    for db in "${CORE_DB}:13" "${DETECTION_DB}:7" "${ML_DB}:3"; do
+    for db in "${CORE_DB}:13" "${DETECTION_DB}:12" "${ML_DB}:3"; do
         local name="${db%%:*}"
         expected="${db##*:}"
         if ! psql_in "${name}" "SELECT 1 FROM pg_database WHERE datname = '${name}';" | grep -q 1; then

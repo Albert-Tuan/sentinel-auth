@@ -128,31 +128,55 @@ describe('S-21 Alert mutations', () => {
     })
   })
 
-  it('resolves an alert with a canonical resolution', async () => {
-    mockReads()
+  it('submits an investigation for review instead of resolving directly', async () => {
+    // M16: the direct resolve is gone from the UI. The SOC submits an
+    // investigation and the Manager decides.
+    mockReads({ status: 'in_progress' })
+    mock.onGet(ENDPOINTS.alerts.investigations(ALERT_ID)).reply(200, [])
     let body: unknown = null
-    mock.onPost(ENDPOINTS.alerts.resolve(ALERT_ID)).reply((config) => {
+    mock.onPost(ENDPOINTS.alerts.submitReview(ALERT_ID)).reply((config) => {
       body = JSON.parse(config.data as string)
-      return [200, makeAlert({ status: 'resolved', resolution: 'true_attack' })]
+      return [
+        200,
+        {
+          id: 'inv-1',
+          alert_id: ALERT_ID,
+          round_number: 1,
+          assigned_soc_id: 'u1',
+          submitted_by_user_id: 'u1',
+          summary: config.data ? 'ok' : 'ok',
+          reasoning: 'ok',
+          proposed_conclusion: 'confirmed_attack',
+          submitted_at: '2026-11-12T09:00:00+00:00',
+        },
+      ]
     })
 
     renderDetail()
 
-    await userEvent.click(
-      await screen.findByRole('button', { name: /xử lý cảnh báo/i }),
-    )
+    // There is no direct closure control anymore.
+    expect(
+      screen.queryByRole('button', { name: /xử lý cảnh báo/i }),
+    ).not.toBeInTheDocument()
 
-    const dialog = await screen.findByRole('dialog')
-    await userEvent.selectOptions(
-      within(dialog).getByLabelText(/kết quả xử lý/i),
-      'true_attack',
+    await userEvent.type(
+      await screen.findByLabelText(/tóm tắt điều tra/i),
+      'Đăng nhập bất thường',
+    )
+    await userEvent.type(
+      screen.getByLabelText(/lập luận/i),
+      'IP lạ, nhiều lần thất bại trước đó',
     )
     await userEvent.click(
-      within(dialog).getByRole('button', { name: /^xử lý$/i }),
+      screen.getByRole('button', { name: /gửi manager xem xét/i }),
     )
 
     await waitFor(() => expect(body).not.toBeNull())
-    expect(body).toMatchObject({ resolution: 'true_attack' })
+    expect(body).toMatchObject({
+      summary: 'Đăng nhập bất thường',
+      reasoning: 'IP lạ, nhiều lần thất bại trước đó',
+      proposed_conclusion: 'confirmed_attack',
+    })
   })
 
   it('never sends an assignee that is not a UUID', async () => {

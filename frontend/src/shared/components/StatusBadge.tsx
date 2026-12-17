@@ -7,6 +7,9 @@ import {
 const STATUS_TONE: Record<AlertStatusValue, BadgeTone> = {
   open: 'danger',
   acknowledged: 'warning',
+  in_progress: 'info',
+  pending_review: 'info',
+  reopened: 'warning',
   resolved: 'success',
   false_positive: 'neutral',
 }
@@ -14,6 +17,9 @@ const STATUS_TONE: Record<AlertStatusValue, BadgeTone> = {
 const STATUS_LABEL: Record<AlertStatusValue, string> = {
   open: 'Mở',
   acknowledged: 'Đã xác nhận',
+  in_progress: 'Đang điều tra',
+  pending_review: 'Chờ xem xét',
+  reopened: 'Điều tra lại',
   resolved: 'Đã xử lý',
   false_positive: 'Báo động giả',
 }

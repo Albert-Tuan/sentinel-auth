@@ -103,7 +103,18 @@ router = APIRouter(prefix="/api/v1/internal", tags=["detection-internal"])
 
 #: The four canonical alert statuses - source of truth is the CHECK
 #: constraint ``chk_alerts_status`` (``app/alerts.py::ALERT_STATUSES``).
-ALERT_STATUSES: Tuple[str, ...] = ("open", "acknowledged", "resolved", "false_positive")
+#: M16 widened the lifecycle to seven states; the analytics must accept every
+#: one of them, otherwise a Manager trend filter on ``pending_review`` would
+#: answer 400 and the per-status counts would silently omit the governed work.
+ALERT_STATUSES: Tuple[str, ...] = (
+    "open",
+    "acknowledged",
+    "in_progress",
+    "pending_review",
+    "reopened",
+    "resolved",
+    "false_positive",
+)
 
 #: The canonical risk levels - ``chk_alerts_risk_level`` /
 #: ``chk_login_attempts_risk_level`` (``app/alerts.py::RISK_LEVELS``).

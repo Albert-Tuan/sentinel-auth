@@ -46,9 +46,21 @@ export const ENDPOINTS = {
     evidence: (alertId: string) => `/alerts/${alertId}/evidence`,
     timeline: (alertId: string) => `/alerts/${alertId}/timeline`,
     acknowledge: (alertId: string) => `/alerts/${alertId}/acknowledge`,
+    /**
+     * Deprecated in M16: the backend answers 410 Gone. A closure requires a
+     * submitted investigation and an independent Manager approval.
+     */
     resolve: (alertId: string) => `/alerts/${alertId}/resolve`,
     assign: (alertId: string) => `/alerts/${alertId}/assign`,
     actions: (alertId: string) => `/alerts/${alertId}/actions`,
+    // M16 investigation governance
+    startInvestigation: (alertId: string) => `/alerts/${alertId}/start-investigation`,
+    submitReview: (alertId: string) => `/alerts/${alertId}/submit-review`,
+    approve: (alertId: string) => `/alerts/${alertId}/approve`,
+    requestReinvestigation: (alertId: string) =>
+      `/alerts/${alertId}/request-reinvestigation`,
+    investigations: (alertId: string) => `/alerts/${alertId}/investigations`,
+    reviews: (alertId: string) => `/alerts/${alertId}/reviews`,
   },
   policies: {
     list: '/policies',

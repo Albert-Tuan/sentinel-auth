@@ -101,12 +101,14 @@ class ActionOutcome:
         status_code: Optional[int] = None,
         refusal_reason: Optional[str] = None,
         refusal_detail: Optional[str] = None,
+        uncertain: bool = False,
     ):
         self.response = response
         self.error = error
         self.status_code = status_code
         self.refusal_reason = refusal_reason
         self.refusal_detail = refusal_detail
+        self._uncertain = uncertain
 
     @property
     def enforced(self) -> bool:
@@ -122,6 +124,17 @@ class ActionOutcome:
         refusal — never as "applied", and never as a network failure.
         """
         return self.refusal_reason is not None
+
+    @property
+    def unknown(self) -> bool:
+        """True when the enforcement outcome could NOT be established.
+
+        M16: a timeout (or a connection dropped mid-flight) does not prove
+        that Core failed to apply the action — the request may have been
+        received and committed.  The caller records it as UNKNOWN and keeps
+        the operation identity so a retry converges.
+        """
+        return self._uncertain and not self.enforced and not self.refused
 
     def __bool__(self) -> bool:
         return self.enforced
@@ -188,11 +201,22 @@ async def enforce_action_in_core_detailed(
                 headers=headers,
             )
     except httpx.HTTPError as exc:
+        # M16: distinguish "never delivered" from "delivered, answer lost".
+        # A connect error means the request never reached Core, so the action
+        # was definitively not applied.  A timeout / read error after the
+        # request was sent does NOT prove that: Core may have committed it.
+        uncertain = isinstance(
+            exc, (httpx.TimeoutException, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+        ) and not isinstance(exc, httpx.ConnectTimeout)
         logger.warning(
-            "core-app unreachable, action %s not enforced for user %s: %s",
-            action, target_user_id, exc.__class__.__name__,
+            "core-app unreachable (%s), action %s for user %s: outcome %s: %s",
+            exc.__class__.__name__, action, target_user_id,
+            "unknown" if uncertain else "not applied", exc,
         )
-        return ActionOutcome(error=f"core_unreachable:{exc.__class__.__name__}")
+        return ActionOutcome(
+            error=f"core_unreachable:{exc.__class__.__name__}",
+            uncertain=uncertain,
+        )
 
     if response.status_code >= 400:
         # M14 Final Gate (FG-02, D11): a 409 from Core is a DEFINITIVE

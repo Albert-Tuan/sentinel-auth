@@ -5,20 +5,20 @@ Schema v3.3. Canonical decisions: docs/DECISIONS-DETECTION-v3.3.md
 
 All endpoints are protected by bearer-token authentication + RBAC.
 
-Authorization matrix (M14 — baseline audit, RBAC hardening & Separation of
-Duties; decisions D01, D04, D05):
+Authorization matrix (M14 baseline + M16 investigation governance;
+decisions D01, D03, D04, D05, D09, D11):
 
-  - READ  (list, get, evidence, timeline): SOC_ANALYST or SECURITY_MANAGER
-  - WRITE (acknowledge, resolve, assign, actions): SOC_ANALYST only
-  - NOTE  (POST /alerts/{id}/timeline): SOC_ANALYST only
+  - READ  (list, get, evidence, timeline, investigations, reviews):
+    SOC_ANALYST or SECURITY_MANAGER
+  - WRITE (acknowledge, assign, actions, timeline note, start-investigation,
+    submit-review): SOC_ANALYST only
+  - REVIEW (approve, request-reinvestigation): SECURITY_MANAGER only
 
-The ``SECURITY_MANAGER`` is a READ-ONLY governance role (D01).  It may
-look at the alerts, the evidence, the timeline, the login history and the
-policy information, and it may read the administrative audit logs (D09),
-but it may NOT acknowledge, assign, resolve, note or request a protective
-action.  The final closure confirmation of D04 belongs to M16 and is NOT
-implemented here: this module keeps the legacy operational endpoints and
-restricts them to the SOC.
+The ``SECURITY_MANAGER`` is a READ-ONLY governance role (D01) for the SOC
+workflow.  It reviews a SUBMITTED investigation (D04) but may NOT
+acknowledge, assign, edit/submit an investigation or request a protective
+action.  ``POST /alerts/{id}/resolve`` is DISABLED (M16): the only closure
+path is a submitted investigation plus an independent Manager approval.
 
 The ``SECURITY_ADMIN`` is NOT a SOC role and the ``USER`` role gets 403 on
 every alert endpoint.
@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session as OrmSession
 
 from app.db import get_detection_db
-from app import internal_client
+from app import alert_governance, internal_client
 from app.internal_client import REFUSAL_REASON_HEADER
 from app.models import (
     Alert, AlertTimeline, LoginAttempt, RiskAssessment,
@@ -59,15 +59,21 @@ router = APIRouter(prefix="/api/v1", tags=["soc"])
 class AlertStatusEnum(str):
     OPEN = "open"
     ACKNOWLEDGED = "acknowledged"
+    IN_PROGRESS = "in_progress"
+    PENDING_REVIEW = "pending_review"
+    REOPENED = "reopened"
     RESOLVED = "resolved"
     FALSE_POSITIVE = "false_positive"
 
 
-#: The four canonical alert statuses.  ``ESCALATED`` is deliberately NOT a
+#: The seven M16 alert lifecycle states.  ``ESCALATED`` is deliberately NOT a
 #: status - escalation is recorded as an ``alert_timeline`` event.
 ALERT_STATUSES = frozenset({
     AlertStatusEnum.OPEN,
     AlertStatusEnum.ACKNOWLEDGED,
+    AlertStatusEnum.IN_PROGRESS,
+    AlertStatusEnum.PENDING_REVIEW,
+    AlertStatusEnum.REOPENED,
     AlertStatusEnum.RESOLVED,
     AlertStatusEnum.FALSE_POSITIVE,
 })
@@ -87,6 +93,15 @@ class TimelineEventType(str):
     STATUS_CHANGED = "status_changed"
     RESOLVED = "resolved"
     FALSE_POSITIVE = "false_positive"
+    # --- M16 investigation governance (server-owned) ---
+    INVESTIGATION_STARTED = "investigation_started"
+    INVESTIGATION_SUBMITTED = "investigation_submitted"
+    INVESTIGATION_APPROVED = "investigation_approved"
+    REINVESTIGATION_REQUESTED = "reinvestigation_requested"
+    ACTION_ATTEMPTED = "action_attempted"
+    ACTION_APPLIED = "action_applied"
+    ACTION_REFUSED = "action_refused"
+    ACTION_UNKNOWN = "action_unknown"
 
 
 #: The canonical timeline event types.  Kept in sync with the CHECK
@@ -101,6 +116,14 @@ TIMELINE_EVENT_TYPES = frozenset({
     TimelineEventType.STATUS_CHANGED,
     TimelineEventType.RESOLVED,
     TimelineEventType.FALSE_POSITIVE,
+    TimelineEventType.INVESTIGATION_STARTED,
+    TimelineEventType.INVESTIGATION_SUBMITTED,
+    TimelineEventType.INVESTIGATION_APPROVED,
+    TimelineEventType.REINVESTIGATION_REQUESTED,
+    TimelineEventType.ACTION_ATTEMPTED,
+    TimelineEventType.ACTION_APPLIED,
+    TimelineEventType.ACTION_REFUSED,
+    TimelineEventType.ACTION_UNKNOWN,
 })
 
 #: The timeline event types that a CLIENT may create.
@@ -255,15 +278,114 @@ class AlertAssignRequest(BaseModel):
 
 
 class AlertActionRequest(BaseModel):
-    """Request a protective action from SOC (UC-DE-12)."""
+    """Request a protective action from SOC (UC-DE-12).
+
+    ``operation_id`` is the explicit identity of ONE logical operation.  A
+    client that retries (including after an unknown outcome) sends the SAME
+    id; a genuinely new operation sends a NEW id.  When omitted the server
+    mints one, so every fresh request is a distinct operation while an
+    explicit retry stays idempotent.
+    """
     action: SecurityAction
     reason: str = Field(..., min_length=1)
+    operation_id: Optional[str] = Field(None, min_length=8, max_length=200)
 
 
 class AlertActionResponse(BaseModel):
     status: str
     action: str
     details: dict
+    #: typed enforcement outcome: ``applied`` | ``refused`` | ``failed`` | ``unknown``
+    enforcement: Optional[str] = None
+    #: the durable identity of the logical operation (reuse it to retry)
+    operation_id: Optional[str] = None
+
+
+# --- M16: investigation / review contracts --------------------------------
+
+class InvestigationSubmitRequest(BaseModel):
+    """The mandatory evidence of a SOC investigation submission."""
+    summary: str = Field(..., min_length=1, max_length=8000)
+    reasoning: str = Field(..., min_length=1, max_length=20000)
+    proposed_conclusion: str = Field(
+        ...,
+        description="confirmed_attack | false_positive | insufficient_evidence",
+    )
+    no_action_rationale: Optional[str] = Field(None, max_length=4000)
+
+
+class InvestigationReviewRequest(BaseModel):
+    """A Manager decision targets the EXACT current investigation."""
+    investigation_id: str
+    comment: Optional[str] = Field(None, max_length=4000)
+    residual_risk_accepted: bool = False
+
+
+class ReinvestigationRequest(BaseModel):
+    investigation_id: str
+    reason: str = Field(..., min_length=1, max_length=4000)
+
+
+class InvestigationItem(BaseModel):
+    id: str
+    alert_id: str
+    round_number: int
+    assigned_soc_id: str
+    submitted_by_user_id: str
+    subject_user_id: Optional[str] = None
+    subject_username: Optional[str] = None
+    summary: str
+    reasoning: str
+    evidence_snapshot: Optional[dict] = None
+    actions_taken: Optional[list] = None
+    no_action_rationale: Optional[str] = None
+    proposed_conclusion: str
+    submitted_at: datetime
+
+
+class ReviewItem(BaseModel):
+    id: str
+    investigation_id: str
+    alert_id: str
+    reviewed_by_user_id: str
+    decision: str
+    approved_conclusion: Optional[str] = None
+    review_comment: Optional[str] = None
+    residual_risk_accepted: bool = False
+    reviewed_at: datetime
+
+
+def _investigation_to_dict(row) -> dict:
+    return {
+        "id": str(row.id),
+        "alert_id": str(row.alert_id),
+        "round_number": row.round_number,
+        "assigned_soc_id": str(row.assigned_soc_id),
+        "submitted_by_user_id": str(row.submitted_by_user_id),
+        "subject_user_id": _uuid_to_str(row.subject_user_id),
+        "subject_username": row.subject_username,
+        "summary": row.summary,
+        "reasoning": row.reasoning,
+        "evidence_snapshot": row.evidence_snapshot,
+        "actions_taken": row.actions_taken,
+        "no_action_rationale": row.no_action_rationale,
+        "proposed_conclusion": row.proposed_conclusion,
+        "submitted_at": row.submitted_at,
+    }
+
+
+def _review_to_dict(row) -> dict:
+    return {
+        "id": str(row.id),
+        "investigation_id": str(row.investigation_id),
+        "alert_id": str(row.alert_id),
+        "reviewed_by_user_id": str(row.reviewed_by_user_id),
+        "decision": row.decision,
+        "approved_conclusion": row.approved_conclusion,
+        "review_comment": row.review_comment,
+        "residual_risk_accepted": bool(row.residual_risk_accepted),
+        "reviewed_at": row.reviewed_at,
+    }
 
 
 # =============================================================================
@@ -276,6 +398,14 @@ def _uuid_to_str(value) -> Optional[str]:
         return None
     if hasattr(value, "hex"):
         return str(value)
+
+
+def _parse_uuid(value: str, field: str) -> UUID:
+    """Parse a client-supplied UUID or answer 422 (never a 500)."""
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=422, detail=f"{field} must be a valid UUID")
 
 
 def _alert_to_dict(alert) -> dict:
@@ -336,6 +466,22 @@ def _detection_log_to_dict(log) -> dict:
     }
 
 
+def _as_uuid(value) -> Optional[UUID]:
+    """Coerce a value to a UUID object for the UUID(as_uuid=True) columns.
+
+    On PostgreSQL a value is already a UUID, but under the SQLite unit-test
+    engine a plain string would reach the bind processor and fail
+    ('str' object has no attribute 'hex').  Invalid values are left alone so
+    the database still rejects them.
+    """
+    if value is None or isinstance(value, UUID):
+        return value
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return value
+
+
 def _create_timeline_event(
     db: OrmSession,
     alert_id: UUID,
@@ -346,17 +492,23 @@ def _create_timeline_event(
     new_value: Optional[str] = None,
     comment: Optional[str] = None,
     ip_address: Optional[str] = None,
+    investigation_id: Optional[str] = None,
+    review_id: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> AlertTimeline:
     """Append an immutable entry to the alert timeline."""
     event = AlertTimeline(
         alert_id=alert_id,
         event_type=event_type,
-        actor_id=actor_id,
+        actor_id=_as_uuid(actor_id),
         actor_type=actor_type,
         old_value=old_value,
         new_value=new_value,
         comment=comment,
         ip_address=ip_address,
+        investigation_id=_as_uuid(investigation_id),
+        review_id=_as_uuid(review_id),
+        operation_id=operation_id,
     )
     db.add(event)
     return event
@@ -540,123 +692,32 @@ async def acknowledge_alert(
     ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
-    """Acknowledge an open alert."""
-    alert = db.query(Alert).filter(Alert.id == alert_id).first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
-
-    if alert.status != AlertStatusEnum.OPEN:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Alert is {alert.status}, only open alerts can be acknowledged",
-        )
-
-    old_status = alert.status
-    alert.status = AlertStatusEnum.ACKNOWLEDGED
-
-    if request.notes:
-        if alert.notes:
-            alert.notes += f"\n---\n{request.notes}"
-        else:
-            alert.notes = request.notes
-
-    actor_id = get_authenticated_user_id(ctx)
-    client_ip = get_client_ip(ctx.request) if ctx.request else None
-
-    _create_timeline_event(
-        db=db,
-        alert_id=alert_id,
-        event_type=TimelineEventType.ACKNOWLEDGED,
-        actor_id=actor_id,
-        actor_type="user",
-        old_value=old_status,
-        new_value=AlertStatusEnum.ACKNOWLEDGED,
-        comment=request.notes,
-        ip_address=client_ip,
-    )
-
-    db.commit()
-    db.refresh(alert)
+    """Acknowledge an open alert (open -> acknowledged, SOC only)."""
+    alert = alert_governance.acknowledge(db, ctx, alert_id, request.notes)
     return AlertItem.model_validate(_alert_to_dict(alert))
 
 
 @router.post("/alerts/{alert_id}/resolve")
 async def resolve_alert(
     alert_id: UUID,
-    request: AlertResolveRequest,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
-    db: OrmSession = Depends(get_detection_db),
-) -> AlertItem:
-    """Resolve or mark an alert as false positive."""
-    alert = db.query(Alert).filter(Alert.id == alert_id).first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+) -> None:
+    """DISABLED (M16, D04): there is no direct closure path.
 
-    if request.resolution == "false_positive":
-        new_status = AlertStatusEnum.FALSE_POSITIVE
-    else:
-        new_status = AlertStatusEnum.RESOLVED
-
-    valid_from = [AlertStatusEnum.OPEN, AlertStatusEnum.ACKNOWLEDGED]
-    if alert.status not in valid_from:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cannot resolve alert from status: {alert.status}",
-        )
-
-    old_status = alert.status
-    alert.status = new_status
-    alert.resolution = request.resolution
-
-    # resolved_by_id references soc_analysts.id — only fill if the user is a SocAnalyst
-    analyst = db.query(SocAnalyst).filter(
-        SocAnalyst.user_id == get_authenticated_user_id(ctx)
-    ).first()
-    if analyst:
-        alert.resolved_by_id = analyst.id
-
-    alert.resolved_at = utc_now()
-
-    if request.notes:
-        if alert.notes:
-            alert.notes += f"\n---\nResolution: {request.notes}"
-        else:
-            alert.notes = f"Resolution: {request.notes}"
-
-    actor_id = get_authenticated_user_id(ctx)
-    client_ip = get_client_ip(ctx.request) if ctx.request else None
-
-    _create_timeline_event(
-        db=db,
-        alert_id=alert_id,
-        event_type=TimelineEventType.STATUS_CHANGED,
-        actor_id=actor_id,
-        actor_type="user",
-        old_value=old_status,
-        new_value=new_status,
-        comment=request.notes,
-        ip_address=client_ip,
-    )
-
-    _create_timeline_event(
-        db=db,
-        alert_id=alert_id,
-        event_type=(
-            TimelineEventType.FALSE_POSITIVE
-            if new_status == AlertStatusEnum.FALSE_POSITIVE
-            else TimelineEventType.RESOLVED
+    A new alert closure requires a submitted investigation
+    (``POST /alerts/{id}/submit-review``) and an independent Manager
+    approval (``POST /alerts/{id}/approve``).  This route answers an explicit
+    410 Gone - it never closes an unreviewed alert.
+    """
+    raise HTTPException(
+        status_code=410,
+        detail=(
+            "Direct alert resolution is disabled (M16). Submit an investigation "
+            "for Manager review: POST /api/v1/alerts/{id}/submit-review, then the "
+            "Manager decides with POST /api/v1/alerts/{id}/approve or "
+            "/request-reinvestigation."
         ),
-        actor_id=actor_id,
-        actor_type="user",
-        old_value=None,
-        new_value=request.resolution,
-        comment=request.notes,
-        ip_address=client_ip,
     )
-
-    db.commit()
-    db.refresh(alert)
-    return AlertItem.model_validate(_alert_to_dict(alert))
 
 
 @router.post("/alerts/{alert_id}/assign")
@@ -666,56 +727,105 @@ async def assign_alert(
     ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
-    """Assign an alert to a SOC analyst."""
-    alert = db.query(Alert).filter(Alert.id == alert_id).first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
-
-    # Validate assigned_to_id references an existing active SocAnalyst
-    try:
-        assigned_uuid = UUID(request.assigned_to_id)
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="assigned_to_id must be a valid UUID",
-        )
-
-    analyst = db.query(SocAnalyst).filter(
-        SocAnalyst.id == assigned_uuid,
-        SocAnalyst.is_active == True,  # noqa: E712
-    ).first()
-    if not analyst:
-        raise HTTPException(
-            status_code=400,
-            detail="assigned_to_id must reference an existing active SOC analyst",
-        )
-
-    old_assignee = alert.assigned_to_id
-    # Store as string UUID to match SQLite UUID column (TEXT mode)
-    alert.assigned_to_id = assigned_uuid
-
-    event_type = (
-        TimelineEventType.ASSIGNED if old_assignee is None
-        else TimelineEventType.STATUS_CHANGED
+    """Assign an alert to an eligible active SOC analyst (SOC only)."""
+    alert = alert_governance.assign(
+        db, ctx, alert_id, request.assigned_to_id, request.notes
     )
-    actor_id = get_authenticated_user_id(ctx)
-    client_ip = get_client_ip(ctx.request) if ctx.request else None
-
-    _create_timeline_event(
-        db=db,
-        alert_id=alert_id,
-        event_type=event_type,
-        actor_id=actor_id,
-        actor_type="user",
-        old_value=old_assignee,
-        new_value=request.assigned_to_id,
-        comment=request.notes,
-        ip_address=client_ip,
-    )
-
-    db.commit()
-    db.refresh(alert)
     return AlertItem.model_validate(_alert_to_dict(alert))
+
+
+# =============================================================================
+# M16 investigation governance
+# =============================================================================
+
+@router.post("/alerts/{alert_id}/start-investigation")
+async def start_investigation(
+    alert_id: UUID,
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
+    db: OrmSession = Depends(get_detection_db),
+) -> AlertItem:
+    """acknowledged|reopened -> in_progress, by the ASSIGNED SOC analyst."""
+    alert = alert_governance.start_investigation(db, ctx, alert_id)
+    return AlertItem.model_validate(_alert_to_dict(alert))
+
+
+@router.post("/alerts/{alert_id}/submit-review", response_model=InvestigationItem)
+async def submit_review(
+    alert_id: UUID,
+    request: InvestigationSubmitRequest,
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
+    db: OrmSession = Depends(get_detection_db),
+) -> InvestigationItem:
+    """in_progress -> pending_review: create ONE immutable investigation."""
+    investigation = alert_governance.submit_investigation(
+        db,
+        ctx,
+        alert_id,
+        summary=request.summary,
+        reasoning=request.reasoning,
+        proposed_conclusion=request.proposed_conclusion,
+        no_action_rationale=request.no_action_rationale,
+    )
+    return InvestigationItem.model_validate(_investigation_to_dict(investigation))
+
+
+@router.post("/alerts/{alert_id}/approve", response_model=ReviewItem)
+async def approve_investigation(
+    alert_id: UUID,
+    request: InvestigationReviewRequest,
+    ctx: AuthContext = Depends(require_roles("SECURITY_MANAGER")),
+    db: OrmSession = Depends(get_detection_db),
+) -> ReviewItem:
+    """pending_review -> resolved | false_positive, independent Manager only."""
+    review = alert_governance.approve(
+        db,
+        ctx,
+        alert_id,
+        _parse_uuid(request.investigation_id, "investigation_id"),
+        comment=request.comment,
+        residual_risk_accepted=request.residual_risk_accepted,
+    )
+    return ReviewItem.model_validate(_review_to_dict(review))
+
+
+@router.post("/alerts/{alert_id}/request-reinvestigation", response_model=ReviewItem)
+async def request_reinvestigation(
+    alert_id: UUID,
+    request: ReinvestigationRequest,
+    ctx: AuthContext = Depends(require_roles("SECURITY_MANAGER")),
+    db: OrmSession = Depends(get_detection_db),
+) -> ReviewItem:
+    """pending_review -> reopened, with a mandatory reason (Manager only)."""
+    review = alert_governance.request_reinvestigation(
+        db,
+        ctx,
+        alert_id,
+        _parse_uuid(request.investigation_id, "investigation_id"),
+        reason=request.reason,
+    )
+    return ReviewItem.model_validate(_review_to_dict(review))
+
+
+@router.get("/alerts/{alert_id}/investigations", response_model=List[InvestigationItem])
+async def get_investigations(
+    alert_id: UUID,
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    db: OrmSession = Depends(get_detection_db),
+) -> List[InvestigationItem]:
+    """Every investigation round of the alert, oldest first."""
+    rows = alert_governance.list_investigations(db, alert_id)
+    return [InvestigationItem.model_validate(_investigation_to_dict(r)) for r in rows]
+
+
+@router.get("/alerts/{alert_id}/reviews", response_model=List[ReviewItem])
+async def get_reviews(
+    alert_id: UUID,
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    db: OrmSession = Depends(get_detection_db),
+) -> List[ReviewItem]:
+    """Every Manager review of the alert, oldest first."""
+    rows = alert_governance.list_reviews(db, alert_id)
+    return [ReviewItem.model_validate(_review_to_dict(r)) for r in rows]
 
 
 @router.post("/alerts/{alert_id}/actions")
@@ -729,154 +839,230 @@ async def request_security_action(
 
     Detection does NOT mutate Core state directly.  The enforced state
     (``users.detection_mfa_once``, ``users.status``, revoked ``sessions``)
-    lives in ``sentinel_core``, a different bounded context with its own
-    schema.  Detection asks Core to apply the action through the canonical
-    internal boundary:
+    lives in ``sentinel_core``, a different bounded context.  Detection asks
+    Core through ``POST /api/v1/internal/actions``; Core owns the
+    enforcement rules, the audit trail and the idempotency bookkeeping.
 
-        POST /api/v1/internal/actions
+    **Operation identity (M16).**  The idempotency key is derived from an
+    explicit ``operation_id`` (client supplied, or minted here for a fresh
+    request), NOT from ``alert:{id}:{action}``.  So a retry of the same
+    logical operation reuses the key, while a genuinely new operation after a
+    completed one gets a new key and is not suppressed.  Reusing an
+    ``operation_id`` with different action parameters is rejected (409).
 
-    (see ``docs/assignments/CONTRACT_CORE_DETECTION.md`` section C).  Core
-    owns the enforcement rules, the audit trail and the idempotency
-    bookkeeping; Detection owns the alert and its timeline.
+    **Typed outcomes.**  ``applied`` (Core confirmed), ``refused`` (Core
+    business refusal, e.g. the D11 last-admin guard: 409), ``failed`` (a
+    definitive failure: 502) and ``unknown`` (the outcome could not be
+    established - a transport error or timeout: 504).  A timeout never proves
+    that Core did not apply the action.
 
-    The idempotency key is derived from the alert and the action, so
-    retrying the same request - or a redelivery after a timeout - is a
-    no-op on the Core side instead of a second revocation.
+    **No Detection row lock is held across the Core HTTP call.**
     """
+    # --- read the alert (NO lock across the Core call) --------------------
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
+
+    if alert.status not in ALERT_STATUSES:
+        raise HTTPException(status_code=409, detail="Alert is in an unsupported state")
 
     login_attempt = (
         db.query(LoginAttempt)
         .filter(LoginAttempt.id == alert.login_attempt_id)
         .first()
     )
-
     if not login_attempt or not login_attempt.user_id:
-        raise HTTPException(
-            status_code=400,
-            detail="No user associated with this alert",
-        )
+        raise HTTPException(status_code=400, detail="No user associated with this alert")
 
     action = request.action
-
-    # The Core boundary validates the action enum itself; an unsupported
-    # value is rejected before anything is sent.
     if action not in (
         SecurityAction.REQUIRE_MFA,
         SecurityAction.REVOKE_SESSIONS,
         SecurityAction.LOCK_USER,
         SecurityAction.FORCE_LOGOUT,
     ):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported action: {action.value}",
+        raise HTTPException(status_code=400, detail=f"Unsupported action: {action.value}")
+
+    actor_id = get_authenticated_user_id(ctx)
+    client_ip = get_client_ip(ctx.request) if ctx.request else None
+    operation_id = request.operation_id or f"op-{uuid4()}"
+
+    # --- operation identity: no conflicting reuse, no silent duplicate ----
+    previous = (
+        db.query(AlertTimeline)
+        .filter(
+            AlertTimeline.alert_id == alert_id,
+            AlertTimeline.operation_id == operation_id,
+            AlertTimeline.event_type.in_((
+                TimelineEventType.ACTION_ATTEMPTED,
+                TimelineEventType.ACTION_APPLIED,
+                TimelineEventType.ACTION_REFUSED,
+                TimelineEventType.ACTION_UNKNOWN,
+            )),
         )
+        .order_by(AlertTimeline.created_at.desc())
+        .first()
+    )
+    if previous is not None:
+        if previous.new_value != action.value:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"operation_id {operation_id!r} was already used for "
+                    f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
+                ),
+            )
+        if previous.event_type == TimelineEventType.ACTION_APPLIED:
+            # A completed operation: replaying it is a no-op, not a new action.
+            return AlertActionResponse(
+                status="already_applied",
+                action=action.value,
+                details={"operation_id": operation_id, "deduplicated": True},
+                enforcement="applied",
+                operation_id=operation_id,
+            )
+        if previous.event_type == TimelineEventType.ACTION_REFUSED:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"operation_id {operation_id!r} was already refused by Core. "
+                    "Start a new operation to try again."
+                ),
+            )
+        # APPLIED is handled above; ATTEMPTED / UNKNOWN fall through and retry
+        # with the SAME identity, which is exactly what an uncertain outcome
+        # requires.
+
+    _create_timeline_event(
+        db=db,
+        alert_id=alert_id,
+        event_type=TimelineEventType.ACTION_ATTEMPTED,
+        actor_id=actor_id,
+        actor_type="user",
+        new_value=action.value,
+        comment=f"Requested {action.value}. Reason: {request.reason}",
+        ip_address=client_ip,
+        operation_id=operation_id,
+    )
+    db.commit()
 
     outcome = await internal_client.enforce_action_in_core_detailed(
         action.value,
         login_attempt.user_id,
         request.reason,
-        idempotency_key=f"alert:{alert_id}:{action.value}",
+        idempotency_key=f"alert:{alert_id}:action:{operation_id}",
         alert_id=alert_id,
-        # The Detection-owned timestamp of the risky attempt.  Core records
-        # it in its audit trail next to the enforcement time.
         detected_at=login_attempt.timestamp,
     )
 
-    actor_id = get_authenticated_user_id(ctx)
-    client_ip = get_client_ip(ctx.request) if ctx.request else None
-
-    if not outcome.enforced:
-        # Core did not enforce the action (unreachable, rejected, or the
-        # internal secret is not configured).  Report the failure honestly
-        # instead of claiming the action was applied, and record the failed
-        # attempt in the timeline so the SOC can see that the action was
-        # requested but did not take effect.
-        #
-        # M14 Final Gate (FG-02, D11): a Core REFUSAL is a different
-        # outcome from an unknown failure.  Core understood the request and
-        # rejected it on business grounds (the Last Active Admin guard), so
-        # the analyst must be told the request was REFUSED — not that
-        # something went wrong, and never that it was applied.
-        #
-        # The refusal keeps its own reason, its own status code and its own
-        # timeline wording.  It is never silently discarded, and it never
-        # substitutes another protective action.
-        if outcome.refused:
-            _create_timeline_event(
-                db=db,
-                alert_id=alert_id,
-                event_type=TimelineEventType.NOTE_ADDED,
-                actor_id=actor_id,
-                actor_type="user",
-                new_value=action.value,
-                comment=(
-                    f"Security action {action.value} was REFUSED by Core "
-                    f"({outcome.refusal_reason}). The action was NOT applied. "
-                    f"Reason: {request.reason}"
-                ),
-                ip_address=client_ip,
-            )
-            db.commit()
-            raise HTTPException(
-                status_code=outcome.status_code or 409,
-                detail=outcome.refusal_detail
-                or (
-                    f"Core refused the {action.value} action "
-                    f"({outcome.refusal_reason}). The protective action was "
-                    f"NOT applied."
-                ),
-                headers={
-                    REFUSAL_REASON_HEADER: outcome.refusal_reason,
-                },
-            )
-
+    if outcome.enforced:
+        core_response = outcome.response or {}
+        details = dict(core_response.get("details") or {})
+        details["reason"] = request.reason
+        details["alert_id"] = str(alert_id)
+        details["operation_id"] = operation_id
         _create_timeline_event(
             db=db,
             alert_id=alert_id,
-            event_type=TimelineEventType.NOTE_ADDED,
+            event_type=TimelineEventType.ACTION_APPLIED,
+            actor_id=actor_id,
+            actor_type="user",
+            new_value=action.value,
+            comment=f"Protective action applied: {action.value}. Reason: {request.reason}",
+            ip_address=client_ip,
+            operation_id=operation_id,
+        )
+        db.commit()
+        return AlertActionResponse(
+            status=core_response.get("status", "applied"),
+            action=action.value,
+            details=details,
+            enforcement="applied",
+            operation_id=operation_id,
+        )
+
+    if outcome.refused:
+        # D11: a definitive Core refusal - never applied, never substituted.
+        _create_timeline_event(
+            db=db,
+            alert_id=alert_id,
+            event_type=TimelineEventType.ACTION_REFUSED,
             actor_id=actor_id,
             actor_type="user",
             new_value=action.value,
             comment=(
-                f"Security action {action.value} was NOT enforced by Core "
-                f"({outcome.error or 'unknown error'}). Reason: {request.reason}"
+                f"Protective action {action.value} was REFUSED by Core "
+                f"({outcome.refusal_reason}). The action was NOT applied. "
+                f"Reason: {request.reason}"
             ),
             ip_address=client_ip,
+            operation_id=operation_id,
         )
         db.commit()
         raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Core did not apply the {action.value} action. "
-                "The protective action was NOT enforced."
+            status_code=outcome.status_code or 409,
+            detail=outcome.refusal_detail or (
+                f"Core refused the {action.value} action ({outcome.refusal_reason}). "
+                "The protective action was NOT applied."
             ),
+            headers={REFUSAL_REASON_HEADER: outcome.refusal_reason},
         )
 
-    core_response = outcome.response or {}
-    details = dict(core_response.get("details") or {})
-    details["reason"] = request.reason
-    details["alert_id"] = str(alert_id)
+    if outcome.unknown:
+        # The call may have reached Core and been applied.  Record it as
+        # UNKNOWN - not applied, not definitively not applied - and keep the
+        # operation identity so a retry stays the SAME logical operation.
+        _create_timeline_event(
+            db=db,
+            alert_id=alert_id,
+            event_type=TimelineEventType.ACTION_UNKNOWN,
+            actor_id=actor_id,
+            actor_type="user",
+            new_value=action.value,
+            comment=(
+                f"Protective action {action.value} has an UNKNOWN outcome "
+                f"({outcome.error}). It may or may not have been applied by Core. "
+                f"Retry with operation_id={operation_id!r} to converge. "
+                f"Reason: {request.reason}"
+            ),
+            ip_address=client_ip,
+            operation_id=operation_id,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"The outcome of the {action.value} action is unknown: Core did not "
+                f"answer in time. It may have been applied. Retry with the same "
+                f"operation_id ({operation_id!r})."
+            ),
+            headers={"X-Sentinel-Operation-Id": operation_id},
+        )
 
+    # Definitive failure: Core answered with an error, or the secret is missing.
     _create_timeline_event(
         db=db,
         alert_id=alert_id,
-        event_type=TimelineEventType.NOTE_ADDED,
+        event_type=TimelineEventType.ACTION_UNKNOWN
+        if outcome.status_code is None else TimelineEventType.ACTION_REFUSED,
         actor_id=actor_id,
         actor_type="user",
         new_value=action.value,
-        comment=f"Security action applied: {action.value}. Reason: {request.reason}",
+        comment=(
+            f"Protective action {action.value} was NOT enforced by Core "
+            f"({outcome.error or 'unknown error'}). Reason: {request.reason}"
+        ),
         ip_address=client_ip,
+        operation_id=operation_id,
     )
-
     db.commit()
-
-    return AlertActionResponse(
-        status=core_response.get("status", "applied"),
-        action=action.value,
-        details=details,
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"Core did not apply the {action.value} action. "
+            "The protective action was NOT enforced."
+        ),
+        headers={"X-Sentinel-Operation-Id": operation_id},
     )
 
 
