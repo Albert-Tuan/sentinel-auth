@@ -24,7 +24,9 @@ Error semantics (preserved from the previous in-module implementation)
 * A missing/unconfigured internal secret -> the action is NOT enforced and
   the failure is logged.
 * A transport error (Core unreachable) -> the action is NOT enforced and
-  the failure is logged.
+  the failure is logged.  M16 distinguishes a request that was never
+  delivered (definitive failure) from one that may have been committed but
+  whose answer was lost (unknown outcome).
 * A rejected action (HTTP >= 400) -> the action is NOT enforced and the
   rejection is logged.
 * A successful call -> the action IS enforced.

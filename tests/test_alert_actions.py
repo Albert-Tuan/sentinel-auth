@@ -330,3 +330,134 @@ def test_action_payload_uses_the_documented_contract(
     assert body["idempotency_key"] == f"alert:{alert_id}:action:{operation_id}"
     # The Detection-owned observation time travels with the action.
     assert body["detected_at"]
+
+
+# =============================================================================
+# M16 enforcement outcome semantics (F-M16-02)
+# =============================================================================
+
+def _timeline_events(db, alert_id):
+    from app.models import AlertTimeline
+    db.expire_all()
+    return [
+        row.event_type
+        for row in db.query(AlertTimeline)
+        .filter(AlertTimeline.alert_id == _norm_uuid(alert_id))
+        .order_by(AlertTimeline.created_at)
+        .all()
+    ]
+
+
+def _stub_outcome(monkeypatch, outcome):
+    from app import internal_client
+
+    async def _fake(*args, **kwargs):
+        return outcome
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _fake)
+
+
+def test_never_delivered_request_is_recorded_as_failed(
+    client, db, user, monkeypatch
+):
+    """A connect error proves Core never received the action.
+
+    That is a DEFINITIVE failure, so the timeline must say ``action_failed``
+    - not ``action_unknown``, which would claim the outcome is unknown when
+    it is in fact known to be "not applied".
+    """
+    from app.internal_client import ActionOutcome
+
+    _stub_outcome(
+        monkeypatch,
+        ActionOutcome(error="core_unreachable:ConnectError", uncertain=False),
+    )
+    alert, alert_id = _make_alert(db, user.id)
+
+    r = _act(client, alert_id, "LOCK_USER", user, db)
+
+    assert r.status_code == 502, r.text
+    events = _timeline_events(db, alert_id)
+    assert "action_attempted" in events
+    assert "action_failed" in events
+    assert "action_unknown" not in events
+    assert "action_applied" not in events
+
+
+def test_lost_answer_is_recorded_as_unknown_not_failed(
+    client, db, user, monkeypatch
+):
+    """A read timeout proves nothing: Core may have committed the action.
+
+    It must be ``action_unknown`` - never ``action_failed``, which would
+    claim a definitive failure the evidence does not support - and the
+    operation id must come back so a retry is the SAME operation.
+    """
+    from app.internal_client import ActionOutcome
+
+    _stub_outcome(
+        monkeypatch,
+        ActionOutcome(error="core_unreachable:ReadTimeout", uncertain=True),
+    )
+    alert, alert_id = _make_alert(db, user.id)
+
+    r = _act(client, alert_id, "LOCK_USER", user, db)
+
+    assert r.status_code == 504, r.text
+    events = _timeline_events(db, alert_id)
+    assert "action_unknown" in events
+    assert "action_failed" not in events
+    assert "action_applied" not in events
+    assert r.headers["X-Sentinel-Operation-Id"]
+
+
+def test_a_core_error_response_is_recorded_as_failed(
+    client, db, user, monkeypatch
+):
+    """Core answered with a non-refusal error: the action was not applied."""
+    from app.internal_client import ActionOutcome
+
+    _stub_outcome(
+        monkeypatch,
+        ActionOutcome(error="core_http_500", status_code=500),
+    )
+    alert, alert_id = _make_alert(db, user.id)
+
+    r = _act(client, alert_id, "LOCK_USER", user, db)
+
+    assert r.status_code == 502, r.text
+    events = _timeline_events(db, alert_id)
+    assert "action_failed" in events
+    assert "action_refused" not in events
+    assert "action_unknown" not in events
+
+
+def test_a_definitive_refusal_keeps_the_stable_reason(
+    client, db, user, monkeypatch
+):
+    """A D11 refusal is neither failed nor applied, and keeps its reason."""
+    from app.internal_client import ActionOutcome
+
+    _stub_outcome(
+        monkeypatch,
+        ActionOutcome(
+            error="core_refused_LAST_ACTIVE_ADMIN",
+            status_code=409,
+            refusal_reason="LAST_ACTIVE_ADMIN",
+            refusal_detail="The last active admin cannot be locked.",
+        ),
+    )
+    alert, alert_id = _make_alert(db, user.id)
+    before = db.query(User).filter(User.id == user.id).one().status
+
+    r = _act(client, alert_id, "LOCK_USER", user, db)
+
+    assert r.status_code == 409, r.text
+    assert r.headers["X-Sentinel-Refusal-Reason"] == "LAST_ACTIVE_ADMIN"
+    events = _timeline_events(db, alert_id)
+    assert "action_refused" in events
+    assert "action_applied" not in events
+    assert "action_failed" not in events
+    # No substitute action, no account change.
+    db.expire_all()
+    assert db.query(User).filter(User.id == user.id).one().status == before

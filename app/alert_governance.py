@@ -28,6 +28,7 @@ evidence in ONE Detection transaction.  The unique constraints
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -41,9 +42,12 @@ from app.models import (
     AlertReview,
     AlertTimeline,
     LoginAttempt,
+    RiskAssessment,
     SocAnalyst,
 )
 from app.time_utils import utc_now
+
+logger = logging.getLogger(__name__)
 
 #: The seven M16 lifecycle states.
 ALERT_STATUSES = (
@@ -80,6 +84,7 @@ EV_REINVESTIGATION_REQUESTED = "reinvestigation_requested"
 EV_ACTION_ATTEMPTED = "action_attempted"
 EV_ACTION_APPLIED = "action_applied"
 EV_ACTION_REFUSED = "action_refused"
+EV_ACTION_FAILED = "action_failed"
 EV_ACTION_UNKNOWN = "action_unknown"
 
 
@@ -89,6 +94,11 @@ EV_ACTION_UNKNOWN = "action_unknown"
 
 def _as_str(value: Any) -> Optional[str]:
     return None if value is None else str(value)
+
+
+def _num(value: Any) -> Optional[float]:
+    """A Decimal / int / float as a plain JSON number (None stays None)."""
+    return None if value is None else float(value)
 
 
 def is_manager(ctx: AuthContext) -> bool:
@@ -196,6 +206,129 @@ def _clean(value: Optional[str]) -> str:
 
 
 # =============================================================================
+# Transaction errors (M15 principles applied to the M16 governance writes)
+# =============================================================================
+
+#: serialization failure / deadlock: PostgreSQL aborted the transaction, a
+#: retry is the controlled remedy.
+_CONFLICT_SQLSTATES = frozenset({"40001", "40P01"})
+#: unique / exclusion violation: a real conflict only for a constraint THIS
+#: operation expects.
+_CONSTRAINT_SQLSTATES = frozenset({"23505", "23P01"})
+
+
+def _sqlstate(exc: BaseException) -> Optional[str]:
+    orig = getattr(exc, "orig", None)
+    for candidate in (orig, getattr(orig, "orig", None) if orig is not None else None):
+        if candidate is None:
+            continue
+        state = getattr(candidate, "pgcode", None) or getattr(candidate, "sqlstate", None)
+        if state:
+            return str(state)
+        args = getattr(candidate, "args", None)
+        if args and isinstance(args[0], str) and len(args[0]) >= 5 and args[0][:5].isalnum():
+            return args[0][:5]
+    return None
+
+
+def _violated_constraint(exc: BaseException) -> Optional[str]:
+    orig = getattr(exc, "orig", None)
+    for candidate in (orig, getattr(orig, "orig", None) if orig is not None else None):
+        if candidate is None:
+            continue
+        diag = getattr(candidate, "diag", None)
+        name = getattr(diag, "constraint_name", None) if diag is not None else None
+        if name:
+            return str(name)
+    return None
+
+
+def _is_expected_conflict(
+    exc: BaseException, expected_constraints: Optional[Any] = None,
+) -> bool:
+    state = _sqlstate(exc)
+    if state in _CONFLICT_SQLSTATES:
+        return True
+    if state in _CONSTRAINT_SQLSTATES:
+        constraint = _violated_constraint(exc)
+        return bool(constraint and constraint in set(expected_constraints or ()))
+    return False
+
+
+def _transaction_error(
+    db: OrmSession,
+    exc: BaseException,
+    *,
+    operation: str,
+    message: str,
+    problem: str,
+    expected_constraints: Optional[Any] = None,
+) -> HTTPException:
+    """Classify a failed FLUSH/COMMIT and return the safe HTTP error.
+
+    An expected conflict (serialization failure, deadlock, or a unique /
+    exclusion violation of a constraint this operation expects) is a 409.
+    Anything else is a 5xx whose message never claims the durable state is
+    unchanged - after an uncertain COMMIT that cannot be known.
+    """
+    try:
+        db.rollback()
+    except Exception as rollback_exc:  # noqa: BLE001 - must not mask the cause
+        logger.error("governance rollback failed: error=%s: %s",
+                     type(rollback_exc).__name__, rollback_exc)
+    if _is_expected_conflict(exc, expected_constraints):
+        logger.warning("%s conflict: sqlstate=%s error=%s",
+                       operation, _sqlstate(exc), type(exc).__name__)
+        return HTTPException(
+            status_code=409,
+            detail={"message": message, "problems": [problem]},
+        )
+    logger.error("%s failed: sqlstate=%s error=%s: %s",
+                 operation, _sqlstate(exc), type(exc).__name__, exc)
+    return HTTPException(
+        status_code=500,
+        detail={
+            "message": "The operation could not be completed",
+            "problems": ["an unexpected error occurred; the operation did not succeed"],
+        },
+    )
+
+
+def _flush(
+    db: OrmSession,
+    *,
+    operation: str,
+    message: str,
+    problem: str,
+    expected_constraints: Optional[Any] = None,
+) -> None:
+    try:
+        db.flush()
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _transaction_error(
+            db, exc, operation=f"{operation} (flush)", message=message,
+            problem=problem, expected_constraints=expected_constraints,
+        ) from exc
+
+
+def _commit(
+    db: OrmSession,
+    *,
+    operation: str,
+    message: str,
+    problem: str,
+    expected_constraints: Optional[Any] = None,
+) -> None:
+    try:
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - classified below
+        raise _transaction_error(
+            db, exc, operation=operation, message=message,
+            problem=problem, expected_constraints=expected_constraints,
+        ) from exc
+
+
+# =============================================================================
 # SOC operations
 # =============================================================================
 
@@ -211,7 +344,11 @@ def acknowledge(db: OrmSession, ctx: AuthContext, alert_id: UUID, notes: Optiona
         actor_id=actor_account_id(ctx),
         old_value="open", new_value="acknowledged", comment=notes,
     )
-    db.commit()
+    _commit(
+        db, operation="alert acknowledge",
+        message="The alert could not be acknowledged",
+        problem="a concurrent change to the alert won",
+    )
     db.refresh(alert)
     return alert
 
@@ -222,6 +359,7 @@ def assign(
     alert_id: UUID,
     assigned_to_id: str,
     notes: Optional[str],
+    expected_assigned_to_id: Optional[str] = None,
 ) -> Alert:
     """Assign / reassign an alert to an eligible active SOC analyst.
 
@@ -230,8 +368,25 @@ def assign(
     reopened - and refused (409) once a submission is pending review or the
     alert is terminal.  A submitted investigation keeps its own authorship, so
     reassignment never rewrites it.
+
+    M16 (F-M16-05B): ``expected_assigned_to_id`` is the optimistic-concurrency
+    token.  When the caller supplies it and the alert's assignment has since
+    changed, the request is a 409 - a blind overwrite would silently steal the
+    alert from the analyst who just took it.  The check runs on the LOCKED row,
+    so two concurrent assignments cannot both pass it.
     """
     alert = lock_alert(db, alert_id)
+    if expected_assigned_to_id is not None:
+        current = _as_str(alert.assigned_to_id)
+        expected = expected_assigned_to_id or None
+        if current != expected:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The assignment changed since you read the alert "
+                    f"(expected {expected!r}, now {current!r}). Re-read and retry."
+                ),
+            )
     if alert.status in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="A closed alert cannot be reassigned")
     if alert.status == "pending_review":
@@ -265,7 +420,11 @@ def assign(
         new_value=str(assigned_uuid),
         comment=notes,
     )
-    db.commit()
+    _commit(
+        db, operation="alert assignment",
+        message="The assignment could not be saved",
+        problem="a concurrent change to the alert won",
+    )
     db.refresh(alert)
     return alert
 
@@ -293,7 +452,11 @@ def start_investigation(db: OrmSession, ctx: AuthContext, alert_id: UUID) -> Ale
         old_value=old, new_value="in_progress",
         investigation_id=_as_str(alert.current_investigation_id),
     )
-    db.commit()
+    _commit(
+        db, operation="investigation start",
+        message="The investigation could not be started",
+        problem="a concurrent change to the alert won",
+    )
     db.refresh(alert)
     return alert
 
@@ -302,10 +465,20 @@ def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
     """The Detection evidence available NOW, captured at submission time.
 
     It is a snapshot so later changes to the mutable risk assessment cannot
-    rewrite what the analyst saw (M17 explainability is out of scope).
+    rewrite what the analyst saw (M17 explainability is out of scope).  It
+    pins the alert/subject identity, the login event, the risk-assessment
+    values and the policy reference, so the Manager can compare this exact
+    snapshot with the later live evidence.
     """
     attempt = (
         db.query(LoginAttempt).filter(LoginAttempt.id == alert.login_attempt_id).first()
+    )
+    assessment = (
+        db.query(RiskAssessment)
+        .filter(RiskAssessment.login_attempt_id == alert.login_attempt_id)
+        .first()
+        if attempt is not None
+        else None
     )
     snapshot: Dict[str, Any] = {
         "alert_id": str(alert.id),
@@ -314,6 +487,14 @@ def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
         "detection_reason": alert.detection_reason,
         "detection_scores": alert.detection_scores,
         "login_attempt_id": str(alert.login_attempt_id),
+        # The policy that scored the attempt, as recorded on the alert.
+        "policy_id": _as_str(alert.policy_id),
+        "subject_user_id": _as_str(attempt.user_id) if attempt is not None else None,
+        "subject_username": attempt.username_attempted if attempt is not None else None,
+        "investigation_round": int(alert.investigation_round or 0),
+        # Always present so a reader has a stable shape; None when the attempt
+        # has no risk assessment.
+        "risk_assessment": None,
     }
     if attempt is not None:
         snapshot["login_attempt"] = {
@@ -326,6 +507,25 @@ def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
             "risk_level": attempt.risk_level,
             "detection_decision": attempt.detection_decision,
         }
+    if assessment is not None:
+        # The immutable values the decision was based on.  Numeric columns
+        # are stored as Decimal, so they are serialised as plain numbers.
+        snapshot["risk_assessment"] = {
+            "assessment_id": str(assessment.id),
+            "policy_id": _as_str(assessment.policy_id),
+            "rule_score": _num(assessment.rule_score),
+            "ml_score": _num(assessment.ml_score),
+            "combined_score": _num(assessment.combined_score),
+            "ml_status": assessment.ml_status,
+            "ml_model_version": assessment.ml_model_version,
+            "rule_hits": assessment.rule_hits,
+            "ml_reason_codes": assessment.ml_reason_codes,
+            "risk_level": assessment.risk_level,
+            "decision": assessment.decision,
+            "assessed_at": (
+                assessment.created_at.isoformat() if assessment.created_at else None
+            ),
+        }
     return snapshot
 
 
@@ -335,9 +535,10 @@ def _enforcement_events(db: OrmSession, alert: Alert) -> List[Dict[str, Any]]:
         db.query(AlertTimeline)
         .filter(
             AlertTimeline.alert_id == alert.id,
-            AlertTimeline.event_type.in_(
-                (EV_ACTION_ATTEMPTED, EV_ACTION_APPLIED, EV_ACTION_REFUSED, EV_ACTION_UNKNOWN)
-            ),
+            AlertTimeline.event_type.in_((
+                EV_ACTION_ATTEMPTED, EV_ACTION_APPLIED, EV_ACTION_REFUSED,
+                EV_ACTION_FAILED, EV_ACTION_UNKNOWN,
+            )),
         )
         .order_by(AlertTimeline.created_at)
         .all()
@@ -350,6 +551,7 @@ def _enforcement_events(db: OrmSession, alert: Alert) -> List[Dict[str, Any]]:
             "outcome": {
                 EV_ACTION_APPLIED: "applied",
                 EV_ACTION_REFUSED: "refused",
+                EV_ACTION_FAILED: "failed",
                 EV_ACTION_UNKNOWN: "unknown",
                 EV_ACTION_ATTEMPTED: "attempted",
             }[e.event_type],
@@ -427,7 +629,12 @@ def submit_investigation(
         submitted_at=utc_now(),
     )
     db.add(investigation)
-    db.flush()
+    _flush(
+        db, operation="investigation submission",
+        message="This investigation round has already been submitted",
+        problem="a concurrent submission won",
+        expected_constraints=["uq_alert_investigations_round"],
+    )
 
     alert.investigation_round = round_number
     alert.current_investigation_id = investigation.id
@@ -440,7 +647,12 @@ def submit_investigation(
         comment=summary,
         investigation_id=str(investigation.id),
     )
-    db.commit()
+    _commit(
+        db, operation="investigation submission",
+        message="This investigation round has already been submitted",
+        problem="a concurrent submission won",
+        expected_constraints=["uq_alert_investigations_round"],
+    )
     db.refresh(investigation)
     return investigation
 
@@ -524,7 +736,12 @@ def approve(
         reviewed_at=now,
     )
     db.add(review)
-    db.flush()
+    _flush(
+        db, operation="investigation approval",
+        message="This investigation has already been reviewed",
+        problem="a concurrent review won",
+        expected_constraints=["uq_alert_reviews_investigation"],
+    )
 
     old_status = alert.status
     alert.status = target_status
@@ -554,7 +771,12 @@ def approve(
         investigation_id=str(investigation.id),
         review_id=str(review.id),
     )
-    db.commit()
+    _commit(
+        db, operation="investigation approval",
+        message="This investigation has already been reviewed",
+        problem="a concurrent review won",
+        expected_constraints=["uq_alert_reviews_investigation"],
+    )
     db.refresh(review)
     return review
 
@@ -588,7 +810,12 @@ def request_reinvestigation(
         reviewed_at=utc_now(),
     )
     db.add(review)
-    db.flush()
+    _flush(
+        db, operation="reinvestigation request",
+        message="This investigation has already been reviewed",
+        problem="a concurrent review won",
+        expected_constraints=["uq_alert_reviews_investigation"],
+    )
 
     old_status = alert.status
     alert.status = "reopened"
@@ -604,7 +831,12 @@ def request_reinvestigation(
         investigation_id=str(investigation.id),
         review_id=str(review.id),
     )
-    db.commit()
+    _commit(
+        db, operation="reinvestigation request",
+        message="This investigation has already been reviewed",
+        problem="a concurrent review won",
+        expected_constraints=["uq_alert_reviews_investigation"],
+    )
     db.refresh(review)
     return review
 

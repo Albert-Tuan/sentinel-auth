@@ -388,7 +388,13 @@ CREATE TABLE IF NOT EXISTS alerts (
     notes              TEXT,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (investigation_round >= 0)
+    CHECK (investigation_round >= 0),
+    -- M16 closure consistency: governed closure = Manager AND timestamp;
+    -- legacy closure = neither (see migration 003).
+    CONSTRAINT chk_alerts_closure_pair
+        CHECK ((closed_by_manager_id IS NULL) = (closed_at IS NULL)),
+    CONSTRAINT chk_alerts_closure_terminal
+        CHECK (closed_at IS NULL OR status IN ('resolved', 'false_positive'))
 );
 
 CREATE TRIGGER trg_alerts_updated_at
@@ -421,7 +427,8 @@ CREATE TABLE IF NOT EXISTS alert_timeline (
                         -- M16 investigation governance (server-owned)
                         'investigation_started', 'investigation_submitted',
                         'investigation_approved', 'reinvestigation_requested',
-                        'action_attempted', 'action_applied', 'action_refused', 'action_unknown'
+                        'action_attempted', 'action_applied', 'action_refused',
+                        'action_failed', 'action_unknown'
                     )),
     actor_id        UUID,  -- Reference to users.id in core-db
     actor_type      TEXT NOT NULL CHECK (actor_type IN ('user', 'system')),
@@ -442,6 +449,16 @@ CREATE INDEX idx_alert_timeline_created ON alert_timeline(created_at);
 CREATE INDEX idx_alert_timeline_actor ON alert_timeline(actor_id);
 CREATE INDEX idx_alert_timeline_event_type ON alert_timeline(event_type);
 CREATE INDEX idx_alert_timeline_investigation ON alert_timeline(investigation_id);
+
+-- M16 operation identity (F-M16-01): ONE protective-operation registration per
+-- (alert, operation_id).  The ATTEMPTED event is the registration and is
+-- inserted first, so a concurrent duplicate delivery loses this unique insert
+-- instead of enforcing the action twice.  Partial: only the registration event
+-- is constrained, so the later applied/refused/failed/unknown evidence for the
+-- same operation is still recorded.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_timeline_operation
+    ON alert_timeline(alert_id, operation_id)
+    WHERE operation_id IS NOT NULL AND event_type = 'action_attempted';
 
 -- =============================================================================
 -- ALERT INVESTIGATIONS (M16 - immutable SOC submissions)

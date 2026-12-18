@@ -291,3 +291,118 @@ def test_the_documented_rollback_restores_the_legacy_shape(engine_factory, datab
         assert column == 1
     finally:
         owned_postgres.drop_owned_database(rollback_db)
+
+
+# ---------------------------------------------------------------------------
+# INV-16/17 - the schema invariants actually reject inconsistent state
+# ---------------------------------------------------------------------------
+
+def _attempt(conn) -> str:
+    attempt = str(uuid.uuid4())
+    conn.execute(text(
+        "INSERT INTO login_attempts (id, event_id, username_attempted, outcome, timestamp)"
+        " VALUES (:id, :ev, 'invariants', 'success', NOW())"
+    ), {"id": attempt, "ev": str(uuid.uuid4())})
+    return attempt
+
+
+def _investigation(conn, alert_id: str, round_number: int = 1) -> str:
+    inv = str(uuid.uuid4())
+    soc = str(uuid.uuid4())
+    conn.execute(text(
+        "INSERT INTO alert_investigations (id, alert_id, round_number, summary,"
+        " reasoning, proposed_conclusion, soc_analyst_id, assigned_soc_id,"
+        " submitted_by_user_id, subject_user_id)"
+        " VALUES (:id, :a, :r, 's', 'r', 'confirmed_attack',"
+        " (SELECT id FROM soc_analysts LIMIT 1), :soc, :soc, :subject)"
+    ), {"id": inv, "a": alert_id, "r": round_number, "soc": soc, "subject": str(uuid.uuid4())})
+    return inv
+
+
+@pytest.mark.parametrize(
+    "status, closed, closed_at",
+    [
+        # closed columns are both-or-neither
+        ("resolved", True, None),
+        ("resolved", False, "2026-12-01 00:00:00+00"),
+        # a closure timestamp only exists for a terminal status
+        ("in_progress", False, "2026-12-01 00:00:00+00"),
+    ],
+)
+def test_the_closure_consistency_checks_reject_bad_rows(fresh, status, closed, closed_at):
+    from sqlalchemy.exc import IntegrityError
+
+    # closed_by_manager_id is a CORE users.id carried as a plain value: the
+    # Detection schema has no ``users`` table (different bounded context).
+    manager = str(uuid.uuid4())
+    with fresh.begin() as conn:
+        attempt = _attempt(conn)
+    with pytest.raises(IntegrityError):
+        with fresh.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO alerts (login_attempt_id, status, closed_by_manager_id,"
+                " closed_at) VALUES (:a, :s, :m, :t)"
+            ), {
+                "a": attempt, "s": status,
+                "m": manager if closed else None,
+                "t": closed_at,
+            })
+
+
+def test_the_round_and_review_backstops_are_unique(fresh):
+    from sqlalchemy.exc import IntegrityError
+
+    with fresh.begin() as conn:
+        attempt = _attempt(conn)
+        alert = conn.execute(text(
+            "INSERT INTO alerts (login_attempt_id, status) VALUES (:a, 'pending_review')"
+            " RETURNING id"
+        ), {"a": attempt}).scalar_one()
+    with fresh.begin() as conn:
+        inv = _investigation(conn, str(alert))
+    # A second investigation for the SAME (alert, round) is the concurrent
+    # duplicate backstop - and a second review for the same investigation.
+    with pytest.raises(IntegrityError):
+        with fresh.begin() as conn:
+            _investigation(conn, str(alert), round_number=1)
+    with fresh.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO alert_reviews (investigation_id, alert_id, decision,"
+            " approved_conclusion, reviewed_by_user_id)"
+            " VALUES (:i, :a, 'approved', 'confirmed_attack', :m)"
+        ), {"i": inv, "a": alert, "m": str(uuid.uuid4())})
+    with pytest.raises(IntegrityError):
+        with fresh.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO alert_reviews (investigation_id, alert_id, decision,"
+                " approved_conclusion, reviewed_by_user_id)"
+                " VALUES (:i, :a, 'approved', 'false_positive', :m)"
+            ), {"i": inv, "a": alert, "m": str(uuid.uuid4())})
+
+
+def test_a_review_must_carry_the_conclusion_its_decision_implies(fresh):
+    from sqlalchemy.exc import IntegrityError
+
+    with fresh.begin() as conn:
+        attempt = _attempt(conn)
+        alert = conn.execute(text(
+            "INSERT INTO alerts (login_attempt_id, status) VALUES (:a, 'pending_review')"
+            " RETURNING id"
+        ), {"a": attempt}).scalar_one()
+        inv = _investigation(conn, str(alert))
+    # Approved without an approved conclusion, and a reinvestigation decision
+    # without a reason, are both rejected by the CHECK constraints.
+    for values in (
+        {"decision": "approved", "approved_conclusion": None, "comment": "x"},
+        {"decision": "request_reinvestigation", "approved_conclusion": None,
+         "comment": None},
+    ):
+        with pytest.raises(IntegrityError):
+            with fresh.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO alert_reviews (investigation_id, alert_id, decision,"
+                    " approved_conclusion, review_comment, reviewed_by_user_id)"
+                    " VALUES (:i, :a, :d, :c, :r, :m)"
+                ), {"i": inv, "a": alert, "d": values["decision"],
+                    "c": values["approved_conclusion"], "r": values["comment"],
+                    "m": str(uuid.uuid4())})

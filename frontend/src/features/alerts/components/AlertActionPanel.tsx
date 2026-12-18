@@ -110,12 +110,15 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   /**
    * The identity of the CURRENT logical operation.
    *
-   * Minted once per new operation and kept after an `unknown` outcome so the
-   * retry is the SAME operation (the backend then converges instead of
-   * enforcing twice). It is cleared only when the operation reaches a
-   * definitive end (`applied`, `refused`, `failed`).
+   * Minted by the CLIENT before the first request, and kept after an
+   * `unknown` outcome (or a transport failure with no answer) so the retry
+   * is the SAME operation: the backend then converges instead of enforcing
+   * twice. It is bound to the action it was minted for - choosing a
+   * different action is a genuinely new operation - and released only when
+   * the operation reaches a definitive end (`applied`, `refused`, `failed`).
    */
-  const [operationId, setOperationId] = useState<string | null>(null)
+  const [operation, setOperation] = useState<{ id: string; action: SecurityActionValue } | null>(null)
+  const operationId = operation?.id ?? null
   const [lastOutcome, setLastOutcome] = useState<AlertActionResponse | null>(null)
 
   const [assignOpen, setAssignOpen] = useState(false)
@@ -163,22 +166,31 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   })
 
   const actionMutation = useMutation({
-    mutationFn: () =>
-      runAlertAction(alert.id, {
+    mutationFn: () => {
+      // The identity is created BEFORE the first request and reused by every
+      // retry, so a retry can never become a second operation.
+      const id =
+        operation && operation.action === action
+          ? operation.id
+          : typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? crypto.randomUUID()
+            : `op-${Date.now()}-${Math.random().toString(16).slice(2)}`
+      if (!operation || operation.action !== action) {
+        setOperation({ id, action })
+      }
+      return runAlertAction(alert.id, {
         action,
         reason: actionReason.trim(),
-        // Reuse the current operation id on a retry; mint one otherwise.
-        operation_id: operationId ?? undefined,
-      }),
+        operation_id: id,
+      })
+    },
     onSuccess: async (response) => {
       setActionOpen(false)
       setActionReason('')
       setLastOutcome(response)
       // A definitive end releases the identity; a non-applied outcome keeps
       // it so the next attempt is a retry of the SAME operation.
-      if (response.enforcement === 'applied') setOperationId(null)
-      else if (response.operation_id) setOperationId(response.operation_id)
-      await invalidateAlerts()
+      if (response.enforcement === 'applied') setOperation(null)
     },
     /**
      * The dialog closes on a FAILURE too.
@@ -204,12 +216,20 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
      */
     onError: async (error) => {
       setActionOpen(false)
-      // An `unknown` outcome (504) carries the operation id in a header: the
-      // retry must reuse it, so the operation is not enforced twice.
+      // Only an UNCERTAIN outcome keeps the identity. A definitive end
+      // (refusal, failure) releases it, because retrying those is a new
+      // operation. An `unknown` outcome (504) or a transport failure with no
+      // answer keeps it: the request may have been committed, so the retry
+      // must be the SAME operation and cannot enforce twice.
       const apiError = toApiError(error)
-      const headerOperationId = apiError.operationId
-      if (headerOperationId) setOperationId(headerOperationId)
-      else setOperationId(null)
+      if (apiError.operationId) {
+        setOperation({ id: apiError.operationId, action })
+      } else if (apiError.kind === 'network' || apiError.kind === 'cancelled') {
+        // No answer reached us at all: the identity minted for this attempt
+        // is retained unchanged, never discarded.
+      } else {
+        setOperation(null)
+      }
       setLastOutcome(null)
       await invalidateAlerts()
     },
@@ -563,7 +583,7 @@ function ActionFailureNotice({
       )}
       {notApplied && (
         <p className="mt-2 text-text-muted">
-          Detection Engine không hoàn tất được hành động bên trong Core.
+          Core không áp dụng hành động này (lỗi kết nối hoặc lỗi phía Core).
           Hành động <strong>chưa</strong> được áp dụng — hãy kiểm tra lại
           trạng thái phiên và tài khoản của người dùng trước khi thử lại.
         </p>

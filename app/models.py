@@ -939,6 +939,18 @@ class Alert(Base):
             name="chk_alerts_status",
         ),
         CheckConstraint("risk_level IN ('low', 'medium', 'high', 'critical')", name="chk_alerts_risk_level"),
+        # M16 closure consistency: a governed closure always carries BOTH the
+        # Manager who approved it and its timestamp; a legacy closure carries
+        # NEITHER (no reviewer is fabricated for it).  Half a closure is never
+        # a valid state.
+        CheckConstraint(
+            "(closed_by_manager_id IS NULL) = (closed_at IS NULL)",
+            name="chk_alerts_closure_pair",
+        ),
+        CheckConstraint(
+            "closed_at IS NULL OR status IN ('resolved', 'false_positive')",
+            name="chk_alerts_closure_terminal",
+        ),
         Index("idx_alerts_login_attempt", "login_attempt_id"),
         Index("idx_alerts_status", "status"),
         Index("idx_alerts_risk_level", "risk_level"),
@@ -1005,7 +1017,8 @@ class AlertTimeline(Base):
             " 'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive',"
             " 'investigation_started', 'investigation_submitted',"
             " 'investigation_approved', 'reinvestigation_requested',"
-            " 'action_attempted', 'action_applied', 'action_refused', 'action_unknown')",
+            " 'action_attempted', 'action_applied', 'action_refused', 'action_failed',"
+            " 'action_unknown')",
             name="chk_alert_timeline_event_type",
         ),
         CheckConstraint("actor_type IN ('user', 'system')", name="chk_alert_timeline_actor_type"),

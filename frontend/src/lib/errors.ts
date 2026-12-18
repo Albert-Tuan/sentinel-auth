@@ -149,6 +149,24 @@ export interface StructuredDetail {
 }
 
 /**
+ * Pull the operation id out of an error body, when the body carries one.
+ *
+ * The 502 / 504 answers of the protective-action endpoint name the logical
+ * operation in their `detail` text (`... operation_id ('op-...')`).  A
+ * header is preferred, but it is not always the only place the id appears,
+ * and the client must never lose an identity it needs AFTER the response
+ * was already lost.  Only a plain string detail is read, and the quoted id
+ * must look like an operation id, so a free-form message cannot inject one.
+ */
+export function operationIdFromBody(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail !== 'string') return undefined
+  const match = detail.match(/operation_id \('([A-Za-z0-9._:-]+)'\)/)
+  return match ? match[1] : undefined
+}
+
+/**
  * Extract the structured detail, when the body carries one.
  *
  * Returns `undefined` for a body without a structured detail, so the
@@ -314,7 +332,9 @@ export function toApiError(error: unknown): ApiError {
       const rawOperation =
         headers['x-sentinel-operation-id'] ?? headers['X-Sentinel-Operation-Id']
       const operationId =
-        typeof rawOperation === 'string' && rawOperation ? rawOperation : undefined
+        typeof rawOperation === 'string' && rawOperation
+          ? rawOperation
+          : operationIdFromBody(candidate.response.data)
       const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,

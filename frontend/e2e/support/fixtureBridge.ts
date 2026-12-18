@@ -189,6 +189,33 @@ export async function deleteAlert(key: string): Promise<void> {
 }
 
 /**
+ * Point a suite-owned alert's login attempt at a real Core user.
+ *
+ * The D11 scenario needs the alert's SUBJECT to be the deployment's only
+ * ``SECURITY_ADMIN``, so the protective action really targets the
+ * protected account.
+ */
+export async function pointAlertSubjectAt(
+  loginAttemptId: string,
+  userId: string,
+  key = 'e2e-12-d11',
+): Promise<void> {
+  const result = await runHelper([
+    'set-alert-subject',
+    '--key',
+    key,
+    '--user-id',
+    userId,
+    '--username',
+    'demo_admin',
+  ])
+  if (!result.updated) {
+    throw new Error(`could not point the alert attempt at ${userId}`)
+  }
+  void loginAttemptId
+}
+
+/**
  * Arm (or clear) the ONE-TIME MFA gate of an account.
  *
  * `REQUIRE_MFA` sets `users.detection_mfa_once`, and the flag is cleared

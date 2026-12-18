@@ -42,6 +42,7 @@ from app.models import (
     AlertReview,
     AlertTimeline,
     LoginAttempt,
+    RiskAssessment,
     Role,
     SocAnalyst,
     User,
@@ -319,15 +320,21 @@ class TestInv04Validation:
         assert resp.status_code == 422
 
     def test_the_client_cannot_set_server_owned_fields(self, client, db, in_progress, analyst):
-        """round_number / submitted_by / status are ignored, never trusted."""
+        """round_number / submitted_by / status are REJECTED, never trusted."""
         resp = _submit(
             client, db, in_progress, analyst,
             round_number=99, submitted_by_user_id=str(uuid.uuid4()), status="resolved",
         )
-        assert resp.status_code == 200, resp.json()
-        body = resp.json()
-        assert body["round_number"] == 1
-        assert body["submitted_by_user_id"] == str(analyst.id)
+        assert resp.status_code == 422, resp.json()
+        detail = str(resp.json())
+        assert "round_number" in detail
+        # Nothing was written: no investigation, no transition.
+        db.expire_all()
+        from app.models import AlertInvestigation
+        assert db.query(AlertInvestigation).filter(
+            AlertInvestigation.alert_id == in_progress.id
+        ).count() == 0
+        assert db.query(Alert).get(in_progress.id).status == "in_progress"
 
 
 # =============================================================================
@@ -340,13 +347,43 @@ class TestInv05Immutability:
         db.expire_all()
         row = db.query(AlertInvestigation).filter(AlertInvestigation.id == uuid.UUID(str(inv_id))).first()
         snapshot = dict(row.evidence_snapshot)
+        # The snapshot pins the identity, the login event, the policy and the
+        # risk-assessment values the analyst saw (F-M16-03).
+        assert snapshot["alert_id"] == str(alert.id)
+        assert snapshot["login_attempt_id"] == str(alert.login_attempt_id)
+        assert snapshot["subject_username"] == "m16_subject"
+        assert snapshot["login_attempt"]["outcome"] == "success"
+        assert "policy_id" in snapshot
+        assert "risk_assessment" in snapshot  # present even when the attempt has none
         # Mutating the underlying Detection evidence must not rewrite it.
         attempt = db.query(LoginAttempt).filter(LoginAttempt.id == alert.login_attempt_id).first()
         attempt.outcome = "failure"
+        db.add(RiskAssessment(
+            login_attempt_id=attempt.id, rule_score=0.9, combined_score=0.9,
+            risk_level="critical", decision="block",
+        ))
         db.commit()
         db.expire_all()
         row = db.query(AlertInvestigation).filter(AlertInvestigation.id == uuid.UUID(str(inv_id))).first()
         assert row.evidence_snapshot == snapshot
+        assert row.evidence_snapshot["login_attempt"]["outcome"] == "success"
+        assert row.evidence_snapshot["risk_assessment"] is None
+
+    def test_the_snapshot_captures_the_risk_assessment_values(self, client, db, alert, analyst):
+        assessment = RiskAssessment(
+            login_attempt_id=alert.login_attempt_id, rule_score=0.42, ml_score=0.31,
+            combined_score=0.73, ml_status="success", risk_level="critical",
+            decision="block", rule_hits=[{"rule_name": "new_device", "triggered": True}],
+        )
+        db.add(assessment)
+        db.commit()
+        inv_id = _prepare_pending(client, db, alert, analyst)
+        db.expire_all()
+        row = db.query(AlertInvestigation).filter(AlertInvestigation.id == uuid.UUID(str(inv_id))).first()
+        captured = row.evidence_snapshot["risk_assessment"]
+        assert captured["combined_score"] == pytest.approx(0.73)
+        assert captured["decision"] == "block"
+        assert captured["rule_hits"] == [{"rule_name": "new_device", "triggered": True}]
 
     def test_later_enforcement_does_not_rewrite_the_submission(self, client, db, alert, analyst):
         inv_id = _prepare_pending(client, db, alert, analyst)
@@ -370,6 +407,114 @@ class TestInv05Immutability:
             {"assigned_to_id": str(target.id)},
         )
         assert resp.status_code == 409
+
+
+class TestInv05SnapshotCompleteness:
+    """F-M16-03: the submitted snapshot is the EXACT evidence the Manager
+    reviews - every mandated element, captured before it can change."""
+
+    def _submitted(self, client, db, alert, analyst):
+        inv_id = _prepare_pending(client, db, alert, analyst)
+        db.expire_all()
+        return db.query(AlertInvestigation).filter(
+            AlertInvestigation.id == uuid.UUID(str(inv_id))
+        ).first()
+
+    def test_the_snapshot_pins_the_alert_and_subject_identity(
+        self, client, db, alert, analyst
+    ):
+        row = self._submitted(client, db, alert, analyst)
+        snapshot = row.evidence_snapshot
+        assert snapshot["alert_id"] == str(alert.id)
+        assert snapshot["login_attempt_id"] == str(alert.login_attempt_id)
+        assert snapshot["subject_username"] == "m16_subject"
+        assert snapshot["login_attempt"]["user_id"] == str(row.subject_user_id)
+        assert row.subject_user_id is not None
+        assert row.subject_username == "m16_subject"
+
+    def test_the_snapshot_captures_the_login_event(self, client, db, alert, analyst):
+        row = self._submitted(client, db, alert, analyst)
+        login = row.evidence_snapshot["login_attempt"]
+        attempt = db.query(LoginAttempt).filter(
+            LoginAttempt.id == alert.login_attempt_id
+        ).first()
+        assert login["event_id"] == str(attempt.event_id)
+        assert login["outcome"] == attempt.outcome
+        assert login["timestamp"] == attempt.timestamp.isoformat()
+
+    def test_the_snapshot_captures_the_policy_reference(self, client, db, alert, analyst):
+        row = self._submitted(client, db, alert, analyst)
+        snapshot = row.evidence_snapshot
+        # Both the alert's policy and (when an assessment exists) the
+        # assessment's policy are pinned.
+        assert "policy_id" in snapshot
+        assert snapshot["policy_id"] == (str(alert.policy_id) if alert.policy_id else None)
+
+    def test_the_snapshot_captures_the_analyst_reasoning_and_conclusion(
+        self, client, db, alert, analyst
+    ):
+        row = self._submitted(client, db, alert, analyst)
+        assert row.summary == "Suspicious login"
+        assert row.reasoning == "Critical risk score from an unknown IP"
+        assert row.proposed_conclusion == "confirmed_attack"
+
+    def test_the_no_action_rationale_is_part_of_the_record(
+        self, client, db, alert, analyst
+    ):
+        row = self._submitted(client, db, alert, analyst)
+        assert row.no_action_rationale == "No live session existed"
+        assert row.actions_taken == []
+
+    def test_a_submission_without_actions_needs_a_rationale(self, client, db, alert, analyst):
+        _assigned(db, alert, analyst)
+        assert _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/start-investigation", analyst, db
+        ).status_code == 200
+        resp = _submit(client, db, alert, analyst, no_action_rationale=None)
+        assert resp.status_code == 422
+        db.expire_all()
+        assert db.query(AlertInvestigation).filter(
+            AlertInvestigation.alert_id == alert.id
+        ).count() == 0
+
+    def test_the_snapshot_records_the_protective_action_operation_and_outcome(
+        self, client, db, alert, analyst, core_receiver
+    ):
+        _assigned(db, alert, analyst)
+        assert _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/start-investigation", analyst, db
+        ).status_code == 200
+        action = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions", analyst, db,
+            {"action": "REVOKE_SESSIONS", "reason": "containment"},
+        )
+        assert action.status_code == 200, action.json()
+        operation_id = action.json()["operation_id"]
+        resp = _submit(client, db, alert, analyst)
+        assert resp.status_code == 200, resp.json()
+
+        db.expire_all()
+        row = db.query(AlertInvestigation).filter(
+            AlertInvestigation.id == uuid.UUID(resp.json()["id"])
+        ).first()
+        recorded = [a for a in row.actions_taken if a["operation_id"] == operation_id]
+        # The operation id AND the ACTUAL recorded outcome are captured.
+        assert recorded, row.actions_taken
+        assert {a["outcome"] for a in recorded} >= {"applied"}
+        assert recorded[-1]["action"] == "REVOKE_SESSIONS"
+
+    def test_the_read_endpoint_returns_the_exact_snapshot(self, client, db, alert, analyst):
+        row = self._submitted(client, db, alert, analyst)
+        resp = _call(
+            client, "GET", f"/api/v1/alerts/{alert.id}/investigations", analyst, db
+        )
+        assert resp.status_code == 200
+        item = resp.json()[0]
+        assert item["evidence_snapshot"] == row.evidence_snapshot
+        assert item["actions_taken"] == row.actions_taken
+        assert item["proposed_conclusion"] == row.proposed_conclusion
+        assert item["no_action_rationale"] == row.no_action_rationale
+
 
 
 # =============================================================================
@@ -791,24 +936,129 @@ class TestInv19OperationIdentity:
         )
         assert conflict.status_code == 409
 
+    def test_an_unknown_outcome_retried_with_the_same_id_converges(
+        self, client, db, alert, analyst, core_receiver, monkeypatch
+    ):
+        """An UNCERTAIN outcome keeps the identity and a retry applies it once.
+
+        The first delivery times out (ReadTimeout -> ``unknown``): the
+        operation id is returned in the header so the client can retry with
+        the SAME identity instead of minting a second logical operation.
+        The retry must not be suppressed as a duplicate, must reach Core
+        exactly once more, and must converge to ``applied``.
+        """
+        from app import internal_client
+
+        real = internal_client.enforce_action_in_core_detailed
+        calls = {"n": 0}
+
+        async def _first_times_out_then_real(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return internal_client.ActionOutcome(
+                    error="core_unreachable:ReadTimeout", uncertain=True
+                )
+            return await real(*a, **k)
+
+        monkeypatch.setattr(
+            internal_client, "enforce_action_in_core_detailed",
+            _first_times_out_then_real,
+        )
+
+        first = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            analyst, db, {"action": "REVOKE_SESSIONS", "reason": "x"},
+        )
+        assert first.status_code == 504
+        op = first.headers.get("X-Sentinel-Operation-Id")
+        assert op
+        assert "unknown" in first.json()["detail"].lower()
+
+        retry = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            analyst, db, {"action": "REVOKE_SESSIONS", "reason": "x", "operation_id": op},
+        )
+        assert retry.status_code == 200, retry.json()
+        assert retry.json()["enforcement"] == "applied"
+        assert retry.json()["operation_id"] == op
+        assert calls["n"] == 2
+        # Exactly one successful enforcement reached Core for this operation.
+        core_receiver.assert_only_actions(expected_count=1)
+
+        db.expire_all()
+        events = (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == alert.id,
+                AlertTimeline.operation_id == op,
+            )
+            .all()
+        )
+        assert sum(e.event_type == "action_applied" for e in events) == 1
+        assert not any(e.event_type == "action_failed" for e in events)
+
 
 class TestInv20D11Propagation:
     def test_last_active_admin_refusal_is_a_409_with_the_stable_reason(
-        self, client, db, alert, analyst, core_receiver, manager
+        self, client, db, analyst, core_receiver
     ):
-        # The manager account is the only privileged admin -> locking it is refused.
+        """D11 on the TRUE last active admin, not on an ordinary user.
+
+        The alert subject is the deployment's ONLY active
+        ``SECURITY_ADMIN``, so a ``LOCK_USER`` against it must be refused by
+        Core with exactly 409, the stable reason and no enforcement
+        evidence.  The previous version of this test locked a plain
+        ``USER`` and accepted either outcome, which could never prove D11.
+        """
+        admin = _make_user(db, "m16_last_admin", ("USER", "SECURITY_ADMIN"))
+        attempt = LoginAttempt(
+            event_id=uuid.uuid4(),
+            user_id=admin.id,
+            username_attempted=admin.username,
+            outcome="success",
+            timestamp=datetime.now(timezone.utc),
+        )
+        db.add(attempt)
+        db.flush()
+        admin_alert = Alert(login_attempt_id=attempt.id, status="open", risk_level="critical")
+        db.add(admin_alert)
+        db.commit()
+        db.refresh(admin_alert)
+
         resp = _call(
-            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            client, "POST", f"/api/v1/alerts/{admin_alert.id}/actions",
             analyst, db, {"action": "LOCK_USER", "reason": "containment"},
         )
-        # The alert subject is a plain USER, so the lock succeeds here; the
-        # D11 refusal is proved against the admin in the PostgreSQL matrix.
-        assert resp.status_code in (200, 409)
-        if resp.status_code == 409:
-            assert resp.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+
+        # Exact status and exact machine-readable reason.
+        assert resp.status_code == 409, resp.json()
+        assert resp.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+        assert resp.json()["detail"] == (
+            "Cannot remove or lock the last active SECURITY_ADMIN"
+        )
+
+        # Typed refusal evidence: an action_refused event carrying the
+        # operation id, and no action_applied event.
         db.expire_all()
-        events = db.query(AlertTimeline).filter(AlertTimeline.alert_id == alert.id).all()
-        assert not any(e.event_type == "action_applied" for e in events) or resp.status_code == 200
+        events = (
+            db.query(AlertTimeline)
+            .filter(AlertTimeline.alert_id == admin_alert.id)
+            .all()
+        )
+        refused = [e for e in events if e.event_type == "action_refused"]
+        assert len(refused) == 1
+        assert refused[0].operation_id
+        assert not any(e.event_type == "action_applied" for e in events)
+
+        # Nothing was enforced in Core: the admin is still active.
+        db.refresh(admin)
+        assert admin.status == "active"
+        assert admin.locked_at is None
+
+        # Exactly ONE action reached Core - the requested LOCK_USER - and no
+        # substitute action was attempted after the refusal.
+        core_receiver.assert_only_actions(expected_count=1)
+        assert core_receiver.last()["json"]["action"] == "LOCK_USER"
 
 
 # =============================================================================

@@ -169,8 +169,14 @@ def test_two_competing_assignments_end_with_one_assignee(maker):
             alert_governance.assign(
                 db, _ctx(ids["soc_id"], "SOC_ANALYST"), ids["alert_id"], str(target), None
             )
+            return str(target)
 
-    _run_pair(lambda: _assign(targets[0]), lambda: _assign(targets[1]))
+    results = _run_pair(lambda: _assign(targets[0]), lambda: _assign(targets[1]))
+
+    # Both workers finish, and BOTH assignments succeed: the row lock only
+    # serializes them, it never rejects one.  A scenario where both failed
+    # would be a broken test, not a valid concurrency result.
+    assert sorted(r[0] for r in results.values()) == ["ok", "ok"], results
 
     with maker() as db:
         alert = db.query(Alert).filter(Alert.id == ids["alert_id"]).first()
@@ -178,9 +184,10 @@ def test_two_competing_assignments_end_with_one_assignee(maker):
         assigned_events = [
             e for e in alert.timeline if e.event_type in ("assigned", "status_changed")
         ]
-        # Exactly two assignment events were recorded (one per request), and
-        # the final assignee is the last one - no lost update.
+        # Exactly two committed assignment events, one per worker, and the
+        # final assignee is the last committed one - no lost update.
         assert len(assigned_events) == 2
+        assert {str(e.new_value) for e in assigned_events} == {str(t) for t in targets}
         assert str(assigned_events[-1].new_value) == str(alert.assigned_to_id)
 
 
@@ -225,6 +232,10 @@ def test_reassignment_versus_submission_never_creates_invalid_ownership(maker):
 
     results = _run_pair(_reassign, _submit_now)
 
+    # Both workers finish.  Neither "both failed" nor "both succeeded" is a
+    # possible outcome of this pair, so the assertion pins the exact set.
+    assert sorted(r[0] for r in results.values()) == ["err", "ok"], results
+
     with maker() as db:
         alert = db.query(Alert).filter(Alert.id == ids["alert_id"]).first()
         investigations = (
@@ -236,13 +247,63 @@ def test_reassignment_versus_submission_never_creates_invalid_ownership(maker):
             # The submission won the lock: the reassignment was refused (frozen)
             # or happened before it, and the submission is attributed to the
             # submitter - never to a different assignee.
+            assert results["b"][0] == "ok"
+            assert results["a"][0] == "err"
             assert len(investigations) == 1
             assert str(investigations[0].submitted_by_user_id) == str(ids["soc_id"])
-            assert results["b"][0] == "ok"
+            # The alert is frozen at the submitted assignee.
+            assert str(alert.assigned_to_id) == str(ids["profile_id"])
+            # The refused reassignment left no assignment event behind.
+            assert not [
+                e for e in alert.timeline
+                if e.event_type in ("assigned", "status_changed")
+            ]
         else:
-            # The reassignment won: the former assignee could no longer submit.
+            # The reassignment won: the former assignee could no longer submit,
+            # and no investigation exists.
+            assert results["a"][0] == "ok"
             assert results["b"][0] == "err"
             assert investigations == []
+            assert str(alert.assigned_to_id) == str(ids["profile2_id"])
+
+
+def test_submission_versus_reassignment_in_the_other_order_is_still_consistent(maker):
+    """The same pair, with the submission started first.
+
+    The lock order decides the winner, but the INVARIANT does not depend on
+    it: either exactly one attributed investigation exists and the alert is
+    frozen, or no investigation exists and the reassignment stands.
+    """
+    ids = _seed(maker)
+    _start(maker, ids)
+
+    def _submit_now():
+        _submit(maker, ids)
+
+    def _reassign():
+        with maker() as db:
+            alert_governance.assign(
+                db, _ctx(ids["soc_id"], "SOC_ANALYST"), ids["alert_id"],
+                str(ids["profile2_id"]), None,
+            )
+
+    results = _run_pair(_submit_now, _reassign)
+    assert sorted(r[0] for r in results.values()) == ["err", "ok"], results
+
+    with maker() as db:
+        alert = db.query(Alert).filter(Alert.id == ids["alert_id"]).first()
+        investigations = (
+            db.query(AlertInvestigation)
+            .filter(AlertInvestigation.alert_id == ids["alert_id"])
+            .all()
+        )
+        if alert.status == "pending_review":
+            assert len(investigations) == 1
+            assert str(investigations[0].submitted_by_user_id) == str(ids["soc_id"])
+            assert str(alert.assigned_to_id) == str(ids["profile_id"])
+        else:
+            assert investigations == []
+            assert str(alert.assigned_to_id) == str(ids["profile2_id"])
 
 
 # =============================================================================
@@ -323,6 +384,10 @@ def test_two_concurrent_manager_approvals_create_one_review(maker):
     )
     outcomes = sorted(r[0] for r in results.values())
     assert outcomes == ["err", "ok"], results
+    loser = [r[1] for r in results.values() if r[0] == "err"][0]
+    # The loser is refused as a CONFLICT (409), never a 500: the unique
+    # constraint is the expected backstop of a duplicate review.
+    assert getattr(loser, "status_code", None) == 409, repr(loser)
     with maker() as db:
         assert db.query(AlertReview).filter(AlertReview.investigation_id == inv_id).count() == 1
 
@@ -444,3 +509,360 @@ def test_history_is_immutable_across_rounds(maker):
         assert str(rows[1].id) == str(second)
         review = db.query(AlertReview).filter(AlertReview.investigation_id == first).one()
         assert review.decision == "request_reinvestigation"
+
+
+# =============================================================================
+# Operation identity under real PostgreSQL (F-M16-01, INV-19)
+# =============================================================================
+
+def _register(maker, alert_id, operation_id, action="LOCK_USER"):
+    """Insert the ATTEMPTED registration exactly like the action route does."""
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=alert_id, event_type="action_attempted",
+            actor_type="system", new_value=action, operation_id=operation_id,
+        ))
+        db.commit()
+
+
+def _count_attempted(maker, alert_id, operation_id):
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        return (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == alert_id,
+                AlertTimeline.operation_id == operation_id,
+                AlertTimeline.event_type == "action_attempted",
+            )
+            .count()
+        )
+
+
+def test_a_duplicate_operation_delivery_registers_exactly_once(maker):
+    from sqlalchemy.exc import IntegrityError
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+
+    # The second delivery of the SAME operation loses the unique insert.
+    with pytest.raises(IntegrityError):
+        _register(maker, ids["alert_id"], op)
+
+    assert _count_attempted(maker, ids["alert_id"], op) == 1
+
+
+def test_a_conflicting_operation_reuse_is_distinguishable(maker):
+    """A reuse for a DIFFERENT action is still one registration, but the
+    stored action proves the conflict - so the route can answer 409."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op, action="LOCK_USER")
+
+    with maker() as db:
+        row = (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == ids["alert_id"],
+                AlertTimeline.operation_id == op,
+            )
+            .one()
+        )
+        assert row.new_value == "LOCK_USER"
+
+
+def test_outcome_evidence_for_one_operation_is_not_blocked(maker):
+    """The partial index constrains ONLY the registration: the applied /
+    unknown evidence for the same operation is still recorded."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_unknown",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_applied",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.commit()
+
+    with maker() as db:
+        events = [
+            e.event_type for e in db.query(AlertTimeline)
+            .filter(AlertTimeline.operation_id == op).all()
+        ]
+    assert sorted(events) == ["action_applied", "action_attempted", "action_unknown"]
+
+
+def test_two_concurrent_deliveries_of_one_operation_register_once(maker):
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def _deliver():
+        from sqlalchemy.exc import IntegrityError
+
+        barrier.wait(timeout=30)
+        try:
+            _register(maker, ids["alert_id"], op)
+            outcomes.append("registered")
+        except IntegrityError:
+            outcomes.append("duplicate")
+
+    threads = [threading.Thread(target=_deliver) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert sorted(outcomes) == ["duplicate", "registered"]
+    assert _count_attempted(maker, ids["alert_id"], op) == 1
+
+
+# =============================================================================
+# Operation identity under real PostgreSQL (F-M16-01, INV-19)
+# =============================================================================
+
+def _register(maker, alert_id, operation_id, action="LOCK_USER"):
+    """Insert the ATTEMPTED registration exactly like the action route does."""
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=alert_id, event_type="action_attempted",
+            actor_type="system", new_value=action, operation_id=operation_id,
+        ))
+        db.commit()
+
+
+def _count_attempted(maker, alert_id, operation_id):
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        return (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == alert_id,
+                AlertTimeline.operation_id == operation_id,
+                AlertTimeline.event_type == "action_attempted",
+            )
+            .count()
+        )
+
+
+def test_a_duplicate_operation_delivery_registers_exactly_once(maker):
+    from sqlalchemy.exc import IntegrityError
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+
+    # The second delivery of the SAME operation loses the unique insert.
+    with pytest.raises(IntegrityError):
+        _register(maker, ids["alert_id"], op)
+
+    assert _count_attempted(maker, ids["alert_id"], op) == 1
+
+
+def test_a_conflicting_operation_reuse_is_distinguishable(maker):
+    """A reuse for a DIFFERENT action is still one registration, but the
+    stored action proves the conflict - so the route can answer 409."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op, action="LOCK_USER")
+
+    with maker() as db:
+        row = (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == ids["alert_id"],
+                AlertTimeline.operation_id == op,
+            )
+            .one()
+        )
+        assert row.new_value == "LOCK_USER"
+
+
+def test_outcome_evidence_for_one_operation_is_not_blocked(maker):
+    """The partial index constrains ONLY the registration: the applied /
+    unknown evidence for the same operation is still recorded."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_unknown",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_applied",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.commit()
+
+    with maker() as db:
+        events = [
+            e.event_type for e in db.query(AlertTimeline)
+            .filter(AlertTimeline.operation_id == op).all()
+        ]
+    assert sorted(events) == ["action_applied", "action_attempted", "action_unknown"]
+
+
+def test_two_concurrent_deliveries_of_one_operation_register_once(maker):
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def _deliver():
+        from sqlalchemy.exc import IntegrityError
+
+        barrier.wait(timeout=30)
+        try:
+            _register(maker, ids["alert_id"], op)
+            outcomes.append("registered")
+        except IntegrityError:
+            outcomes.append("duplicate")
+
+    threads = [threading.Thread(target=_deliver) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert sorted(outcomes) == ["duplicate", "registered"]
+    assert _count_attempted(maker, ids["alert_id"], op) == 1
+
+
+# =============================================================================
+# Operation identity under real PostgreSQL (F-M16-01, INV-19)
+# =============================================================================
+
+def _register(maker, alert_id, operation_id, action="LOCK_USER"):
+    """Insert the ATTEMPTED registration exactly like the action route does."""
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=alert_id, event_type="action_attempted",
+            actor_type="system", new_value=action, operation_id=operation_id,
+        ))
+        db.commit()
+
+
+def _count_attempted(maker, alert_id, operation_id):
+    from app.models import AlertTimeline
+
+    with maker() as db:
+        return (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == alert_id,
+                AlertTimeline.operation_id == operation_id,
+                AlertTimeline.event_type == "action_attempted",
+            )
+            .count()
+        )
+
+
+def test_a_duplicate_operation_delivery_registers_exactly_once(maker):
+    from sqlalchemy.exc import IntegrityError
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+
+    # The second delivery of the SAME operation loses the unique insert.
+    with pytest.raises(IntegrityError):
+        _register(maker, ids["alert_id"], op)
+
+    assert _count_attempted(maker, ids["alert_id"], op) == 1
+
+
+def test_a_conflicting_operation_reuse_is_distinguishable(maker):
+    """A reuse for a DIFFERENT action is still one registration, but the
+    stored action proves the conflict - so the route can answer 409."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op, action="LOCK_USER")
+
+    with maker() as db:
+        row = (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == ids["alert_id"],
+                AlertTimeline.operation_id == op,
+            )
+            .one()
+        )
+        assert row.new_value == "LOCK_USER"
+
+
+def test_outcome_evidence_for_one_operation_is_not_blocked(maker):
+    """The partial index constrains ONLY the registration: the applied /
+    unknown evidence for the same operation is still recorded."""
+    from app.models import AlertTimeline
+
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    _register(maker, ids["alert_id"], op)
+    with maker() as db:
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_unknown",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.add(AlertTimeline(
+            alert_id=ids["alert_id"], event_type="action_applied",
+            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        ))
+        db.commit()
+
+    with maker() as db:
+        events = [
+            e.event_type for e in db.query(AlertTimeline)
+            .filter(AlertTimeline.operation_id == op).all()
+        ]
+    assert sorted(events) == ["action_applied", "action_attempted", "action_unknown"]
+
+
+def test_two_concurrent_deliveries_of_one_operation_register_once(maker):
+    ids = _seed(maker)
+    op = f"op-{uuid.uuid4()}"
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def _deliver():
+        from sqlalchemy.exc import IntegrityError
+
+        barrier.wait(timeout=30)
+        try:
+            _register(maker, ids["alert_id"], op)
+            outcomes.append("registered")
+        except IntegrityError:
+            outcomes.append("duplicate")
+
+    threads = [threading.Thread(target=_deliver) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert sorted(outcomes) == ["duplicate", "registered"]
+    assert _count_attempted(maker, ids["alert_id"], op) == 1

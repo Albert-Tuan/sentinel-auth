@@ -1493,6 +1493,8 @@ class TestLiveAlerts:
         assert body["totals"] == {
             "created": 5, "open": 2, "acknowledged": 1, "resolved": 1,
             "false_positive": 1,
+            # M16: the seven-status lifecycle, named explicitly.
+            "in_progress": 0, "pending_review": 0, "reopened": 0,
         }
         assert body["by_status"] == {
             "open": 2, "acknowledged": 1, "in_progress": 0,

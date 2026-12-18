@@ -1115,10 +1115,15 @@ export interface ManagerTrendsResponse extends ManagerEnvelope {
 
 export interface ManagerAlertTotals {
   created: number
+  /** EXACT ``open`` count - not the backlog. */
   open: number
   acknowledged: number
   resolved: number
   false_positive: number
+  /** M16: the exact statuses the legacy four did not name. */
+  in_progress: number
+  pending_review: number
+  reopened: number
 }
 
 export interface ManagerAlertBacklog {
@@ -1126,6 +1131,8 @@ export interface ManagerAlertBacklog {
   oldest_open_age_hours?: number | null
   unassigned: number
   escalated: number
+  /** M16: every non-terminal status, not only ``open``. */
+  non_terminal_backlog: number
 }
 
 export interface ManagerAlertsResponse extends ManagerEnvelope {
@@ -1140,6 +1147,14 @@ export interface ManagerAlertsResponse extends ManagerEnvelope {
   mttr_seconds?: number | null
   acknowledged_count: number
   resolved_count: number
+  /** M16: closed by a Manager review. */
+  governed_closures: number
+  /** M16: terminal alerts closed by the legacy direct-resolve path. */
+  legacy_closures: number
+  /** M16: approved conclusions, read from the reviews - never from ``resolved``. */
+  confirmed_attack_closures: number
+  reviewed_false_positive_closures: number
+  insufficient_evidence_closures: number
 }
 
 /**

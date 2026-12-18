@@ -104,7 +104,10 @@ UtcDatetime = Annotated[
 # Canonical vocabularies (design section 3.2, reference document R2)
 # =============================================================================
 
-ALERT_STATUSES: Tuple[str, ...] = ("open", "acknowledged", "resolved", "false_positive")
+ALERT_STATUSES: Tuple[str, ...] = (
+    "open", "acknowledged", "in_progress", "pending_review", "reopened",
+    "resolved", "false_positive",
+)
 RISK_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "critical")
 LOGIN_OUTCOMES: Tuple[str, ...] = (
     "success", "failure", "mfa_required", "mfa_success",
@@ -396,6 +399,11 @@ class AlertTotals(ManagerModel):
     acknowledged: int
     resolved: int
     false_positive: int
+    # M16: the exact statuses the legacy four did not name.  ``open`` above
+    # stays the EXACT ``open`` count, never the backlog.
+    in_progress: int = 0
+    pending_review: int = 0
+    reopened: int = 0
 
 
 class AlertBacklog(ManagerModel):
@@ -403,6 +411,9 @@ class AlertBacklog(ManagerModel):
     oldest_open_age_hours: Optional[float] = None
     unassigned: int
     escalated: int
+    # M16: the total non-terminal backlog - every status that still needs
+    # work, not only ``open``.  ``open_count`` keeps its exact meaning.
+    non_terminal_backlog: int = 0
 
 
 class ManagerAlertsResponse(ManagerEnvelope):
@@ -417,6 +428,16 @@ class ManagerAlertsResponse(ManagerEnvelope):
     mttr_seconds: Optional[float] = None
     acknowledged_count: int
     resolved_count: int
+    # M16: governed closure counts.  ``governed_closures`` were closed by a
+    # Manager review; ``legacy_closures`` are terminal alerts closed by the
+    # old direct-resolve path, which carry no review.  The conclusion counts
+    # read the approved conclusion of each governed review, so a ``resolved``
+    # alert is never assumed to be a confirmed attack.
+    governed_closures: int = 0
+    legacy_closures: int = 0
+    confirmed_attack_closures: int = 0
+    reviewed_false_positive_closures: int = 0
+    insufficient_evidence_closures: int = 0
 
 
 class ManagerSocKpis(ManagerModel):
@@ -1968,6 +1989,9 @@ async def manager_alerts(
             acknowledged=_as_int(by_status.get("acknowledged")),
             resolved=_as_int(by_status.get("resolved")),
             false_positive=_as_int(by_status.get("false_positive")),
+            in_progress=_as_int(by_status.get("in_progress")),
+            pending_review=_as_int(by_status.get("pending_review")),
+            reopened=_as_int(by_status.get("reopened")),
         ),
         by_status=_zero_filled(ALERT_STATUSES, by_status),
         by_risk_level=_zero_filled(RISK_LEVELS, alerts.get("by_risk_level")),
@@ -1978,6 +2002,7 @@ async def manager_alerts(
             oldest_open_age_hours=_round_seconds(alerts.get("oldest_open_age_hours")),
             unassigned=_as_int(alerts.get("unassigned_open")),
             escalated=_as_int(alerts.get("escalated_count")),
+            non_terminal_backlog=_as_int(alerts.get("non_terminal_backlog")),
         ),
         false_positive_rate=_safe_ratio(
             false_positive_count, resolved_count + false_positive_count
@@ -1986,6 +2011,15 @@ async def manager_alerts(
         mttr_seconds=_round_seconds(alerts.get("mttr_seconds")),
         acknowledged_count=_as_int(alerts.get("acknowledged_count")),
         resolved_count=resolved_count,
+        governed_closures=_as_int(alerts.get("governed_closures")),
+        legacy_closures=_as_int(alerts.get("legacy_closures")),
+        confirmed_attack_closures=_as_int(alerts.get("confirmed_attack_closures")),
+        reviewed_false_positive_closures=_as_int(
+            alerts.get("reviewed_false_positive_closures")
+        ),
+        insufficient_evidence_closures=_as_int(
+            alerts.get("insufficient_evidence_closures")
+        ),
     )
 
 

@@ -31,7 +31,8 @@ from typing import List, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
 from app.db import get_detection_db
@@ -101,6 +102,7 @@ class TimelineEventType(str):
     ACTION_ATTEMPTED = "action_attempted"
     ACTION_APPLIED = "action_applied"
     ACTION_REFUSED = "action_refused"
+    ACTION_FAILED = "action_failed"
     ACTION_UNKNOWN = "action_unknown"
 
 
@@ -123,6 +125,7 @@ TIMELINE_EVENT_TYPES = frozenset({
     TimelineEventType.ACTION_ATTEMPTED,
     TimelineEventType.ACTION_APPLIED,
     TimelineEventType.ACTION_REFUSED,
+    TimelineEventType.ACTION_FAILED,
     TimelineEventType.ACTION_UNKNOWN,
 })
 
@@ -253,15 +256,24 @@ class TimelineEvent(BaseModel):
 
 
 class TimelineEventCreate(BaseModel):
+    # M16 (F-M16-05A): a client may not supply server-owned timeline fields -
+    # actor, timestamps, investigation/review/operation correlation.  They are
+    # rejected by name (422), never silently ignored.
+    model_config = ConfigDict(extra="forbid")
+
     event_type: str
     comment: Optional[str] = None
 
 
 class AlertAcknowledgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     notes: Optional[str] = None
 
 
 class AlertResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     resolution: str = Field(
         ...,
         description=(
@@ -273,8 +285,15 @@ class AlertResolveRequest(BaseModel):
 
 
 class AlertAssignRequest(BaseModel):
+    # M16 (F-M16-05): strict - an unknown field is a 422, never ignored.
+    model_config = ConfigDict(extra="forbid")
+
     assigned_to_id: str
     notes: Optional[str] = None
+    #: Optimistic concurrency: the assignment the client saw.  When it no
+    #: longer matches, the request is a 409 instead of an overwrite of
+    #: another analyst's assignment.
+    expected_assigned_to_id: Optional[str] = None
 
 
 class AlertActionRequest(BaseModel):
@@ -289,6 +308,9 @@ class AlertActionRequest(BaseModel):
     action: SecurityAction
     reason: str = Field(..., min_length=1)
     operation_id: Optional[str] = Field(None, min_length=8, max_length=200)
+
+    # M16 (F-M16-05): no server-owned field can ride along.
+    model_config = ConfigDict(extra="forbid")
 
 
 class AlertActionResponse(BaseModel):
@@ -305,6 +327,8 @@ class AlertActionResponse(BaseModel):
 
 class InvestigationSubmitRequest(BaseModel):
     """The mandatory evidence of a SOC investigation submission."""
+    model_config = ConfigDict(extra="forbid")
+
     summary: str = Field(..., min_length=1, max_length=8000)
     reasoning: str = Field(..., min_length=1, max_length=20000)
     proposed_conclusion: str = Field(
@@ -316,12 +340,16 @@ class InvestigationSubmitRequest(BaseModel):
 
 class InvestigationReviewRequest(BaseModel):
     """A Manager decision targets the EXACT current investigation."""
+    model_config = ConfigDict(extra="forbid")
+
     investigation_id: str
     comment: Optional[str] = Field(None, max_length=4000)
     residual_risk_accepted: bool = False
 
 
 class ReinvestigationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     investigation_id: str
     reason: str = Field(..., min_length=1, max_length=4000)
 
@@ -729,7 +757,8 @@ async def assign_alert(
 ) -> AlertItem:
     """Assign an alert to an eligible active SOC analyst (SOC only)."""
     alert = alert_governance.assign(
-        db, ctx, alert_id, request.assigned_to_id, request.notes
+        db, ctx, alert_id, request.assigned_to_id, request.notes,
+        expected_assigned_to_id=request.expected_assigned_to_id,
     )
     return AlertItem.model_validate(_alert_to_dict(alert))
 
@@ -897,6 +926,7 @@ async def request_security_action(
                 TimelineEventType.ACTION_ATTEMPTED,
                 TimelineEventType.ACTION_APPLIED,
                 TimelineEventType.ACTION_REFUSED,
+                TimelineEventType.ACTION_FAILED,
                 TimelineEventType.ACTION_UNKNOWN,
             )),
         )
@@ -944,7 +974,44 @@ async def request_security_action(
         ip_address=client_ip,
         operation_id=operation_id,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent delivery registered this SAME operation first
+        # (uq_alert_timeline_operation).  This one must not enforce again.
+        db.rollback()
+        previous = (
+            db.query(AlertTimeline)
+            .filter(
+                AlertTimeline.alert_id == alert_id,
+                AlertTimeline.operation_id == operation_id,
+                AlertTimeline.event_type.in_((
+                    TimelineEventType.ACTION_ATTEMPTED,
+                    TimelineEventType.ACTION_APPLIED,
+                    TimelineEventType.ACTION_REFUSED,
+                    TimelineEventType.ACTION_FAILED,
+                    TimelineEventType.ACTION_UNKNOWN,
+                )),
+            )
+            .order_by(AlertTimeline.created_at.desc())
+            .first()
+        )
+        if previous is not None and previous.new_value != action.value:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"operation_id {operation_id!r} was already used for "
+                    f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
+                ),
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} is already in progress or completed. "
+                "Retry later with the same operation_id to observe its outcome."
+            ),
+            headers={"X-Sentinel-Operation-Id": operation_id},
+        )
 
     outcome = await internal_client.enforce_action_in_core_detailed(
         action.value,
@@ -1040,11 +1107,17 @@ async def request_security_action(
         )
 
     # Definitive failure: Core answered with an error, or the secret is missing.
+    # A transport failure that never reached Core is also definitive - the
+    # request was not delivered - so it is FAILED, not UNKNOWN.  Only a call
+    # that may have been received and committed is UNKNOWN.
+    failed = not outcome.unknown
     _create_timeline_event(
         db=db,
         alert_id=alert_id,
-        event_type=TimelineEventType.ACTION_UNKNOWN
-        if outcome.status_code is None else TimelineEventType.ACTION_REFUSED,
+        event_type=(
+            TimelineEventType.ACTION_FAILED
+            if failed else TimelineEventType.ACTION_UNKNOWN
+        ),
         actor_id=actor_id,
         actor_type="user",
         new_value=action.value,

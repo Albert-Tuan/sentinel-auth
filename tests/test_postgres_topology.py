@@ -8,7 +8,7 @@ retained as a schema-compatibility check only.
 What this module proves
 -----------------------
 * ``sentinel_core``      holds the 13 Core base tables and NOTHING else.
-* ``sentinel_detection`` holds the 7 Detection base tables and NOTHING else.
+* ``sentinel_detection`` holds the 12 Detection base tables and NOTHING else.
 * ``sentinel_ml``        holds the 3 ML base tables + the ``local_ml_stats``
   view and NOTHING else.
 * No cross-database foreign key exists.

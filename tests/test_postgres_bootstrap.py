@@ -158,7 +158,7 @@ class TestSchemaBootstrap:
     """Verify all schemas apply cleanly from zero."""
 
     def test_all_expected_tables_exist(self, db: Connection):
-        """All 27 expected tables are present in the public schema."""
+        """All 28 expected tables are present in the public schema."""
         result = db.execute(
             text(
                 "SELECT table_name FROM information_schema.tables "
@@ -177,6 +177,8 @@ class TestSchemaBootstrap:
             "users",
             # M15 policy governance
             "policy_revisions", "policy_reviews", "policy_governance_events",
+            # M16 investigation governance
+            "alert_investigations", "alert_reviews",
         }
         assert actual == expected, f"Missing: {expected - actual}  Extra: {actual - expected}"
 

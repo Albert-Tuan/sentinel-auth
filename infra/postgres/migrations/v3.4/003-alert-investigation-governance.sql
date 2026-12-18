@@ -84,6 +84,16 @@ ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_investigation_round_check;
 ALTER TABLE alerts ADD CONSTRAINT alerts_investigation_round_check
     CHECK (investigation_round >= 0);
 
+-- Closure consistency (F-M16-05D).  Additive and idempotent: legacy rows have
+-- closed_by_manager_id = closed_at = NULL and satisfy both, and no legacy
+-- review or reviewer is invented for them.
+ALTER TABLE alerts DROP CONSTRAINT IF EXISTS chk_alerts_closure_pair;
+ALTER TABLE alerts ADD CONSTRAINT chk_alerts_closure_pair
+    CHECK ((closed_by_manager_id IS NULL) = (closed_at IS NULL));
+ALTER TABLE alerts DROP CONSTRAINT IF EXISTS chk_alerts_closure_terminal;
+ALTER TABLE alerts ADD CONSTRAINT chk_alerts_closure_terminal
+    CHECK (closed_at IS NULL OR status IN ('resolved', 'false_positive'));
+
 -- -----------------------------------------------------------------------------
 -- Step 2 - alert_investigations (immutable SOC submissions)
 -- -----------------------------------------------------------------------------
@@ -184,12 +194,20 @@ ALTER TABLE alert_timeline ADD CONSTRAINT chk_alert_timeline_event_type CHECK (
         'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive',
         'investigation_started', 'investigation_submitted',
         'investigation_approved', 'reinvestigation_requested',
-        'action_attempted', 'action_applied', 'action_refused', 'action_unknown'
+        'action_attempted', 'action_applied', 'action_refused',
+        'action_failed', 'action_unknown'
     )
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_timeline_investigation
     ON alert_timeline(investigation_id);
+
+-- Operation identity (F-M16-01): one registration per (alert, operation_id).
+-- The ATTEMPTED event registers the operation; a concurrent duplicate loses
+-- this unique insert instead of enforcing the action twice.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_timeline_operation
+    ON alert_timeline(alert_id, operation_id)
+    WHERE operation_id IS NOT NULL AND event_type = 'action_attempted';
 
 -- -----------------------------------------------------------------------------
 -- Step 5 - verify the resulting catalogue
@@ -222,6 +240,31 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.tables
                     WHERE table_name = 'alert_reviews') THEN
         v_missing := v_missing || ' alert_reviews';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_alert_timeline_event_type'
+          AND pg_get_constraintdef(oid) LIKE '%action_failed%'
+    ) THEN
+        v_missing := v_missing || ' alert_timeline action_failed event type';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE indexname = 'uq_alert_timeline_operation'
+    ) THEN
+        v_missing := v_missing || ' alert_timeline uq_alert_timeline_operation';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_alerts_closure_pair'
+    ) THEN
+        v_missing := v_missing || ' alerts chk_alerts_closure_pair';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_alerts_closure_terminal'
+    ) THEN
+        v_missing := v_missing || ' alerts chk_alerts_closure_terminal';
     END IF;
     IF v_missing <> '' THEN
         RAISE EXCEPTION 'M16 migration verification FAILED, missing:%', v_missing;

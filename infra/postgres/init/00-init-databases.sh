@@ -6,7 +6,7 @@
 #
 # Databases (default names; overridden by docker-compose environment):
 #   sentinel_core       — Core/Auth service tables (13 base tables)
-#   sentinel_detection  — Detection Engine tables (7 base tables)
+#   sentinel_detection  — Detection Engine tables (12 base tables)
 #   sentinel_ml        — ML Service tables (3 base tables + 1 view)
 #
 # Database names are passed as environment variables from docker-compose.yml:
