@@ -19,7 +19,7 @@
  */
 
 import { beforeEach, describe, expect, it } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import MockAdapter from 'axios-mock-adapter'
 import { Route, Routes } from 'react-router-dom'
@@ -205,8 +205,14 @@ describe('S-42 Manager Alert Analytics', () => {
         acknowledged: 8,
         resolved: 15,
         false_positive: 2,
+        in_progress: 3,
+        pending_review: 4,
+        reopened: 1,
       },
-      by_status: { open: 5, acknowledged: 8, resolved: 15, false_positive: 2 },
+      by_status: {
+        open: 5, acknowledged: 8, in_progress: 3, pending_review: 4,
+        reopened: 1, resolved: 15, false_positive: 2,
+      },
       by_risk_level: { low: 10, medium: 8, high: 7, critical: 5 },
       by_rule: [{ rule: 'fail_count_24h', count: 12 }],
       by_ml_reason: [{ reason: 'geo_velocity', count: 4 }],
@@ -215,12 +221,18 @@ describe('S-42 Manager Alert Analytics', () => {
         oldest_open_age_hours: 12.5,
         unassigned: 2,
         escalated: 1,
+        non_terminal_backlog: 21,
       },
       false_positive_rate: 0.067,
       mtta_seconds: 180.5,
       mttr_seconds: 3600.25,
       acknowledged_count: 8,
       resolved_count: 15,
+      governed_closures: 10,
+      legacy_closures: 17,
+      confirmed_attack_closures: 6,
+      reviewed_false_positive_closures: 4,
+      insufficient_evidence_closures: 0,
       ...overrides,
     })
   }
@@ -270,6 +282,35 @@ describe('S-42 Manager Alert Analytics', () => {
     await screen.findByText('Hiệu suất xử lý')
     const missing = screen.getAllByText('— không có dữ liệu')
     expect(missing.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('shows the governed conclusions separately from resolved', async () => {
+    mock.onGet(ENDPOINTS.manager.alerts).reply(200, makeAlerts())
+
+    renderPage(<ManagerAlertsPage />, '/manager/alerts')
+
+    await screen.findByText('Kết luận đã duyệt')
+    // Each tile is read through its own label, so a number that appears
+    // in several tiles cannot make the assertion ambiguous.
+    const tile = (label: string) =>
+      screen.getByText(label).parentElement as HTMLElement
+
+    // The approved conclusions come from the reviews, not from resolved.
+    expect(within(tile('Tấn công xác nhận')).getByText('6')).toBeInTheDocument()
+    expect(within(tile('Báo động giả (đã duyệt)')).getByText('4')).toBeInTheDocument()
+    expect(within(tile('Đóng có quản trị')).getByText('10')).toBeInTheDocument()
+    expect(within(tile('Đóng kiểu cũ')).getByText('17')).toBeInTheDocument()
+    // pending_review is named, not folded into "open".
+    expect(within(tile('Chờ xem xét')).getByText('4')).toBeInTheDocument()
+    // The exact open count keeps its meaning, and the backlog is larger.
+    // "Đang mở" labels two tiles (overview and backlog), so both are read.
+    const openTiles = screen.getAllByText('Đang mở')
+    expect(openTiles.length).toBe(2)
+    expect(within(openTiles[0].parentElement as HTMLElement).getByText('5'))
+      .toBeInTheDocument()
+    expect(
+      within(tile('Tồn đọng chưa kết thúc')).getByText('21'),
+    ).toBeInTheDocument()
   })
 })
 

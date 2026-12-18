@@ -83,6 +83,8 @@ from app.db import get_detection_db
 from app.internal_auth import verify_internal_secret
 from app.models import (
     Alert,
+    AlertInvestigation,
+    AlertReview,
     AlertTimeline,
     DetectionLog,
     LoginAttempt,
@@ -103,7 +105,18 @@ router = APIRouter(prefix="/api/v1/internal", tags=["detection-internal"])
 
 #: The four canonical alert statuses - source of truth is the CHECK
 #: constraint ``chk_alerts_status`` (``app/alerts.py::ALERT_STATUSES``).
-ALERT_STATUSES: Tuple[str, ...] = ("open", "acknowledged", "resolved", "false_positive")
+#: M16 widened the lifecycle to seven states; the analytics must accept every
+#: one of them, otherwise a Manager trend filter on ``pending_review`` would
+#: answer 400 and the per-status counts would silently omit the governed work.
+ALERT_STATUSES: Tuple[str, ...] = (
+    "open",
+    "acknowledged",
+    "in_progress",
+    "pending_review",
+    "reopened",
+    "resolved",
+    "false_positive",
+)
 
 #: The canonical risk levels - ``chk_alerts_risk_level`` /
 #: ``chk_login_attempts_risk_level`` (``app/alerts.py::RISK_LEVELS``).
@@ -588,6 +601,22 @@ def _alerts_section(
     by_rule = _rule_breakdown(db, conditions)
     by_ml_reason = _ml_reason_breakdown(db, conditions)
 
+    # --- M16 governance ---------------------------------------------------
+    #
+    # The legacy counts above keep their exact meaning.  These are the
+    # governed view, derived from the ACTUAL review records:
+    #
+    # * ``non_terminal_backlog`` is the sum of every status that still
+    #   needs work (open, acknowledged, in_progress, pending_review,
+    #   reopened) - NOT just ``open``.
+    # * a GOVERNED closure is a terminal alert the Manager closed
+    #   (``closed_by_manager_id`` is set).  A LEGACY closure is terminal
+    #   without a review: it was closed by the old direct-resolve path.
+    # * the conclusion counts read the review of the alert's CURRENT
+    #   investigation, so ``resolved`` is never assumed to mean
+    #   "confirmed attack".
+    governance = _alert_governance_counts(db, conditions, by_status)
+
     return {
         "created": created,
         "by_status": by_status,
@@ -604,6 +633,75 @@ def _alerts_section(
         "mtta_seconds": _round(_mean(mtta_durations), 1),
         "mttr_seconds": _round(_mean(mttr_durations), 1),
         "oldest_open_age_hours": oldest_open_age_hours,
+        **governance,
+    }
+
+
+#: The conclusions a Manager may approve (``chk_alert_reviews_conclusion``).
+REVIEW_CONCLUSIONS: Tuple[str, ...] = (
+    "confirmed_attack", "false_positive", "insufficient_evidence",
+)
+
+#: The non-terminal alert statuses - the real backlog.
+NON_TERMINAL_STATUSES: Tuple[str, ...] = (
+    "open", "acknowledged", "in_progress", "pending_review", "reopened",
+)
+
+
+def _alert_governance_counts(
+    db: OrmSession,
+    conditions: Sequence[Any],
+    by_status: Dict[str, int],
+) -> Dict[str, Any]:
+    """The M16 governed view of the alert population.
+
+    ``mttr_seconds`` still measures ``resolved`` only, so it keeps its old
+    meaning; ``pending_review`` / ``reopened`` are reported separately.
+    """
+    terminal = ("resolved", "false_positive")
+    governed_base = [
+        *conditions,
+        Alert.status.in_(terminal),
+        Alert.closed_by_manager_id.is_not(None),
+    ]
+    governed_closures = int(db.execute(
+        select(func.count()).select_from(Alert).where(*governed_base)
+    ).scalar_one())
+    legacy_closures = int(db.execute(
+        select(func.count()).select_from(Alert).where(
+            *conditions,
+            Alert.status.in_(terminal),
+            Alert.closed_by_manager_id.is_(None),
+        )
+    ).scalar_one())
+
+    conclusion_rows = db.execute(
+        select(AlertReview.approved_conclusion, func.count())
+        .select_from(Alert)
+        .outerjoin(
+            AlertReview,
+            AlertReview.investigation_id == Alert.current_investigation_id,
+        )
+        .where(*governed_base)
+        .group_by(AlertReview.approved_conclusion)
+    ).all()
+    conclusions: Dict[str, int] = {name: 0 for name in REVIEW_CONCLUSIONS}
+    for value, count in conclusion_rows:
+        if value is not None and str(value) in conclusions:
+            conclusions[str(value)] = int(count)
+
+    return {
+        "in_progress_count": by_status.get("in_progress", 0),
+        "pending_review_count": by_status.get("pending_review", 0),
+        "reopened_count": by_status.get("reopened", 0),
+        "non_terminal_backlog": sum(
+            by_status.get(name, 0) for name in NON_TERMINAL_STATUSES
+        ),
+        "governed_closures": governed_closures,
+        "legacy_closures": legacy_closures,
+        "confirmed_attack_closures": conclusions["confirmed_attack"],
+        "reviewed_false_positive_closures": conclusions["false_positive"],
+        "insufficient_evidence_closures": conclusions["insufficient_evidence"],
     }
 
 
@@ -960,6 +1058,8 @@ async def detection_analytics(
 __all__ = [
     "router",
     "ALERT_STATUSES",
+    "NON_TERMINAL_STATUSES",
+    "REVIEW_CONCLUSIONS",
     "RISK_LEVELS",
     "LOGIN_OUTCOMES",
     "DETECTION_DECISIONS",

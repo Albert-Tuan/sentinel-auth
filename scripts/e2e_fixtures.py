@@ -232,6 +232,23 @@ def create_alert(
     engine = _engine()
     try:
         with engine.begin() as connection:
+            # M16: the fixture alert is the suite's own, so its governance
+            # history is re-armed with it.  The re-arm below resets the
+            # alert to round 0; the investigations and reviews of earlier
+            # runs must go too, or the next submission reuses round 1 and
+            # violates UNIQUE (alert_id, round_number).
+            connection.execute(
+                text(
+                    "DELETE FROM alert_reviews WHERE alert_id = :id"
+                ),
+                {"id": alert_id},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM alert_investigations WHERE alert_id = :id"
+                ),
+                {"id": alert_id},
+            )
             connection.execute(
                 text(
                     "INSERT INTO login_attempts "
@@ -285,7 +302,14 @@ def create_alert(
                     "ON CONFLICT (id) DO UPDATE SET "
                     " status = :status, risk_level = :risk_level, "
                     " resolved_by_id = NULL, resolved_at = NULL, "
-                    " resolution = NULL, created_at = now(), updated_at = now()"
+                    " resolution = NULL, created_at = now(), updated_at = now(), "
+                    # M16: the governance state is part of the re-arm.  Without
+                    # this a rerun would inherit the previous run's frozen
+                    # investigation (pending_review), and the scenario would
+                    # fail on a state it did not create in this run.
+                    " investigation_round = 0, current_investigation_id = NULL, "
+                    " closed_by_manager_id = NULL, closed_at = NULL, "
+                    " assigned_to_id = NULL"
                 ),
                 {
                     "id": alert_id,
@@ -317,6 +341,39 @@ def create_orphan_alert(key: str = "orphan") -> Dict[str, Any]:
     UI has to report honestly.
     """
     return create_alert(key, risk_level="high", status="open", orphan_subject=True)
+
+
+def set_alert_subject(key: str, user_id: str, username: str = "target") -> Dict[str, Any]:
+    """Point a suite-owned alert's login attempt at a real Core user.
+
+    The D11 scenario needs the alert's SUBJECT to be the deployment's only
+    ``SECURITY_ADMIN``: the login attempt carries the Core account id the
+    protective action will target.  Only the suite's own attempt (matched by
+    its deterministic id) is touched.
+    """
+    from sqlalchemy import text
+
+    attempt_id = _resolve_attempt_id(key)
+
+    engine = _engine()
+    try:
+        with engine.begin() as connection:
+            updated = connection.execute(
+                text(
+                    "UPDATE login_attempts SET user_id = :user_id, "
+                    "username_attempted = :username, updated_at = now() "
+                    "WHERE id = :attempt_id RETURNING id"
+                ),
+                {"attempt_id": attempt_id, "user_id": user_id, "username": username},
+            ).fetchone()
+    finally:
+        engine.dispose()
+
+    return {
+        "login_attempt_id": attempt_id,
+        "subject_user_id": user_id,
+        "updated": bool(updated),
+    }
 
 
 def delete_alert(key: str) -> Dict[str, Any]:
@@ -801,6 +858,14 @@ def main(argv: Optional[list] = None) -> int:
     remove = sub.add_parser("delete-alert", help="remove an E2E alert")
     remove.add_argument("--key", required=True)
 
+    subject = sub.add_parser(
+        "set-alert-subject",
+        help="point a suite-owned alert's login attempt at a real Core user",
+    )
+    subject.add_argument("--key", required=True)
+    subject.add_argument("--user-id", required=True)
+    subject.add_argument("--username", default="target")
+
     gate = sub.add_parser(
         "set-mfa-gate", help="arm or clear the one-time MFA gate of an account"
     )
@@ -857,6 +922,8 @@ def main(argv: Optional[list] = None) -> int:
         result = create_orphan_alert(args.key)
     elif args.command == "delete-alert":
         result = delete_alert(args.key)
+    elif args.command == "set-alert-subject":
+        result = set_alert_subject(args.key, args.user_id, args.username)
     elif args.command == "set-mfa-gate":
         result = set_detection_mfa_gate(args.username, args.armed == "true")
     elif args.command == "reset-rate-limits":

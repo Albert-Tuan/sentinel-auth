@@ -46,6 +46,13 @@ export interface ApiErrorInit {
   problems?: string[]
   /** Underlying error, kept for logging only. Never rendered. */
   cause?: unknown
+  /**
+   * The logical-operation identity of a protective action (M16).
+   *
+   * A 504 "unknown outcome" carries it in `X-Sentinel-Operation-Id` so the
+   * client can retry the SAME operation instead of enforcing it twice.
+   */
+  operationId?: string
 }
 
 /** Default, non-sensitive message per error kind. */
@@ -142,6 +149,24 @@ export interface StructuredDetail {
 }
 
 /**
+ * Pull the operation id out of an error body, when the body carries one.
+ *
+ * The 502 / 504 answers of the protective-action endpoint name the logical
+ * operation in their `detail` text (`... operation_id ('op-...')`).  A
+ * header is preferred, but it is not always the only place the id appears,
+ * and the client must never lose an identity it needs AFTER the response
+ * was already lost.  Only a plain string detail is read, and the quoted id
+ * must look like an operation id, so a free-form message cannot inject one.
+ */
+export function operationIdFromBody(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail !== 'string') return undefined
+  const match = detail.match(/operation_id \('([A-Za-z0-9._:-]+)'\)/)
+  return match ? match[1] : undefined
+}
+
+/**
  * Extract the structured detail, when the body carries one.
  *
  * Returns `undefined` for a body without a structured detail, so the
@@ -181,6 +206,8 @@ export class ApiError extends Error {
   readonly detail?: string
   /** The actionable problems of a structured backend detail. */
   readonly problems: string[]
+  /** The operation identity of an `unknown` protective action (M16). */
+  readonly operationId?: string
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -191,6 +218,7 @@ export class ApiError extends Error {
     this.issues = init.issues ?? []
     this.detail = init.detail
     this.problems = init.problems ?? []
+    this.operationId = init.operationId
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -292,15 +320,37 @@ export function toApiError(error: unknown): ApiError {
     const candidate = error as {
       isAxiosError?: boolean
       code?: string
-      response?: { status?: number; data?: unknown }
+      response?: {
+        status?: number
+        data?: unknown
+        headers?: Record<string, unknown>
+      }
       message?: string
     }
     if (candidate.response?.status) {
-      return apiErrorFromResponse(
+      const headers = candidate.response.headers ?? {}
+      const rawOperation =
+        headers['x-sentinel-operation-id'] ?? headers['X-Sentinel-Operation-Id']
+      const operationId =
+        typeof rawOperation === 'string' && rawOperation
+          ? rawOperation
+          : operationIdFromBody(candidate.response.data)
+      const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,
         error,
       )
+      if (!operationId) return normalized
+      return new ApiError({
+        kind: normalized.kind,
+        status: normalized.status,
+        userMessage: normalized.userMessage,
+        issues: normalized.issues,
+        detail: normalized.detail,
+        problems: normalized.problems,
+        cause: error,
+        operationId,
+      })
     }
     if (candidate.code === 'ERR_CANCELED' || candidate.code === 'ECONNABORTED') {
       return new ApiError({

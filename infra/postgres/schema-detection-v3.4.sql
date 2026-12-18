@@ -363,17 +363,38 @@ CREATE TABLE IF NOT EXISTS alerts (
     policy_id          UUID REFERENCES policies(id) ON DELETE SET NULL,
     request_id         UUID,
     status             TEXT NOT NULL DEFAULT 'open'
-                        CHECK (status IN ('open', 'acknowledged', 'resolved', 'false_positive')),
+                        CONSTRAINT chk_alerts_status
+                        CHECK (status IN ('open', 'acknowledged', 'in_progress',
+                                          'pending_review', 'reopened',
+                                          'resolved', 'false_positive')),
     risk_level         TEXT CHECK (risk_level IN ('low', 'medium', 'high', 'critical')),
     detection_reason   TEXT,
     detection_scores   JSONB,
     assigned_to_id     UUID REFERENCES soc_analysts(id) ON DELETE SET NULL,
+    -- M16: the SOC reference of the analyst who did the work.  Historical
+    -- for legacy closures; set from the approved investigation on new ones.
     resolved_by_id     UUID REFERENCES soc_analysts(id) ON DELETE SET NULL,
     resolved_at        TIMESTAMPTZ,
     resolution         TEXT,
+    -- M16 investigation governance pointers and closure metadata.
+    -- current_investigation_id is the FK added after alert_investigations
+    -- exists (the two tables reference each other).
+    current_investigation_id UUID,
+    investigation_round INTEGER NOT NULL DEFAULT 0,
+    -- cross-context: references users.id in core-db (the Manager).  It is
+    -- NOT a soc_analysts FK and NOT a cross-database foreign key.
+    closed_by_manager_id UUID,
+    closed_at          TIMESTAMPTZ,
     notes              TEXT,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (investigation_round >= 0),
+    -- M16 closure consistency: governed closure = Manager AND timestamp;
+    -- legacy closure = neither (see migration 003).
+    CONSTRAINT chk_alerts_closure_pair
+        CHECK ((closed_by_manager_id IS NULL) = (closed_at IS NULL)),
+    CONSTRAINT chk_alerts_closure_terminal
+        CHECK (closed_at IS NULL OR status IN ('resolved', 'false_positive'))
 );
 
 CREATE TRIGGER trg_alerts_updated_at
@@ -400,9 +421,14 @@ ALTER TABLE login_attempts
 CREATE TABLE IF NOT EXISTS alert_timeline (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     alert_id        UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
-    event_type      TEXT NOT NULL CHECK (event_type IN (
+    event_type      TEXT NOT NULL CONSTRAINT chk_alert_timeline_event_type CHECK (event_type IN (
                         'created', 'acknowledged', 'assigned', 'unassigned',
-                        'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive'
+                        'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive',
+                        -- M16 investigation governance (server-owned)
+                        'investigation_started', 'investigation_submitted',
+                        'investigation_approved', 'reinvestigation_requested',
+                        'action_attempted', 'action_applied', 'action_refused',
+                        'action_failed', 'action_unknown'
                     )),
     actor_id        UUID,  -- Reference to users.id in core-db
     actor_type      TEXT NOT NULL CHECK (actor_type IN ('user', 'system')),
@@ -410,6 +436,11 @@ CREATE TABLE IF NOT EXISTS alert_timeline (
     new_value       TEXT,
     comment         TEXT,
     ip_address      INET,
+    -- M16: optional correlation to the governed investigation / review and
+    -- the protective-operation identity.  Server-owned, never client set.
+    investigation_id UUID,
+    review_id        UUID,
+    operation_id     TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -417,8 +448,101 @@ CREATE INDEX idx_alert_timeline_alert ON alert_timeline(alert_id);
 CREATE INDEX idx_alert_timeline_created ON alert_timeline(created_at);
 CREATE INDEX idx_alert_timeline_actor ON alert_timeline(actor_id);
 CREATE INDEX idx_alert_timeline_event_type ON alert_timeline(event_type);
+CREATE INDEX idx_alert_timeline_investigation ON alert_timeline(investigation_id);
+
+-- M16 operation identity (F-M16-01): ONE protective-operation registration per
+-- (alert, operation_id).  The ATTEMPTED event is the registration and is
+-- inserted first, so a concurrent duplicate delivery loses this unique insert
+-- instead of enforcing the action twice.  Partial: only the registration event
+-- is constrained, so the later applied/refused/failed/unknown evidence for the
+-- same operation is still recorded.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_timeline_operation
+    ON alert_timeline(alert_id, operation_id)
+    WHERE operation_id IS NOT NULL AND event_type = 'action_attempted';
 
 -- =============================================================================
+-- ALERT INVESTIGATIONS (M16 - immutable SOC submissions)
+-- =============================================================================
+-- One row per investigation ROUND of an alert.  A submitted row is immutable:
+-- the application never UPDATEs or DELETEs it (no trigger - Leader decision:
+-- no database immutability triggers unless separately authorized).
+--
+-- assigned_soc_id / submitted_by_user_id / subject_user_id are CORE account
+-- ids (users.id) resolved server-side from the authentication context.  Only
+-- the SOC analyst PROFILE (soc_analyst_id) is a soc_analysts FK.
+
+CREATE TABLE IF NOT EXISTS alert_investigations (
+    id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    alert_id              UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    round_number          INTEGER NOT NULL CHECK (round_number >= 1),
+    -- soc_analysts.id profile of the assignee at submission time
+    soc_analyst_id        UUID REFERENCES soc_analysts(id) ON DELETE SET NULL,
+    -- cross-context users.id (core-db)
+    assigned_soc_id       UUID NOT NULL,
+    submitted_by_user_id  UUID NOT NULL,
+    subject_user_id       UUID,
+    subject_username      TEXT,
+    summary               TEXT NOT NULL CHECK (length(trim(summary)) > 0),
+    reasoning             TEXT NOT NULL CHECK (length(trim(reasoning)) > 0),
+    evidence_snapshot     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    actions_taken         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    no_action_rationale   TEXT,
+    proposed_conclusion   TEXT NOT NULL CHECK (proposed_conclusion IN (
+                              'confirmed_attack', 'false_positive', 'insufficient_evidence'
+                          )),
+    submitted_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_alert_investigations_round UNIQUE (alert_id, round_number)
+);
+
+CREATE INDEX idx_alert_investigations_alert ON alert_investigations(alert_id, round_number);
+CREATE INDEX idx_alert_investigations_submitter ON alert_investigations(submitted_by_user_id);
+CREATE INDEX idx_alert_investigations_assignee ON alert_investigations(assigned_soc_id);
+
+-- =============================================================================
+-- ALERT REVIEWS (M16 - immutable independent Manager decisions)
+-- =============================================================================
+-- At most ONE final review per submitted investigation (unique on
+-- investigation_id).  reviewed_by_user_id is a CORE users.id; it is never a
+-- soc_analysts FK.
+
+CREATE TABLE IF NOT EXISTS alert_reviews (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    investigation_id        UUID NOT NULL REFERENCES alert_investigations(id) ON DELETE CASCADE,
+    alert_id                UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    reviewed_by_user_id     UUID NOT NULL,
+    decision                TEXT NOT NULL CHECK (decision IN (
+                                'approved', 'request_reinvestigation'
+                            )),
+    approved_conclusion     TEXT CHECK (approved_conclusion IN (
+                                'confirmed_attack', 'false_positive', 'insufficient_evidence'
+                            )),
+    review_comment          TEXT,
+    residual_risk_accepted  BOOLEAN NOT NULL DEFAULT FALSE,
+    reviewed_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_alert_reviews_investigation UNIQUE (investigation_id),
+    CHECK (decision <> 'approved' OR approved_conclusion IS NOT NULL),
+    CHECK (decision <> 'request_reinvestigation'
+           OR (review_comment IS NOT NULL AND length(trim(review_comment)) > 0)),
+    CHECK (residual_risk_accepted = FALSE OR decision = 'approved')
+);
+
+CREATE INDEX idx_alert_reviews_investigation ON alert_reviews(investigation_id);
+CREATE INDEX idx_alert_reviews_alert ON alert_reviews(alert_id, reviewed_at);
+CREATE INDEX idx_alert_reviews_reviewer ON alert_reviews(reviewed_by_user_id);
+
+-- The mutual reference alerts <-> alert_investigations, added once both exist.
+ALTER TABLE alerts
+    ADD CONSTRAINT fk_alerts_current_investigation
+    FOREIGN KEY (current_investigation_id) REFERENCES alert_investigations(id) ON DELETE SET NULL;
+
+CREATE INDEX idx_alerts_current_investigation ON alerts(current_investigation_id);
+CREATE INDEX idx_alerts_closed_by_manager ON alerts(closed_by_manager_id);
+
+-- =============================================================================
+
+
 -- SEED DATA: Default Policy v1.0
 -- CANONICAL - must match docs/DECISIONS-DETECTION-v3.3.md section 1.5
 -- Every rule has all 7 required fields: name, field, operator, value, weight, score, enabled

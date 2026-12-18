@@ -16,7 +16,7 @@ Three SEPARATE PostgreSQL databases are used, one per bounded context:
 Database              Bounded context            Tables
 ===================  ==========================  ==============================
 ``sentinel_test_core``     Core/Auth, IAM, MFA       13 base tables
-``sentinel_test_detection`` Detection, SOC alerts    7 base tables
+``sentinel_test_detection`` Detection, SOC alerts    12 base tables
 ``sentinel_test_ml``        ML registry, inference   3 base tables + 1 view
 ===================  ==========================  ==============================
 

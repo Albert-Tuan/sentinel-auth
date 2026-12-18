@@ -47,7 +47,7 @@ import axios, {
   type AxiosRequestConfig,
   type InternalAxiosRequestConfig,
 } from 'axios'
-import { ApiError, apiErrorFromResponse, toApiError } from '@/lib/errors'
+import { ApiError, toApiError } from '@/lib/errors'
 import {
   clearSession,
   getAccessToken,
@@ -397,15 +397,13 @@ apiClient.interceptors.response.use(
 
 /**
  * Convert an Axios failure into an `ApiError`.
+ *
+ * Delegates to `toApiError` in BOTH branches: it is the one place that
+ * attaches the operation identity of a protective action (header or body),
+ * and dropping it for a response-carrying error would lose exactly the id
+ * the analyst needs to retry the SAME operation.
  */
 export function normalise(error: AxiosError): ApiError {
-  if (error.response) {
-    return apiErrorFromResponse(
-      error.response.status,
-      error.response.data,
-      error,
-    )
-  }
   return toApiError(error)
 }
 

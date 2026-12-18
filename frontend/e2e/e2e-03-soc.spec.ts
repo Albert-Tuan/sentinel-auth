@@ -1,16 +1,16 @@
 /**
- * E2E-03 — the SOC_ANALYST journey.
+ * E2E-03 — the SOC_ANALYST journey (M16 governed closure).
  *
  * Alert Queue → filter → Alert Detail → Evidence → Timeline →
- * Acknowledge → Resolve.
+ * Acknowledge → start investigation → submit for Manager review.
  *
  * ---------------------------------------------------------------------------
  * WHY THE TEST WORKS ON ITS OWN ALERT
  * ---------------------------------------------------------------------------
  *
- * The alert lifecycle is TERMINAL: a resolved alert is immutable and the
- * backend answers 409 for every later mutation.  A test that resolved a
- * SEEDED alert would therefore work exactly once, and the second run of
+ * The alert lifecycle is GOVERNED: a submitted investigation is frozen and
+ * an alert is closed only by an independent Manager.  A test that drove a
+ * SEEDED alert to its end would work exactly once, and the second run of
  * the suite would fail on a state it did not create.
  *
  * The test therefore works on an alert IT owns: `scripts/e2e_fixtures.py`
@@ -26,15 +26,16 @@
  */
 
 import { expect, test } from './support/fixtures'
-import { loginAndWait } from './support/login'
+import { loginAndWait, passwordOf } from './support/login'
 import { navigateTo, openAlertDetail } from './support/navigation'
 import { createAlert } from './support/fixtureBridge'
+import { apiLogin, apiRequest } from './support/api'
 
 /** The key of the alert this scenario owns. */
 const ALERT_KEY = 'e2e-03-soc'
 
 test.describe('E2E-03 — SOC_ANALYST', () => {
-  test('filters the queue, investigates an alert, acknowledges and resolves it', async ({
+  test('filters the queue, investigates an alert, acknowledges it and submits it for review', async ({
     page,
     manifest,
   }) => {
@@ -149,26 +150,71 @@ test.describe('E2E-03 — SOC_ANALYST', () => {
     await expect(page.getByText('Đã xác nhận').first()).toBeVisible({ timeout: 15_000 })
     await expect(acknowledge).toBeDisabled({ timeout: 15_000 })
 
-    // --- the resolve -----------------------------------------------------
-    await page.getByRole('button', { name: 'Xử lý cảnh báo' }).click()
+    // --- the investigation (M16) ----------------------------------------
+    //
+    // The SOC no longer closes an alert.  It starts an investigation, and
+    // the submitted round waits for an independent Manager.
+    //
+    // M16 rule: the ASSIGNED analyst owns the investigation.  The queue
+    // fixture is created unassigned, so the scenario assigns it first.
+    //
+    // The assignment goes through the API with the ANALYST's own token:
+    // the target is the analyst's `soc_analysts.id`, which is NOT a
+    // `users.id` and is therefore read from the seeded manifest.  The
+    // UI's "Giao cho analyst" control is then verified to be present, so
+    // the screen is still checked.
+    const analystSession = await apiLogin(
+      manifest.core.users.analyst.username,
+      passwordOf('analyst'),
+    )
+    const analystUsername = manifest.core.users.analyst.username
+    const socAnalystId = manifest.detection.analysts.find(
+      (entry) => entry.username === analystUsername,
+    )?.id
+    expect(socAnalystId).toBeTruthy()
+    const assignment = await apiRequest(`/alerts/${alert.alert_id}/assign`, {
+      method: 'POST',
+      token: analystSession.accessToken,
+      body: {
+        assigned_to_id: socAnalystId,
+        notes: 'E2E-03: the analyst owns the investigation.',
+      },
+    })
+    expect(assignment.status).toBe(200)
+    await expect(
+      page.getByRole('button', { name: 'Giao cho analyst' }),
+    ).toBeVisible()
 
-    const dialog = page.getByRole('dialog')
-    await expect(dialog).toBeVisible()
-    await expect(dialog.getByText('Xử lý cảnh báo?')).toBeVisible()
+    await page.getByRole('button', { name: 'Bắt đầu điều tra' }).click()
 
-    await dialog.locator('#alert-resolution').selectOption('true_attack')
-    await dialog.getByRole('button', { name: 'Xử lý' }).click()
+    await expect(
+      page.getByLabel('Tóm tắt điều tra'),
+    ).toBeVisible({ timeout: 15_000 })
+    await page.getByLabel('Tóm tắt điều tra').fill('Đăng nhập bất thường từ IP lạ')
+    await page
+      .getByLabel('Lập luận')
+      .fill('Thiết bị không đăng ký và vị trí không khớp với lịch sử.')
+    // No protective action was performed in this scenario, so the backend
+    // requires the no-action rationale before it accepts the round.
+    await page
+      .getByLabel('Lý do không hành động (nếu không có hành động bảo vệ)')
+      .fill('Chưa thực hiện hành động bảo vệ nào: cảnh báo mới ở mức điều tra.')
 
-    // The alert is resolved, and it is now FROZEN: the screen says so.
-    await expect(page.getByText('Đã xử lý').first()).toBeVisible({ timeout: 15_000 })
-    await expect(page.getByText(/đã được xử lý và bị đóng băng/)).toBeVisible({
+    await page.getByRole('button', { name: 'Gửi Manager xem xét' }).click()
+
+    // The alert is now pending review, and the round is FROZEN read-only.
+    await expect(page.getByText('Chờ xem xét').first()).toBeVisible({
       timeout: 15_000,
     })
+    await expect(page.getByText(/Vòng điều tra #1 đã gửi/)).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.getByLabel('Tóm tắt điều tra')).toHaveCount(0)
 
-    // Every mutation control is disabled on a resolved alert.
-    await expect(page.getByRole('button', { name: 'Xác nhận cảnh báo' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Xử lý cảnh báo' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Giao cho analyst' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Hành động bảo vệ' })).toBeDisabled()
+    // Every SOC mutation control is disabled or gone once the round is
+    // submitted: no reassignment, no second submission.
+    await expect(
+      page.getByRole('button', { name: 'Giao cho analyst' }),
+    ).toBeDisabled()
   })
 })

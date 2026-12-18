@@ -30,6 +30,9 @@ export interface AlertFiltersProps {
 const STATUS_LABEL: Record<string, string> = {
   open: 'Mở',
   acknowledged: 'Đã xác nhận',
+  in_progress: 'Đang điều tra',
+  pending_review: 'Chờ xem xét',
+  reopened: 'Điều tra lại',
   resolved: 'Đã xử lý',
   false_positive: 'Báo động giả',
 }

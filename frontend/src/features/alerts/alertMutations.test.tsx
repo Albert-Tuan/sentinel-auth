@@ -128,31 +128,55 @@ describe('S-21 Alert mutations', () => {
     })
   })
 
-  it('resolves an alert with a canonical resolution', async () => {
-    mockReads()
+  it('submits an investigation for review instead of resolving directly', async () => {
+    // M16: the direct resolve is gone from the UI. The SOC submits an
+    // investigation and the Manager decides.
+    mockReads({ status: 'in_progress' })
+    mock.onGet(ENDPOINTS.alerts.investigations(ALERT_ID)).reply(200, [])
     let body: unknown = null
-    mock.onPost(ENDPOINTS.alerts.resolve(ALERT_ID)).reply((config) => {
+    mock.onPost(ENDPOINTS.alerts.submitReview(ALERT_ID)).reply((config) => {
       body = JSON.parse(config.data as string)
-      return [200, makeAlert({ status: 'resolved', resolution: 'true_attack' })]
+      return [
+        200,
+        {
+          id: 'inv-1',
+          alert_id: ALERT_ID,
+          round_number: 1,
+          assigned_soc_id: 'u1',
+          submitted_by_user_id: 'u1',
+          summary: config.data ? 'ok' : 'ok',
+          reasoning: 'ok',
+          proposed_conclusion: 'confirmed_attack',
+          submitted_at: '2026-11-12T09:00:00+00:00',
+        },
+      ]
     })
 
     renderDetail()
 
-    await userEvent.click(
-      await screen.findByRole('button', { name: /xử lý cảnh báo/i }),
-    )
+    // There is no direct closure control anymore.
+    expect(
+      screen.queryByRole('button', { name: /xử lý cảnh báo/i }),
+    ).not.toBeInTheDocument()
 
-    const dialog = await screen.findByRole('dialog')
-    await userEvent.selectOptions(
-      within(dialog).getByLabelText(/kết quả xử lý/i),
-      'true_attack',
+    await userEvent.type(
+      await screen.findByLabelText(/tóm tắt điều tra/i),
+      'Đăng nhập bất thường',
+    )
+    await userEvent.type(
+      screen.getByLabelText(/lập luận/i),
+      'IP lạ, nhiều lần thất bại trước đó',
     )
     await userEvent.click(
-      within(dialog).getByRole('button', { name: /^xử lý$/i }),
+      screen.getByRole('button', { name: /gửi manager xem xét/i }),
     )
 
     await waitFor(() => expect(body).not.toBeNull())
-    expect(body).toMatchObject({ resolution: 'true_attack' })
+    expect(body).toMatchObject({
+      summary: 'Đăng nhập bất thường',
+      reasoning: 'IP lạ, nhiều lần thất bại trước đó',
+      proposed_conclusion: 'confirmed_attack',
+    })
   })
 
   it('never sends an assignee that is not a UUID', async () => {
@@ -288,6 +312,128 @@ describe('S-21 Alert mutations', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     // The alert queries (the timeline) were refreshed after the refusal.
     await waitFor(() => expect(timelineReads).toBeGreaterThan(readsBefore))
+  })
+
+  it('keeps the operation id after an unknown outcome so the retry is the same operation', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    let attempt = 0
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data)
+      sent.push(body)
+      attempt += 1
+      if (attempt === 1) {
+        const id = body.operation_id as string
+        return [
+          504,
+          {
+            detail:
+              "The outcome of the LOCK_USER action is unknown: Core did not " +
+              "answer in time. It may have been applied. Retry with the same " +
+              `operation_id ('${id}').`,
+          },
+          { 'X-Sentinel-Operation-Id': id },
+        ]
+      }
+      return [200, { status: 'applied', action: 'LOCK_USER', details: {}, enforcement: 'applied' }]
+    })
+
+    renderDetail()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    // The unknown outcome is neither a success nor a failure.
+    expect(await screen.findByText(/KHÔNG XÁC ĐỊNH ĐƯỢC KẾT QUẢ/i)).toBeInTheDocument()
+    expect(screen.queryByText(/HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG/i)).not.toBeInTheDocument()
+
+    // Retry: the same identity, not a second operation.
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(sent[0].operation_id).toBeTruthy()
+    expect(sent[1].operation_id).toBe(sent[0].operation_id)
+  })
+
+  it('releases the operation id after a definitive failure', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    let attempt = 0
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      sent.push(JSON.parse(config.data))
+      attempt += 1
+      return attempt === 1 ? [500, { detail: 'boom' }] : [200, {
+        status: 'applied', action: 'LOCK_USER', details: {}, enforcement: 'applied',
+      }]
+    })
+    // The first answer is a server error: it is DEFINITIVE, so the next
+    // attempt is a NEW operation with a NEW identity.
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+    await waitFor(() => expect(sent.length).toBe(1))
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+    await waitFor(() => expect(sent.length).toBe(2))
+
+    // A definitive end releases the identity: the retry is a new operation.
+    expect(sent[0].operation_id).toBeTruthy()
+    expect(sent[1].operation_id).toBeTruthy()
+    expect(sent[1].operation_id).not.toBe(sent[0].operation_id)
+  })
+
+  it('retains the operation id when the request is lost in transport', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    let attempt = 0
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      sent.push(JSON.parse(config.data))
+      attempt += 1
+      if (attempt === 1) return [0, 0, undefined] // network error: no answer
+      return [200, {
+        status: 'applied', action: 'LOCK_USER', details: {}, enforcement: 'applied',
+      }]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+    await waitFor(() => expect(sent.length).toBe(1))
+
+    // No answer reached the client, so the operation may have been
+    // committed: the retry must reuse the SAME identity.
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+    await waitFor(() => expect(sent.length).toBe(2))
+
+    expect(sent[0].operation_id).toBeTruthy()
+    expect(sent[1].operation_id).toBe(sent[0].operation_id)
   })
 
   it('surfaces a 409 conflict when the alert was already closed', async () => {    mockReads()

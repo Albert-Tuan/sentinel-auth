@@ -29,8 +29,12 @@ import { StatusBadge } from '@/shared/components/StatusBadge'
 
 import { AlertActionPanel } from '@/features/alerts/components/AlertActionPanel'
 import { AlertEvidencePanel } from '@/features/alerts/components/AlertEvidencePanel'
+import { ManagerReviewPanel } from '@/features/alerts/components/ManagerReviewPanel'
+import { SocInvestigationPanel } from '@/features/alerts/components/SocInvestigationPanel'
 import { TimelineFeed } from '@/features/alerts/components/TimelineFeed'
 import { PATHS } from '@/app/router/paths'
+import { useAuthContext } from '@/app/providers/useAuthContext'
+import { canMutateAlerts, canReviewPolicies } from '@/app/router/policy'
 import {
   fetchAlert,
   fetchAlertEvidence,
@@ -42,6 +46,11 @@ import type { AlertItem } from '@/types/api'
 
 export function AlertDetailPage() {
   const { alertId } = useParams<{ alertId: string }>()
+  const { roles } = useAuthContext()
+  // M16: the SOC owns the investigation, the Manager owns the review. Each
+  // panel is rendered only for the role that can actually use it.
+  const isSoc = canMutateAlerts(roles)
+  const isManager = canReviewPolicies(roles)
 
   const alertQuery = useQuery({
     queryKey: ['alerts', 'detail', alertId],
@@ -112,6 +121,10 @@ export function AlertDetailPage() {
       {alert && <AlertOverview alert={alert} />}
 
       {alert && <AlertActionPanel alert={alert} />}
+
+      {alert && isSoc && <SocInvestigationPanel alert={alert} />}
+
+      {alert && isManager && <ManagerReviewPanel alert={alert} />}
 
       <section aria-labelledby="alert-evidence-heading" className="flex flex-col gap-3">
         <h2 id="alert-evidence-heading" className="text-sm font-semibold text-text">

@@ -68,12 +68,19 @@ test.describe('E2E-04 — Protective actions', () => {
     await dialog.getByLabel('Lý do', { exact: true }).fill('M13.2 E2E-04 — force the MFA.')
     await dialog.getByRole('button', { name: 'Chạy hành động' }).click()
 
-    // The action was accepted: the alert's timeline records it.
+    // The action was accepted: the panel reports the typed enforcement
+    // outcome, and the alert's timeline records the applied event.
     //
     // `.first()` for the same reason as below: every run appends one more
     // event to the same alert.
     await expect(
-      page.getByText(/Security action applied: REQUIRE_MFA/).first(),
+      page.getByText('HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG').first(),
+    ).toBeVisible({ timeout: 20_000 })
+    await expect(
+      page.getByText(/REQUIRE_MFA · kết quả thực thi:/).first(),
+    ).toBeVisible({ timeout: 20_000 })
+    await expect(
+      page.getByText(/Protective action applied: REQUIRE_MFA/).first(),
     ).toBeVisible({ timeout: 20_000 })
 
     // --- the Core state, proven BEHAVIOURALLY ----------------------------
@@ -127,7 +134,7 @@ test.describe('E2E-04 — Protective actions', () => {
     // holds several copies of the note.  The assertion is about the
     // presence of the record, not about how many times the suite ran.
     await expect(
-      page.getByText(/Security action REQUIRE_MFA was NOT enforced/).first(),
+      page.getByText(/Protective action REQUIRE_MFA was NOT enforced by Core/).first(),
     ).toBeVisible({ timeout: 20_000 })
 
     // The client keeps working after the failure.
