@@ -1,22 +1,22 @@
 # M16 — 07 — Test Report
 
-All counts below are from the M16-R1 run on the local disposable PostgreSQL
+All counts below are from the M16-R2 run on the local disposable PostgreSQL
 matrix (`POSTGRES_HOST=127.0.0.1`, `M14_ALLOW_DISPOSABLE_DATABASES=1`).
 
 ## Backend (SQLite application layer)
 
 | Suite | Result |
 |---|---|
-| `tests/test_m16_alert_governance.py` (INV-01..14, 17..21, 23..24) | 74 passed |
+| `tests/test_m16_alert_governance.py` (INV-01..14, 17..21, 23..24) | 75 passed |
 | `tests/test_m14_rbac.py`, `tests/test_m14_soc_refusal.py`, `tests/test_rbac.py` | passed |
 | `tests/test_alert_actions.py` | passed |
-| `tests/test_detection_analytics.py`, `tests/test_manager_analytics.py` | passed |
+| `tests/test_detection_analytics.py`, `tests/test_manager_analytics.py` | 202 passed |
 
 ## Backend (real PostgreSQL)
 
 | Suite | Result |
 |---|---|
-| `tests/test_m16_concurrency_acceptance.py` | 15 passed |
+| `tests/test_m16_concurrency_acceptance.py` | 20 passed (5 route-level tests on real FastAPI + PostgreSQL) |
 | `tests/test_m16_migration_acceptance.py` | 14 passed |
 | `tests/test_m15_migration_acceptance.py` | passed |
 | `tests/test_postgres_topology.py` | passed |
@@ -24,7 +24,7 @@ matrix (`POSTGRES_HOST=127.0.0.1`, `M14_ALLOW_DISPOSABLE_DATABASES=1`).
 
 ## Full backend suite
 
-`1804 passed, 58 skipped` (the skips are PostgreSQL-dependent modules that
+`1810 passed, 58 skipped` (the skips are PostgreSQL-dependent modules that
 report NOT RUN when the disposable databases are not configured; they pass
 when the environment is complete, as above).
 
@@ -33,9 +33,10 @@ when the environment is complete, as above).
 | Check | Result |
 |---|---|
 | `tsc -b --noEmit` | clean |
+| `tsc --noEmit -p tsconfig.e2e.json` | clean |
 | `eslint` | clean |
 | `vite build` | success |
-| `vitest run src/features/alerts src/features/manager` | 91 passed (6 files) |
+| `vitest run` (all) | 334 passed (23 files) |
 
 ## Bootstrap topology
 
@@ -70,7 +71,7 @@ tables + the `local_ml_stats` view. Combined legacy database: 28 base tables.
 | INV-21 | Timeline/closure attribution is authentic | `TestInv21TimelineAuthenticity` |
 | INV-22 | Legacy migration preserves history, fabricates no approval | `test_m16_migration_acceptance.py` |
 | INV-23 | Frontend/analytics reflect lifecycle, permissions, conclusions | `manager.test.tsx`, `alertMutations.test.tsx`, `test_detection_analytics.py`, `test_manager_analytics.py` |
-| INV-24 | M14/M15 and unrelated contracts remain protected | full backend suite (1804 passed) |
+| INV-24 | M14/M15 and unrelated contracts remain protected | full backend suite (1810 passed) |
 
 ## Notes
 
@@ -81,3 +82,14 @@ tables + the `local_ml_stats` view. Combined legacy database: 28 base tables.
   protected by the partial unique index `uq_alert_timeline_operation`
   (`(alert_id, operation_id)` where `event_type = 'action_attempted'`): a
   concurrent duplicate delivery loses the insert instead of enforcing twice.
+* The action route answers with a machine-readable operation state
+  (`X-Sentinel-Operation-State`: `applied` | `already_applied` |
+  `in_progress` | `refused` | `failed` | `unknown` | `operation_conflict`),
+  so the SOC UI never has to parse a human message to tell a business
+  refusal from a network failure. The client keeps the operation id only for
+  an uncertain outcome (`unknown` / `in_progress` / no answer) and releases
+  it after a definitive end.
+* The investigation snapshot records the round it belongs to: the round is
+  passed to `_alert_evidence_snapshot` explicitly, because
+  `alert.investigation_round` still holds the PREVIOUS round at submission
+  time (the off-by-one that made round 1 record round 0).

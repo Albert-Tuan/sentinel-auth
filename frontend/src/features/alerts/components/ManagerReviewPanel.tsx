@@ -161,6 +161,42 @@ export function ManagerReviewPanel({ alert }: ManagerReviewPanelProps) {
             </div>
           )}
 
+          {/*
+            The evidence the SOC SAW at submission time, frozen with this
+            round. It is deliberately separate from the live `/evidence`
+            view: the live one has moved on since, and the Manager decides
+            on THIS round, so the two must never be blended.
+          */}
+          <div className="flex flex-col gap-2 border-t border-border pt-4">
+            <p className="heading-ops text-text">
+              Bằng chứng tại thời điểm gửi (vòng #{latest.round_number})
+            </p>
+            <p className="text-xs text-text-muted">
+              Đây là ảnh chụp bằng chứng được đóng băng cùng vòng điều tra này,
+              không phải dữ liệu hiện tại của cảnh báo.
+            </p>
+            {latest.evidence_snapshot ? (
+              <pre className="max-h-72 overflow-auto border border-border bg-surface-sunken p-3 text-xs text-text">
+                {JSON.stringify(latest.evidence_snapshot, null, 2)}
+              </pre>
+            ) : (
+              <p className="text-sm text-text-muted">Không có ảnh chụp bằng chứng.</p>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <p className="heading-ops text-text">Hành động đã thực hiện</p>
+            {latest.actions_taken && latest.actions_taken.length > 0 ? (
+              <pre className="max-h-72 overflow-auto border border-border bg-surface-sunken p-3 text-xs text-text">
+                {JSON.stringify(latest.actions_taken, null, 2)}
+              </pre>
+            ) : (
+              <p className="text-sm text-text-muted">
+                Không có hành động nào được ghi nhận cho vòng này.
+              </p>
+            )}
+          </div>
+
           {/* --- Approve ------------------------------------------------ */}
           <div className="flex flex-col gap-3 border-t border-border pt-4">
             <label htmlFor="review-comment" className="label-ops text-text-muted">

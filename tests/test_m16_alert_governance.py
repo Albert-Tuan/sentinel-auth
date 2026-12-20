@@ -342,6 +342,14 @@ class TestInv04Validation:
 # =============================================================================
 
 class TestInv05Immutability:
+    def test_the_snapshot_records_the_round_it_belongs_to(self, client, db, alert, analyst):
+        """Round 1 is recorded as round 1, not as the pre-submission round 0."""
+        inv_id = _prepare_pending(client, db, alert, analyst)
+        db.expire_all()
+        row = db.query(AlertInvestigation).filter(AlertInvestigation.id == uuid.UUID(str(inv_id))).first()
+        assert row.round_number == 1
+        assert row.evidence_snapshot["investigation_round"] == row.round_number
+
     def test_the_submitted_snapshot_is_frozen(self, client, db, alert, analyst):
         inv_id = _prepare_pending(client, db, alert, analyst)
         db.expire_all()

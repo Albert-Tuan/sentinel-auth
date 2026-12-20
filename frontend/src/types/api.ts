@@ -455,6 +455,16 @@ export interface AlertResolveRequest {
 export interface AlertAssignRequest {
   assigned_to_id: string
   notes?: string | null
+  /**
+   * The assignment the client saw when it opened the dialog (M16 optimistic
+   * concurrency). The backend compares it with the locked row and answers
+   * 409 when another analyst reassigned the alert in the meantime, instead
+   * of silently overwriting that assignment.
+   *
+   * `null` means "I saw the alert unassigned". Omitting it disables the
+   * check, so it is always sent.
+   */
+  expected_assigned_to_id?: string | null
 }
 
 export interface AlertActionRequest {

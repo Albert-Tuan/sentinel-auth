@@ -157,10 +157,18 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
       assignAlert(alert.id, {
         assigned_to_id: assignee.trim(),
         notes: notes.trim() ? notes.trim() : null,
+        // The assignment this analyst SAW: the backend answers 409 instead
+        // of overwriting a reassignment made in the meantime.
+        expected_assigned_to_id: alert.assigned_to_id || null,
       }),
     onSuccess: async () => {
       setAssignOpen(false)
       setAssignee('')
+      await invalidateAlerts()
+    },
+    onError: async () => {
+      // A 409 means someone else reassigned the alert: re-read it so the
+      // next attempt sends the CURRENT assignment as its expected token.
       await invalidateAlerts()
     },
   })
@@ -216,15 +224,24 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
      */
     onError: async (error) => {
       setActionOpen(false)
-      // Only an UNCERTAIN outcome keeps the identity. A definitive end
-      // (refusal, failure) releases it, because retrying those is a new
-      // operation. An `unknown` outcome (504) or a transport failure with no
-      // answer keeps it: the request may have been committed, so the retry
-      // must be the SAME operation and cannot enforce twice.
+      // Only an UNCERTAIN outcome keeps the identity. The backend marks it
+      // machine-readably in `X-Sentinel-Operation-State`:
+      //   - `unknown`  (504) or no answer at all -> keep it: the request may
+      //     have been committed, so the retry must be the SAME operation;
+      //   - `in_progress` -> keep it: the operation is still running;
+      //   - `refused` / `failed` / `operation_conflict` -> release it: those
+      //     are definitive ends, and retrying them is a NEW operation.
       const apiError = toApiError(error)
-      if (apiError.operationId) {
+      const uncertain =
+        apiError.operationState === 'unknown' ||
+        apiError.operationState === 'in_progress' ||
+        (apiError.operationState === undefined &&
+          (apiError.status === 504 ||
+            apiError.kind === 'network' ||
+            apiError.kind === 'cancelled'))
+      if (uncertain && apiError.operationId) {
         setOperation({ id: apiError.operationId, action })
-      } else if (apiError.kind === 'network' || apiError.kind === 'cancelled') {
+      } else if (uncertain) {
         // No answer reached us at all: the identity minted for this attempt
         // is retained unchanged, never discarded.
       } else {
@@ -425,10 +442,22 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
       />
 
       {assignMutation.isError && (
-        <ErrorState
-          title="Không thể giao cảnh báo"
-          message={toApiError(assignMutation.error).userMessage}
-        />
+        <div className="flex flex-col gap-2">
+          <ErrorState
+            title={
+              toApiError(assignMutation.error).status === 409
+                ? 'Phân công đã thay đổi'
+                : 'Không thể giao cảnh báo'
+            }
+            message={toApiError(assignMutation.error).userMessage}
+          />
+          {toApiError(assignMutation.error).status === 409 && (
+            <p className="text-xs text-text-muted">
+              Một analyst khác vừa được gán cảnh báo này. Dữ liệu đã được làm
+              mới — mở lại hộp thoại để giao theo phân công hiện tại.
+            </p>
+          )}
+        </div>
       )}
 
       {/* --- Protective action ------------------------------------------ */}
@@ -532,6 +561,11 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
  * success. Core did not answer in time, so the action MAY have been applied.
  * The notice says exactly that and offers the operation id for a retry that
  * cannot enforce the action twice.
+ *
+ * The branch is chosen from the machine-readable operation state the backend
+ * sends (`X-Sentinel-Operation-State`), never from the HTTP status alone: a
+ * 409 can be a business refusal, a reused operation id, or an operation that
+ * is still in progress, and those are three different messages.
  */
 function ActionFailureNotice({
   error,
@@ -541,9 +575,16 @@ function ActionFailureNotice({
   operationId: string | null
 }) {
   const apiError = toApiError(error)
-  const notApplied = apiError.status === 502
-  const refused = apiError.status === 409
-  const unknown = apiError.status === 504
+  const state = apiError.operationState
+  const unknown =
+    state === 'unknown' || (state === undefined && apiError.status === 504)
+  const refused =
+    state === 'refused' ||
+    (state === undefined && apiError.status === 409)
+  const inProgress = state === 'in_progress'
+  const idConflict = state === 'operation_conflict'
+  const notApplied =
+    !unknown && !refused && !inProgress && !idConflict && apiError.status === 502
 
   return (
     <div
@@ -553,11 +594,15 @@ function ActionFailureNotice({
       <p className="heading-ops text-danger">
         {unknown
           ? 'KHÔNG XÁC ĐỊNH ĐƯỢC KẾT QUẢ'
-          : refused
-            ? 'HÀNH ĐỘNG BỊ TỪ CHỐI'
-            : notApplied
-              ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG'
-              : 'Không thể chạy hành động'}
+          : inProgress
+            ? 'THAO TÁC ĐANG CHẠY'
+            : idConflict
+              ? 'MÃ THAO TÁC ĐÃ DÙNG CHO HÀNH ĐỘNG KHÁC'
+              : refused
+                ? 'HÀNH ĐỘNG BỊ TỪ CHỐI'
+                : notApplied
+                  ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG'
+                  : 'Không thể chạy hành động'}
       </p>
       <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
       {unknown && (
@@ -572,6 +617,27 @@ function ActionFailureNotice({
             </>
           ) : null}{' '}
           để hệ thống hội tụ về đúng một kết quả.
+        </p>
+      )}
+      {inProgress && (
+        <p className="mt-2 text-text-muted">
+          Một lần gửi khác của cùng thao tác vẫn đang chạy. Hành động{' '}
+          <strong>chưa</strong> được xác nhận là đã áp dụng. Thử lại sau với
+          cùng mã thao tác
+          {operationId ? (
+            <>
+              {' '}
+              <code className="telemetry">{operationId}</code>
+            </>
+          ) : null}{' '}
+          để xem kết quả thay vì thực thi lần hai.
+        </p>
+      )}
+      {idConflict && (
+        <p className="mt-2 text-text-muted">
+          Mã thao tác này đã gắn với một hành động bảo vệ khác. Hành động{' '}
+          <strong>chưa</strong> được áp dụng. Chọn đúng hành động đã dùng, hoặc
+          bắt đầu một thao tác mới.
         </p>
       )}
       {refused && (

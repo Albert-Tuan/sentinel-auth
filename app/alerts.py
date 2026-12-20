@@ -321,6 +321,11 @@ class AlertActionResponse(BaseModel):
     enforcement: Optional[str] = None
     #: the durable identity of the logical operation (reuse it to retry)
     operation_id: Optional[str] = None
+    #: stable, machine-readable operation state, so the client never has to
+    #: parse a human message to tell these apart:
+    #: ``applied`` | ``already_applied`` | ``in_progress`` | ``refused`` |
+    #: ``failed`` | ``unknown`` | ``operation_conflict``
+    operation_state: Optional[str] = None
 
 
 # --- M16: investigation / review contracts --------------------------------
@@ -857,6 +862,127 @@ async def get_reviews(
     return [ReviewItem.model_validate(_review_to_dict(r)) for r in rows]
 
 
+def _operation_evidence(db: OrmSession, alert_id: UUID, operation_id: str):
+    """The newest evidence of one operation, if any."""
+    return (
+        db.query(AlertTimeline)
+        .filter(
+            AlertTimeline.alert_id == alert_id,
+            AlertTimeline.operation_id == operation_id,
+            AlertTimeline.event_type.in_((
+                TimelineEventType.ACTION_ATTEMPTED,
+                TimelineEventType.ACTION_APPLIED,
+                TimelineEventType.ACTION_REFUSED,
+                TimelineEventType.ACTION_FAILED,
+                TimelineEventType.ACTION_UNKNOWN,
+            )),
+        )
+        .order_by(AlertTimeline.created_at.desc())
+        .first()
+    )
+
+
+def _classify_previous_operation(
+    previous, action, operation_id: str, *, concurrent_delivery: bool = False
+) -> None:
+    """Decide what a repeated delivery of ``operation_id`` may do.
+
+    * a DIFFERENT action -> 409 (the id is bound to one operation);
+    * a final APPLIED outcome -> ``already_applied`` (a no-op replay);
+    * a final REFUSED outcome -> 409 with the stable D11 reason when known;
+    * a final FAILED outcome -> 502 (definitive, nothing was applied);
+    * ATTEMPTED or UNKNOWN -> return, so the caller retries with the SAME
+      identity: the outcome is not known and the retry converges.
+
+    ``concurrent_delivery`` marks the duplicate-REGISTRATION path: there a
+    second delivery raced the first one that is still running, so an
+    ATTEMPTED/UNKNOWN operation is ``in_progress`` (409) instead of a retry
+    that would enforce the action twice.  A sequential retry after a 504
+    takes the pre-check path and converges.
+    """
+    if previous.new_value != action.value:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} was already used for "
+                f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
+            ),
+            headers={
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "operation_conflict",
+            },
+        )
+    event = previous.event_type
+    if event == TimelineEventType.ACTION_APPLIED:
+        raise _OperationAlreadyApplied(operation_id)
+    if event == TimelineEventType.ACTION_REFUSED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} was already refused by Core. "
+                "Start a new operation to try again."
+            ),
+            headers={
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "refused",
+            },
+        )
+    if event == TimelineEventType.ACTION_FAILED:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"operation_id {operation_id!r} already failed definitively; "
+                "Core did not apply it. Start a new operation to try again."
+            ),
+            headers={
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "failed",
+            },
+        )
+    # ATTEMPTED or UNKNOWN: the outcome is not known.  A concurrent delivery
+    # must wait (the first one is still running); a sequential retry goes on
+    # with the SAME identity - the same Core idempotency key - and converges.
+    if concurrent_delivery:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} is already in progress. "
+                "Retry later with the same operation_id to observe its outcome."
+            ),
+            headers={
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "in_progress",
+            },
+        )
+
+
+class _OperationAlreadyApplied(Exception):
+    """Internal signal: the operation already succeeded; return the replay."""
+
+    def __init__(self, operation_id: str) -> None:
+        self.operation_id = operation_id
+
+
+def _is_operation_registration_conflict(exc: BaseException) -> bool:
+    """True ONLY for the registration's own unique violation.
+
+    SQLSTATE 23505 AND the constraint ``uq_alert_timeline_operation``.  Any
+    other integrity error (a foreign key, a CHECK, another unique index) is a
+    real failure and is re-raised, never reported as a duplicate operation.
+    """
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+    if constraint:
+        return constraint == "uq_alert_timeline_operation"
+    # SQLite (the application test matrix) has no constraint name in the
+    # error: its message names the index instead.
+    return "uq_alert_timeline_operation" in str(orig)
+
+
 @router.post("/alerts/{alert_id}/actions")
 async def request_security_action(
     alert_id: UUID,
@@ -916,102 +1042,72 @@ async def request_security_action(
     client_ip = get_client_ip(ctx.request) if ctx.request else None
     operation_id = request.operation_id or f"op-{uuid4()}"
 
-    # --- operation identity: no conflicting reuse, no silent duplicate ----
-    previous = (
-        db.query(AlertTimeline)
-        .filter(
-            AlertTimeline.alert_id == alert_id,
-            AlertTimeline.operation_id == operation_id,
-            AlertTimeline.event_type.in_((
-                TimelineEventType.ACTION_ATTEMPTED,
-                TimelineEventType.ACTION_APPLIED,
-                TimelineEventType.ACTION_REFUSED,
-                TimelineEventType.ACTION_FAILED,
-                TimelineEventType.ACTION_UNKNOWN,
-            )),
-        )
-        .order_by(AlertTimeline.created_at.desc())
-        .first()
-    )
+    # --- operation identity: ONE registration per (alert, operation_id) ---
+    # The action_attempted event registers the operation.  A later delivery
+    # of the same operation never registers again: it is classified from the
+    # evidence already recorded.
+    previous = _operation_evidence(db, alert_id, operation_id)
     if previous is not None:
-        if previous.new_value != action.value:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"operation_id {operation_id!r} was already used for "
-                    f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
-                ),
-            )
-        if previous.event_type == TimelineEventType.ACTION_APPLIED:
-            # A completed operation: replaying it is a no-op, not a new action.
+        try:
+            _classify_previous_operation(previous, action, operation_id)
+        except _OperationAlreadyApplied as replay:
             return AlertActionResponse(
                 status="already_applied",
                 action=action.value,
-                details={"operation_id": operation_id, "deduplicated": True},
+                details={"operation_id": replay.operation_id, "deduplicated": True},
                 enforcement="applied",
-                operation_id=operation_id,
+                operation_id=replay.operation_id,
+                operation_state="already_applied",
             )
-        if previous.event_type == TimelineEventType.ACTION_REFUSED:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"operation_id {operation_id!r} was already refused by Core. "
-                    "Start a new operation to try again."
-                ),
-            )
-        # APPLIED is handled above; ATTEMPTED / UNKNOWN fall through and retry
-        # with the SAME identity, which is exactly what an uncertain outcome
-        # requires.
-
-    _create_timeline_event(
-        db=db,
-        alert_id=alert_id,
-        event_type=TimelineEventType.ACTION_ATTEMPTED,
-        actor_id=actor_id,
-        actor_type="user",
-        new_value=action.value,
-        comment=f"Requested {action.value}. Reason: {request.reason}",
-        ip_address=client_ip,
-        operation_id=operation_id,
-    )
-    try:
-        db.commit()
-    except IntegrityError:
-        # A concurrent delivery registered this SAME operation first
-        # (uq_alert_timeline_operation).  This one must not enforce again.
-        db.rollback()
-        previous = (
-            db.query(AlertTimeline)
-            .filter(
-                AlertTimeline.alert_id == alert_id,
-                AlertTimeline.operation_id == operation_id,
-                AlertTimeline.event_type.in_((
-                    TimelineEventType.ACTION_ATTEMPTED,
-                    TimelineEventType.ACTION_APPLIED,
-                    TimelineEventType.ACTION_REFUSED,
-                    TimelineEventType.ACTION_FAILED,
-                    TimelineEventType.ACTION_UNKNOWN,
-                )),
-            )
-            .order_by(AlertTimeline.created_at.desc())
-            .first()
+    else:
+        _create_timeline_event(
+            db=db,
+            alert_id=alert_id,
+            event_type=TimelineEventType.ACTION_ATTEMPTED,
+            actor_id=actor_id,
+            actor_type="user",
+            new_value=action.value,
+            comment=f"Requested {action.value}. Reason: {request.reason}",
+            ip_address=client_ip,
+            operation_id=operation_id,
         )
-        if previous is not None and previous.new_value != action.value:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"operation_id {operation_id!r} was already used for "
-                    f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
-                ),
-            )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"operation_id {operation_id!r} is already in progress or completed. "
-                "Retry later with the same operation_id to observe its outcome."
-            ),
-            headers={"X-Sentinel-Operation-Id": operation_id},
-        )
+        try:
+            # The flush is explicit so the registration's unique violation
+            # is caught HERE (a later query would autoflush it instead).
+            db.flush()
+            db.commit()
+        except IntegrityError as exc:
+            # ONLY SQLSTATE 23505 on uq_alert_timeline_operation is a
+            # duplicate registration.  Anything else is a real failure.
+            db.rollback()
+            if not _is_operation_registration_conflict(exc):
+                raise
+            previous = _operation_evidence(db, alert_id, operation_id)
+            if previous is None:  # pragma: no cover - the winner rolled back
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"operation_id {operation_id!r} is already in progress. "
+                        "Retry later with the same operation_id to observe its outcome."
+                    ),
+                    headers={
+                        "X-Sentinel-Operation-Id": operation_id,
+                        "X-Sentinel-Operation-State": "in_progress",
+                    },
+                )
+            try:
+                _classify_previous_operation(
+                    previous, action, operation_id, concurrent_delivery=True
+                )
+            except _OperationAlreadyApplied as replay:
+                return AlertActionResponse(
+                    status="already_applied",
+                    action=action.value,
+                    details={"operation_id": replay.operation_id, "deduplicated": True},
+                    enforcement="applied",
+                    operation_id=replay.operation_id,
+                    operation_state="already_applied",
+                )
 
     outcome = await internal_client.enforce_action_in_core_detailed(
         action.value,
@@ -1046,6 +1142,7 @@ async def request_security_action(
             details=details,
             enforcement="applied",
             operation_id=operation_id,
+            operation_state="applied",
         )
 
     if outcome.refused:
@@ -1072,7 +1169,11 @@ async def request_security_action(
                 f"Core refused the {action.value} action ({outcome.refusal_reason}). "
                 "The protective action was NOT applied."
             ),
-            headers={REFUSAL_REASON_HEADER: outcome.refusal_reason},
+            headers={
+                REFUSAL_REASON_HEADER: outcome.refusal_reason,
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "refused",
+            },
         )
 
     if outcome.unknown:
@@ -1103,7 +1204,10 @@ async def request_security_action(
                 f"answer in time. It may have been applied. Retry with the same "
                 f"operation_id ({operation_id!r})."
             ),
-            headers={"X-Sentinel-Operation-Id": operation_id},
+            headers={
+                "X-Sentinel-Operation-Id": operation_id,
+                "X-Sentinel-Operation-State": "unknown",
+            },
         )
 
     # Definitive failure: Core answered with an error, or the secret is missing.
@@ -1135,7 +1239,10 @@ async def request_security_action(
             f"Core did not apply the {action.value} action. "
             "The protective action was NOT enforced."
         ),
-        headers={"X-Sentinel-Operation-Id": operation_id},
+        headers={
+            "X-Sentinel-Operation-Id": operation_id,
+            "X-Sentinel-Operation-State": "failed",
+        },
     )
 
 

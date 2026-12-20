@@ -348,9 +348,10 @@ def main() -> int:
               sorted((body.get("by_risk_level") or {})) ==
               ["critical", "high", "low", "medium"],
               json.dumps(body.get("by_risk_level")))
-        check("alerts  by_status has the 4 canonical status keys",
+        check("alerts  by_status has the 7 canonical status keys",
               sorted((body.get("by_status") or {})) ==
-              ["acknowledged", "false_positive", "open", "resolved"],
+              ["acknowledged", "false_positive", "in_progress", "open",
+               "pending_review", "reopened", "resolved"],
               json.dumps(body.get("by_status")))
         check("alerts  the backlog is present",
               isinstance(body.get("backlog"), dict),

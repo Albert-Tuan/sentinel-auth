@@ -461,7 +461,9 @@ def start_investigation(db: OrmSession, ctx: AuthContext, alert_id: UUID) -> Ale
     return alert
 
 
-def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
+def _alert_evidence_snapshot(
+    db: OrmSession, alert: Alert, *, investigation_round: Optional[int] = None
+) -> Dict[str, Any]:
     """The Detection evidence available NOW, captured at submission time.
 
     It is a snapshot so later changes to the mutable risk assessment cannot
@@ -469,6 +471,11 @@ def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
     pins the alert/subject identity, the login event, the risk-assessment
     values and the policy reference, so the Manager can compare this exact
     snapshot with the later live evidence.
+
+    ``investigation_round`` is the round this snapshot belongs to, passed
+    explicitly by the caller: at submission time the round row does not exist
+    yet and ``alert.investigation_round`` still holds the PREVIOUS round, so
+    reading it here would record round N-1 for the round-N submission.
     """
     attempt = (
         db.query(LoginAttempt).filter(LoginAttempt.id == alert.login_attempt_id).first()
@@ -491,7 +498,11 @@ def _alert_evidence_snapshot(db: OrmSession, alert: Alert) -> Dict[str, Any]:
         "policy_id": _as_str(alert.policy_id),
         "subject_user_id": _as_str(attempt.user_id) if attempt is not None else None,
         "subject_username": attempt.username_attempted if attempt is not None else None,
-        "investigation_round": int(alert.investigation_round or 0),
+        "investigation_round": int(
+            investigation_round
+            if investigation_round is not None
+            else (alert.investigation_round or 0)
+        ),
         # Always present so a reader has a stable shape; None when the attempt
         # has no risk assessment.
         "risk_assessment": None,
@@ -622,7 +633,9 @@ def submit_investigation(
         subject_username=attempt.username_attempted if attempt is not None else None,
         summary=summary,
         reasoning=reasoning,
-        evidence_snapshot=_alert_evidence_snapshot(db, alert),
+        evidence_snapshot=_alert_evidence_snapshot(
+            db, alert, investigation_round=round_number
+        ),
         actions_taken=enforcement,
         no_action_rationale=_clean(no_action_rationale) or None,
         proposed_conclusion=proposed_conclusion,

@@ -55,8 +55,11 @@ async function prepareOwnedAlert(
   return analystSession.accessToken
 }
 
-/** Submit the first round through the UI; returns nothing, asserts the freeze. */
-async function submitRound(page: import('@playwright/test').Page) {
+/** Submit a round through the UI; asserts the freeze and the round number. */
+async function submitRound(
+  page: import('@playwright/test').Page,
+  round: number,
+) {
   await page.getByRole('button', { name: 'Bắt đầu điều tra' }).click()
   await expect(page.getByLabel('Tóm tắt điều tra')).toBeVisible({ timeout: 15_000 })
   await page.getByLabel('Tóm tắt điều tra').fill('E2E-12: đăng nhập bất thường')
@@ -66,7 +69,7 @@ async function submitRound(page: import('@playwright/test').Page) {
     .fill('E2E-12: chưa thực hiện hành động bảo vệ nào.')
   await page.getByRole('button', { name: 'Gửi Manager xem xét' }).click()
   await expect(page.getByText('Chờ xem xét').first()).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByText(/Vòng điều tra #1 đã gửi/)).toBeVisible({
+  await expect(page.getByText(new RegExp(`Vòng điều tra #${round} đã gửi`))).toBeVisible({
     timeout: 15_000,
   })
 }
@@ -82,8 +85,8 @@ test.describe('E2E-12 — M16 governance', () => {
     // --- the SOC submits round 1 -----------------------------------------
     await loginAndWait(page, manifest, 'analyst')
     await navigateTo(page, '/alerts')
-    await openAlertDetail(page, alert.alert_id, '(e2e-12)')
-    await submitRound(page)
+    await openAlertDetail(page, alert.alert_id, '(e2e-12-m16)')
+    await submitRound(page, 1)
 
     // The round is frozen and the SOC has no decision control.
     await expect(page.getByLabel('Tóm tắt điều tra')).toHaveCount(0)
@@ -95,7 +98,11 @@ test.describe('E2E-12 — M16 governance', () => {
       token: analystToken,
     })
     expect(investigations.status, investigations.raw).toBe(200)
-    const investigationId = investigations.body?.[0]?.id
+    const investigationRows = (investigations.body ?? []) as Array<{
+      id: string
+      summary: string
+    }>
+    const investigationId = investigationRows[0]?.id
     expect(investigationId).toBeTruthy()
     const socDecision = await apiRequest(`/alerts/${alert.alert_id}/approve`, {
       method: 'POST',
@@ -107,7 +114,7 @@ test.describe('E2E-12 — M16 governance', () => {
     // --- the Manager requests a reinvestigation, then approves -----------
     await loginAndWait(page, manifest, 'manager')
     await navigateTo(page, '/alerts')
-    await openAlertDetail(page, alert.alert_id, '(e2e-12)')
+    await openAlertDetail(page, alert.alert_id, '(e2e-12-m16)')
     await expect(page.getByRole('heading', { name: 'Manager xem xét' }))
       .toBeVisible({ timeout: 15_000 })
     await page.getByLabel('Yêu cầu điều tra lại').fill('E2E-12: làm rõ nguồn IP.')
@@ -115,22 +122,30 @@ test.describe('E2E-12 — M16 governance', () => {
     await expect(page.getByText('Điều tra lại').first()).toBeVisible({ timeout: 15_000 })
 
     // Round 1 survives the reopening: it is still the submitted evidence.
+    const managerSession = await apiLogin(
+      manifest.core.users.manager.username,
+      passwordOf('manager'),
+    )
     const afterReopen = await apiRequest(`/alerts/${alert.alert_id}/investigations`, {
-      token: (await apiLogin(manifest.core.users.manager.username, passwordOf('manager'))).accessToken,
+      token: managerSession.accessToken,
     })
     expect(afterReopen.status, afterReopen.raw).toBe(200)
-    expect(afterReopen.body?.[0]?.id).toBe(investigationId)
-    expect(afterReopen.body?.[0]?.summary).toBe('E2E-12: đăng nhập bất thường')
+    const reopenedRows = (afterReopen.body ?? []) as Array<{
+      id: string
+      summary: string
+    }>
+    expect(reopenedRows[0]?.id).toBe(investigationId)
+    expect(reopenedRows[0]?.summary).toBe('E2E-12: đăng nhập bất thường')
 
     // --- round 2 is submitted and APPROVED by the Manager ----------------
     await loginAndWait(page, manifest, 'analyst')
     await navigateTo(page, '/alerts')
-    await openAlertDetail(page, alert.alert_id, '(e2e-12)')
-    await submitRound(page)
+    await openAlertDetail(page, alert.alert_id, '(e2e-12-m16)')
+    await submitRound(page, 2)
 
     await loginAndWait(page, manifest, 'manager')
     await navigateTo(page, '/alerts')
-    await openAlertDetail(page, alert.alert_id, '(e2e-12)')
+    await openAlertDetail(page, alert.alert_id, '(e2e-12-m16)')
     await expect(page.getByRole('heading', { name: 'Manager xem xét' }))
       .toBeVisible({ timeout: 15_000 })
     await page.getByRole('button', { name: 'Phê duyệt kết luận' }).click()
@@ -139,18 +154,18 @@ test.describe('E2E-12 — M16 governance', () => {
     })
 
     // The server agrees: the alert is terminal and exactly one review exists.
-    const managerToken = (
-      await apiLogin(manifest.core.users.manager.username, passwordOf('manager'))
-    ).accessToken
+    const managerToken = managerSession.accessToken
     const alertState = await apiRequest(`/alerts/${alert.alert_id}`, {
       token: managerToken,
     })
-    expect(['resolved', 'false_positive']).toContain(alertState.body?.status)
+    expect(['resolved', 'false_positive']).toContain(
+      (alertState.body as { status?: string } | null)?.status,
+    )
     const reviews = await apiRequest(`/alerts/${alert.alert_id}/reviews`, {
       token: managerToken,
     })
-    expect(reviews.body?.filter((r: { decision: string }) => r.decision === 'approved'))
-      .toHaveLength(1)
+    const reviewRows = (reviews.body ?? []) as Array<{ decision: string }>
+    expect(reviewRows.filter((r) => r.decision === 'approved')).toHaveLength(1)
   })
 
   test('a LOCK_USER against the last SECURITY_ADMIN is refused with the D11 reason', async ({
@@ -168,13 +183,15 @@ test.describe('E2E-12 — M16 governance', () => {
 
     await loginAndWait(page, manifest, 'analyst')
     await navigateTo(page, '/alerts')
-    await openAlertDetail(page, alert.alert_id, '(e2e-12)')
-    await page.getByRole('button', { name: 'Khoá tài khoản' }).click()
-    await page
-      .getByLabel(/lý do|lý do/i)
-      .first()
-      .fill('E2E-12: D11 probe')
-    await page.getByRole('button', { name: /^Khoá|Xác nhận/i }).last().click()
+    await openAlertDetail(page, alert.alert_id, '(e2e-12-d11)')
+    // The action runs from the protective-action dialog: choose LOCK_USER,
+    // give the mandatory reason, then confirm.
+    await page.getByRole('button', { name: 'Hành động bảo vệ' }).click()
+    const actionDialog = page.getByRole('dialog')
+    await expect(actionDialog).toBeVisible({ timeout: 15_000 })
+    await actionDialog.locator('#alert-action').selectOption('LOCK_USER')
+    await actionDialog.locator('#alert-action-reason').fill('E2E-12: D11 probe')
+    await actionDialog.getByRole('button', { name: 'Chạy hành động' }).click()
 
     // The UI reports the Core refusal, never an applied action.
     await expect(page.getByText('HÀNH ĐỘNG BỊ TỪ CHỐI')).toBeVisible({
@@ -182,15 +199,15 @@ test.describe('E2E-12 — M16 governance', () => {
     })
 
     // The typed evidence: a refusal, and no applied event, for this alert.
-    const analystToken = await apiLogin(
+    const analystSession = await apiLogin(
       manifest.core.users.analyst.username,
       passwordOf('analyst'),
     )
     const timeline = await apiRequest(`/alerts/${alert.alert_id}/timeline`, {
-      token: analystToken,
+      token: analystSession.accessToken,
     })
     expect(timeline.status, timeline.raw).toBe(200)
-    const events: Array<{ event_type: string }> = timeline.body ?? []
+    const events = (timeline.body ?? []) as Array<{ event_type: string }>
     expect(events.some((event) => event.event_type === 'action_refused')).toBe(true)
     expect(events.some((event) => event.event_type === 'action_applied')).toBe(false)
   })

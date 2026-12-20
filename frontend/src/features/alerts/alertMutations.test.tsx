@@ -231,7 +231,41 @@ describe('S-21 Alert mutations', () => {
     )
 
     await waitFor(() => expect(body).not.toBeNull())
-    expect(body).toMatchObject({ assigned_to_id: VALID_ASSIGNEE })
+    expect(body).toMatchObject({
+      assigned_to_id: VALID_ASSIGNEE,
+      // The assignment the client saw (none) is the optimistic token.
+      expected_assigned_to_id: null,
+    })
+  })
+
+  it('explains a 409 assignment conflict instead of a blind overwrite', async () => {
+    mockReads({ assigned_to_id: VALID_ASSIGNEE })
+    mock.onPost(ENDPOINTS.alerts.assign(ALERT_ID)).reply(409, {
+      detail:
+        'The assignment changed since you read the alert ' +
+        "(expected '8f3c0000-0000-4000-8000-00000000000a', now 'other'). Re-read and retry.",
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /giao cho analyst/i }),
+    )
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(
+      within(dialog).getByLabelText(/uuid analyst/i),
+      '11111111-1111-4111-8111-111111111111',
+    )
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: /^giao$/i }),
+    )
+
+    // The conflict is named, and the analyst is told to re-read the alert.
+    expect(
+      await screen.findByText(/phân công đã thay đổi/i),
+    ).toBeInTheDocument()
+    expect(
+      await screen.findByText(/một analyst khác vừa được gán/i),
+    ).toBeInTheDocument()
   })
 
   it('reports a failed protective action as NOT applied', async () => {
@@ -312,6 +346,100 @@ describe('S-21 Alert mutations', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     // The alert queries (the timeline) were refreshed after the refusal.
     await waitFor(() => expect(timelineReads).toBeGreaterThan(readsBefore))
+  })
+
+  it('tells an in-progress operation apart from a refusal and keeps the id', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    let attempt = 0
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data)
+      sent.push(body)
+      attempt += 1
+      if (attempt === 1) {
+        return [
+          409,
+          { detail: 'operation is already in progress' },
+          {
+            'X-Sentinel-Operation-Id': body.operation_id,
+            'X-Sentinel-Operation-State': 'in_progress',
+          },
+        ]
+      }
+      return [200, {
+        status: 'applied', action: 'LOCK_USER', details: {},
+        enforcement: 'applied', operation_state: 'applied',
+      }]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    // It is neither a refusal nor a success: the operation is still running.
+    expect(await screen.findByText(/THAO TÁC ĐANG CHẠY/i)).toBeInTheDocument()
+    expect(screen.queryByText(/HÀNH ĐỘNG BỊ TỪ CHỐI/i)).not.toBeInTheDocument()
+
+    // The operation is still running, so the retry is the SAME operation.
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(sent[1].operation_id).toBe(sent[0].operation_id)
+  })
+
+  it('releases the operation id after a refusal', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    let attempt = 0
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data)
+      sent.push(body)
+      attempt += 1
+      if (attempt === 1) {
+        return [
+          409,
+          { detail: 'Cannot remove or lock the last active SECURITY_ADMIN' },
+          {
+            'X-Sentinel-Operation-Id': body.operation_id,
+            'X-Sentinel-Operation-State': 'refused',
+          },
+        ]
+      }
+      return [200, {
+        status: 'applied', action: 'REQUIRE_MFA', details: {},
+        enforcement: 'applied', operation_state: 'applied',
+      }]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Khoá tài khoản')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+    expect(await screen.findByText(/HÀNH ĐỘNG BỊ TỪ CHỐI/i)).toBeInTheDocument()
+
+    // A refusal is definitive, so the next attempt is a NEW operation.
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    dialog = await screen.findByRole('dialog')
+    await userEvent.selectOptions(within(dialog).getByLabelText(/hành động/i), 'REQUIRE_MFA')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Yêu cầu MFA')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(sent[1].operation_id).not.toBe(sent[0].operation_id)
   })
 
   it('keeps the operation id after an unknown outcome so the retry is the same operation', async () => {

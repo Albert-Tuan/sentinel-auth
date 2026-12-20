@@ -53,6 +53,15 @@ export interface ApiErrorInit {
    * client can retry the SAME operation instead of enforcing it twice.
    */
   operationId?: string
+  /**
+   * The machine-readable state of the operation, from
+   * `X-Sentinel-Operation-State`: `unknown` | `in_progress` | `refused` |
+   * `failed` | `operation_conflict` | `applied` | `already_applied`.
+   *
+   * The UI branches on this instead of parsing the human message, so a
+   * business refusal can never be mistaken for a network failure.
+   */
+  operationState?: string
 }
 
 /** Default, non-sensitive message per error kind. */
@@ -208,6 +217,8 @@ export class ApiError extends Error {
   readonly problems: string[]
   /** The operation identity of an `unknown` protective action (M16). */
   readonly operationId?: string
+  /** The machine-readable operation state (M16), when the backend sent one. */
+  readonly operationState?: string
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -219,6 +230,7 @@ export class ApiError extends Error {
     this.detail = init.detail
     this.problems = init.problems ?? []
     this.operationId = init.operationId
+    this.operationState = init.operationState
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -331,16 +343,21 @@ export function toApiError(error: unknown): ApiError {
       const headers = candidate.response.headers ?? {}
       const rawOperation =
         headers['x-sentinel-operation-id'] ?? headers['X-Sentinel-Operation-Id']
+      const rawState =
+        headers['x-sentinel-operation-state'] ??
+        headers['X-Sentinel-Operation-State']
       const operationId =
         typeof rawOperation === 'string' && rawOperation
           ? rawOperation
           : operationIdFromBody(candidate.response.data)
+      const operationState =
+        typeof rawState === 'string' && rawState ? rawState : undefined
       const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,
         error,
       )
-      if (!operationId) return normalized
+      if (!operationId && !operationState) return normalized
       return new ApiError({
         kind: normalized.kind,
         status: normalized.status,
@@ -350,6 +367,7 @@ export function toApiError(error: unknown): ApiError {
         problems: normalized.problems,
         cause: error,
         operationId,
+        operationState,
       })
     }
     if (candidate.code === 'ERR_CANCELED' || candidate.code === 'ECONNABORTED') {

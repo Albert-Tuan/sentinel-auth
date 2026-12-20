@@ -35,6 +35,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy import event
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import INET, UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, relationship
@@ -1027,6 +1028,22 @@ class AlertTimeline(Base):
         Index("idx_alert_timeline_actor", "actor_id"),
         Index("idx_alert_timeline_event_type", "event_type"),
         Index("idx_alert_timeline_investigation", "investigation_id"),
+        # Operation identity (F-M16-01): one registration per (alert,
+        # operation_id).  The action_attempted event registers the operation,
+        # so a concurrent duplicate delivery loses this unique insert instead
+        # of enforcing the protective action twice.
+        Index(
+            "uq_alert_timeline_operation",
+            "alert_id",
+            "operation_id",
+            unique=True,
+            postgresql_where=(
+                text("operation_id IS NOT NULL AND event_type = 'action_attempted'")
+            ),
+            sqlite_where=(
+                text("operation_id IS NOT NULL AND event_type = 'action_attempted'")
+            ),
+        ),
     )
 
     id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
