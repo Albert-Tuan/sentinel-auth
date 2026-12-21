@@ -1,13 +1,15 @@
 # M16 — 07 — Test Report
 
-All counts below are from the M16-R2 run on the local disposable PostgreSQL
-matrix (`POSTGRES_HOST=127.0.0.1`, `M14_ALLOW_DISPOSABLE_DATABASES=1`).
+All counts below are from the M16-R3 verification on GitHub Actions CI run
+[`50885495219`](https://github.com/Albert-Tuan/sentinel-auth/actions/runs/50885495219)
+(code SHA `21be4732286a29b4c8d09f4ab5b0c29aeedd0e87`, disposable PostgreSQL 16
+SCRAM + Redis 7 + real Chromium).
 
 ## Backend (SQLite application layer)
 
 | Suite | Result |
 |---|---|
-| `tests/test_m16_alert_governance.py` (INV-01..14, 17..21, 23..24) | 75 passed |
+| `tests/test_m16_alert_governance.py` (INV-01..14, 17..21, 23..24, R3-02/03/04) | 83 passed |
 | `tests/test_m14_rbac.py`, `tests/test_m14_soc_refusal.py`, `tests/test_rbac.py` | passed |
 | `tests/test_alert_actions.py` | passed |
 | `tests/test_detection_analytics.py`, `tests/test_manager_analytics.py` | 202 passed |
@@ -16,27 +18,31 @@ matrix (`POSTGRES_HOST=127.0.0.1`, `M14_ALLOW_DISPOSABLE_DATABASES=1`).
 
 | Suite | Result |
 |---|---|
-| `tests/test_m16_concurrency_acceptance.py` | 20 passed (5 route-level tests on real FastAPI + PostgreSQL) |
+| `tests/test_m16_concurrency_acceptance.py` | 25 passed (8 route-level tests on real FastAPI + PostgreSQL) |
 | `tests/test_m16_migration_acceptance.py` | 14 passed |
 | `tests/test_m15_migration_acceptance.py` | passed |
 | `tests/test_postgres_topology.py` | passed |
+| `tests/test_postgres_bootstrap.py` | passed |
 | `tests/test_postgres_rbac.py` | passed |
 
-## Full backend suite
+## Full CI backend & smoke matrix
 
-`1810 passed, 58 skipped` (the skips are PostgreSQL-dependent modules that
-report NOT RUN when the disposable databases are not configured; they pass
-when the environment is complete, as above).
+| Job | Result |
+|---|---|
+| `Test & Smoke (py3.11)` | **2081 passed, 0 failed, 0 skipped** (6 warnings) · `m10_http_smoke.py`: **79 passed, 0 failed** |
+| `Test & Smoke (py3.12)` | **2081 passed, 0 failed, 0 skipped** (6 warnings) · `m10_http_smoke.py`: **79 passed, 0 failed** |
 
-## Frontend
+## Frontend & Browser E2E
 
 | Check | Result |
 |---|---|
-| `tsc -b --noEmit` | clean |
-| `tsc --noEmit -p tsconfig.e2e.json` | clean |
+| `tsc -b --force` | clean |
+| `tsc --noEmit -p tsconfig.e2e.json` | clean (verified locally) |
 | `eslint` | clean |
 | `vite build` | success |
-| `vitest run` (all) | 334 passed (23 files) |
+| `Frontend (unit & build)` (`vitest run`) | **339 passed (23 files)** |
+| `Frontend (real HTTP integration)` | **50 passed (3 files)** |
+| `Browser E2E (real Chromium)` | **29 passed** (`e2e-04` and `e2e-12` passed on first attempt) |
 
 ## Bootstrap topology
 
@@ -72,13 +78,24 @@ database: 29 base tables.
 | INV-21 | Timeline/closure attribution is authentic | `TestInv21TimelineAuthenticity` |
 | INV-22 | Legacy migration preserves history, fabricates no approval | `test_m16_migration_acceptance.py` |
 | INV-23 | Frontend/analytics reflect lifecycle, permissions, conclusions | `manager.test.tsx`, `alertMutations.test.tsx`, `test_detection_analytics.py`, `test_manager_analytics.py` |
-| INV-24 | M14/M15 and unrelated contracts remain protected | full backend suite (1810 passed) |
+| INV-24 | M14/M15 and unrelated contracts remain protected | CI `50885495219`: Py3.11 **2081 passed, 0 skipped** · Py3.12 **2081 passed, 0 skipped** |
+
+## M16-R3 remediation matrix (R3-01..04)
+
+| Item | Contract | Where it is proven |
+|---|---|---|
+| R3-01 | Atomic claim, TTL lease & monotonic `claim_token` fencing (`alert_action_operations`), exact `23505` constraint match, safe 500 on unexpected `IntegrityError` | `test_m16_concurrency_acceptance.py::test_route_*` (8 tests), `test_m16_alert_governance.py::TestR3ConditionalAssignmentAndHeaders::test_unexpected_integrity_error_rolls_back_and_skips_core` |
+| R3-02 | `model_fields_set` (`UNSET` sentinel) conditional assign under `FOR UPDATE` + `populate_existing()`; dialog snapshots `{ alertId, expectedAssignedToId }` | `test_two_soc_assign_expecting_null_exactly_one_wins`, `test_two_soc_assign_expecting_old_uuid_exactly_one_wins`, `TestR3ConditionalAssignmentAndHeaders::test_assign_*`, `alertMutations.test.tsx` |
+| R3-03 | CORS `expose_headers`, synced action headers (incl. `LAST_ACTIVE_ADMIN` replay), 5-group UI error contract (missing-state 409/502 stays unknown) | `TestR3ConditionalAssignmentAndHeaders::test_action_*`, `test_cors_exposes_sentinel_operation_headers_for_allowlisted_origin_only`, `alertMutations.test.tsx` |
+| R3-04 | Independent 2-context `e2e-12` (immutable snapshots + D11 interception + read-only admin status), fresh-event `e2e-04`, RBAC doc fix (`SECURITY_ADMIN` denied) | `e2e-12-m16-governance.spec.ts`, `e2e-04-actions.spec.ts`, `test_security_admin_cannot_read_investigations_or_reviews`, `docs/v3.4/M16/02-state-machine-and-rbac.md` |
 
 ## Notes
 
-* The frontend `homeRedirect`/MFA failures seen on the baseline (an
-  `AbortSignal` incompatibility of the Node test environment) are pre-existing
-  and not caused by M16.
+* Local Docker daemon was unavailable during the R3 session, so PostgreSQL 16,
+  Redis 7, real HTTP integration, and Chromium E2E were verified on GitHub
+  Actions run `50885495219` (code SHA `21be4732286a29b4c8d09f4ab5b0c29aeedd0e87`).
+  A local `--repeat-each=3` pass for `e2e-04` and `e2e-12` was NOT run in this
+  environment.
 * Operation identity and ownership live in `alert_action_operations`
   (`uq_alert_action_operations_key`, lease TTL + monotonic `claim_token`
   fencing); `alert_timeline` remains append-only with the partial unique index

@@ -15,8 +15,9 @@
 | `frontend/src/types/api.ts`, `lib/api/endpoints.ts`, `lib/api/alertMutations.api.ts`, `lib/errors.ts` | API layer, header sync & `refusalReason` |
 | `frontend/src/features/alerts/components/{SocInvestigationPanel,ManagerReviewPanel,AlertActionPanel}.tsx` | UI, assign snapshot & 5-group error contract |
 | `frontend/src/features/alerts/pages/AlertDetailPage.tsx` | wiring |
-| `tests/test_m16_*.py`, `frontend/.../alertGovernance.test.tsx`, `frontend/.../alertMutations.test.tsx` | acceptance |
-| `scripts/ci_bootstrap*.sh`, `infra/postgres/init/00-init-databases.sh`, `tests/test_postgres_topology.py` | 10→13 / 26→29 |
+| `tests/test_m16_*.py`, `tests/test_postgres_bootstrap.py`, `tests/test_full_system_e2e.py`, `frontend/.../alertGovernance.test.tsx`, `frontend/.../alertMutations.test.tsx` | acceptance & trigger/table parity |
+| `frontend/e2e/{e2e-04-actions,e2e-12-m16-governance}.spec.ts`, `frontend/e2e/support/fixtureBridge.ts`, `scripts/e2e_fixtures.py` | independent BrowserContext E2E-12, D11 interception, read-only admin status check & fresh-event E2E-04 |
+| `scripts/ci_bootstrap*.sh`, `scripts/demo_stack.sh`, `scripts/entdemo_stack.sh`, `scripts/deploy_local.sh`, `scripts/deploy_verify.py`, `infra/postgres/init/00-init-databases.sh`, `tests/test_postgres_topology.py` | 10→13 / 26→29 |
 
 ## Running it
 
