@@ -653,7 +653,7 @@ function ActionFailureNotice({
       {unknown && (
         <p className="mt-2 text-text-muted">
           {missingEvidence
-            ? 'Phản hồi thiếu trạng thái thao tác xác nhận từ backend nên chưa đủ bằng chứng để kết luận thành công hay thất bại.'
+            ? 'Phản hồi thiếu trạng thái thao tác xác nhận từ backend nên chưa đủ bằng chứng để kết luận kết quả.'
             : 'Core không phản hồi kịp.'}{' '}
           Hành động <strong>có thể</strong> đã được áp dụng, và cũng có thể chưa.
           Đừng thực hiện lại như một hành động mới: thử lại với cùng mã thao tác

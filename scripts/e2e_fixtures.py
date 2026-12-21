@@ -388,13 +388,13 @@ def update_alert_live(key: str, risk_level: str, detection_reason: str) -> Dict[
                 text(
                     "UPDATE alerts SET risk_level = :risk_level, "
                     "detection_reason = :reason, updated_at = now() "
-                    "WHERE id = :alert_id AND notes = :marker RETURNING id"
+                    "WHERE id = :alert_id AND notes LIKE :marker_prefix RETURNING id"
                 ),
                 {
                     "alert_id": alert_id,
                     "risk_level": risk_level,
                     "reason": detection_reason,
-                    "marker": E2E_MARKER,
+                    "marker_prefix": f"{E2E_MARKER}%",
                 },
             ).fetchone()
     finally:
@@ -405,6 +405,37 @@ def update_alert_live(key: str, risk_level: str, detection_reason: str) -> Dict[
         "risk_level": risk_level,
         "detection_reason": detection_reason,
         "updated": bool(updated),
+    }
+
+
+def get_user_status(username: str) -> Dict[str, Any]:
+    """Read a Core account's status and locked_at without triggering MFA login."""
+    from sqlalchemy import text
+
+    core_url = os.environ.get("CORE_DATABASE_URL", "").strip()
+    if not core_url:
+        raise SystemExit("CORE_DATABASE_URL is not set")
+    engine = _guarded_engine(Context.CORE, core_url)
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT id, username, status, locked_at "
+                    "FROM users WHERE username = :username"
+                ),
+                {"username": username},
+            ).fetchone()
+    finally:
+        engine.dispose()
+
+    if row is None:
+        return {"found": False, "username": username, "status": None, "locked_at": None}
+    return {
+        "found": True,
+        "id": str(row[0]),
+        "username": row[1],
+        "status": row[2],
+        "locked_at": row[3].isoformat() if row[3] is not None else None,
     }
 
 
@@ -906,6 +937,12 @@ def main(argv: Optional[list] = None) -> int:
     live.add_argument("--risk", required=True)
     live.add_argument("--reason", required=True)
 
+    user_status = sub.add_parser(
+        "get-user-status",
+        help="read a Core user's status and locked_at without MFA login",
+    )
+    user_status.add_argument("--username", required=True)
+
     gate = sub.add_parser(
         "set-mfa-gate", help="arm or clear the one-time MFA gate of an account"
     )
@@ -966,6 +1003,8 @@ def main(argv: Optional[list] = None) -> int:
         result = set_alert_subject(args.key, args.user_id, args.username)
     elif args.command == "update-alert-live":
         result = update_alert_live(args.key, args.risk, args.reason)
+    elif args.command == "get-user-status":
+        result = get_user_status(args.username)
     elif args.command == "set-mfa-gate":
         result = set_detection_mfa_gate(args.username, args.armed == "true")
     elif args.command == "reset-rate-limits":

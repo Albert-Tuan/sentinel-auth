@@ -549,8 +549,8 @@ CREATE INDEX idx_alerts_closed_by_manager ON alerts(closed_by_manager_id);
 -- preventing concurrent duplicate retries and stale-worker regressions:
 --
 --   * claim_token is monotonic (BIGINT) and increments on every claim takeover;
---   * finalize updates conditionally WHERE claim_token = :token AND owner_id =
---     :owner AND state = 'in_progress', so a stale worker never overwrites a
+--   * finalize updates conditionally matching claim_token, owner_id, and
+--     state = 'in_progress', so a stale worker never overwrites a
 --     terminal state or emits a duplicate action_applied timeline event;
 --   * no Detection row lock is held across the Core HTTP call.
 

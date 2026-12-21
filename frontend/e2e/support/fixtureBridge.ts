@@ -237,6 +237,20 @@ export async function updateAlertLive(
   }
 }
 
+/** Read a Core account's status and locked_at without initiating an MFA login. */
+export async function getUserStatus(
+  username: string,
+): Promise<{ found: boolean; id?: string; username: string; status: string | null; locked_at: string | null }> {
+  const result = await runHelper(['get-user-status', '--username', username])
+  return result as {
+    found: boolean
+    id?: string
+    username: string
+    status: string | null
+    locked_at: string | null
+  }
+}
+
 /**
  * Arm (or clear) the ONE-TIME MFA gate of an account.
  *

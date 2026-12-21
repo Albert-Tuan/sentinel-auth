@@ -23,6 +23,7 @@ import { navigateTo, openAlertDetail } from './support/navigation'
 import { apiLogin, apiRequest } from './support/api'
 import {
   createAlert,
+  getUserStatus,
   pointAlertSubjectAt,
   updateAlertLive,
 } from './support/fixtureBridge'
@@ -324,11 +325,12 @@ test.describe('E2E-12 — M16 governance', () => {
     await expect(notice).toContainText('LAST_ACTIVE_ADMIN')
     await expect(page.getByText('HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG')).toHaveCount(0)
 
-    // Verify the SECURITY_ADMIN remains active on Core.
-    const adminSession = await apiLogin(adminUsername, passwordOf('admin'))
-    const adminMe = await apiRequest('/auth/me', { token: adminSession.accessToken })
-    expect(adminMe.status, adminMe.raw).toBe(200)
-    expect((adminMe.body as { status?: string }).status).toBe('active')
+    // Verify the SECURITY_ADMIN remains active on Core (without triggering MFA).
+    const adminStatus = await getUserStatus(adminUsername)
+    expect(adminStatus.found).toBe(true)
+    expect(adminStatus.id).toBe(adminId)
+    expect(adminStatus.status).toBe('active')
+    expect(adminStatus.locked_at).toBeNull()
 
     // Verify NEW action_refused event and NO NEW action_applied event.
     const timelineAfterRes = await apiRequest(`/alerts/${alert.alert_id}/timeline`, {
