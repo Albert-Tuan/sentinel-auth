@@ -24,6 +24,15 @@ const EVENT_LABEL: Record<string, string> = {
   status_changed: 'Đổi trạng thái',
   resolved: 'Đã xử lý',
   false_positive: 'Báo động giả',
+  // M16 investigation governance
+  investigation_started: 'Bắt đầu điều tra',
+  investigation_submitted: 'Đã gửi điều tra',
+  investigation_approved: 'Manager đã duyệt',
+  reinvestigation_requested: 'Yêu cầu điều tra lại',
+  action_attempted: 'Yêu cầu hành động bảo vệ',
+  action_applied: 'Đã áp dụng hành động',
+  action_refused: 'Hành động bị từ chối',
+  action_unknown: 'Hành động chưa rõ kết quả',
 }
 
 const EVENT_TONE: Record<string, BadgeTone> = {
@@ -36,6 +45,15 @@ const EVENT_TONE: Record<string, BadgeTone> = {
   status_changed: 'warning',
   resolved: 'success',
   false_positive: 'neutral',
+  // M16 investigation governance
+  investigation_started: 'info',
+  investigation_submitted: 'info',
+  investigation_approved: 'success',
+  reinvestigation_requested: 'warning',
+  action_attempted: 'info',
+  action_applied: 'success',
+  action_refused: 'danger',
+  action_unknown: 'warning',
 }
 
 /**

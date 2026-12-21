@@ -173,6 +173,19 @@ export function ManagerAlertsPage() {
           label="Đang mở"
           value={data.totals.open}
           tone="warning"
+          hint="Chỉ trạng thái open, không phải tồn đọng"
+        />
+        <MetricTile
+          label="Đang điều tra"
+          value={data.totals.in_progress}
+        />
+        <MetricTile
+          label="Chờ xem xét"
+          value={data.totals.pending_review}
+        />
+        <MetricTile
+          label="Điều tra lại"
+          value={data.totals.reopened}
         />
         <MetricTile
           label="Đã xử lý"
@@ -186,8 +199,38 @@ export function ManagerAlertsPage() {
         />
       </MetricGrid>
 
+      <MetricGrid title="Kết luận đã duyệt">
+        <MetricTile
+          label="Đóng có quản trị"
+          value={data.governed_closures}
+          hint="Đóng bởi Manager sau review"
+        />
+        <MetricTile
+          label="Đóng kiểu cũ"
+          value={data.legacy_closures}
+          hint="Đóng trực tiếp, không có review"
+        />
+        <MetricTile
+          label="Tấn công xác nhận"
+          value={data.confirmed_attack_closures}
+        />
+        <MetricTile
+          label="Báo động giả (đã duyệt)"
+          value={data.reviewed_false_positive_closures}
+        />
+        <MetricTile
+          label="Chưa đủ bằng chứng"
+          value={data.insufficient_evidence_closures}
+        />
+      </MetricGrid>
+
       <MetricGrid title="Tồn đọng">
         <MetricTile label="Đang mở" value={data.backlog.open_count} />
+        <MetricTile
+          label="Tồn đọng chưa kết thúc"
+          value={data.backlog.non_terminal_backlog}
+          hint="Tổng các trạng thái còn phải xử lý"
+        />
         <MetricTile
           label="Tuổi cũ nhất"
           value={data.backlog.oldest_open_age_hours ?? null}

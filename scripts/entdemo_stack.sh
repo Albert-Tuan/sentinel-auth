@@ -235,7 +235,7 @@ psql_in() {
 verify_topology() {
     log "verifying the three-database topology"
     local db tables expected
-    for db in "${CORE_DB}:13" "${DETECTION_DB}:7" "${ML_DB}:3"; do
+    for db in "${CORE_DB}:13" "${DETECTION_DB}:13" "${ML_DB}:3"; do
         local name="${db%%:*}"
         expected="${db##*:}"
         tables="$(psql_in "${name}" "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';")"

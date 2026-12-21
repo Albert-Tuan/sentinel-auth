@@ -7,18 +7,24 @@
  *
  *   1. **Acknowledge** — `POST /alerts/{id}/acknowledge`. Only valid while
  *      the alert is `open`. A second acknowledge answers 409.
- *   2. **Resolve** — `POST /alerts/{id}/resolve`. Requires one of the four
- *      canonical resolutions. Makes the alert IMMUTABLE: a later mutation
- *      answers 409.
+ *   2. **Closure is NOT a SOC action (M16, D04).** The old
+ *      `POST /alerts/{id}/resolve` answers 410 Gone: a closure requires a
+ *      submitted investigation and an independent Manager approval. This
+ *      panel therefore offers no resolve control; `<SocInvestigationPanel/>`
+ *      drives the governed path.
  *   3. **Assign** — `POST /alerts/{id}/assign`. `assigned_to_id` is a
  *      `soc_analysts.id` UUID. The backend has no endpoint listing the
  *      analysts (gap G-1), so the field is validated client-side: an
  *      invalid UUID is never sent, because PostgreSQL would answer 500
  *      instead of a 400.
  *   4. **Protective action** — `POST /alerts/{id}/actions`. The action
- *      runs inside Core via the Detection Engine and can fail on its own:
- *      the backend answers **502** and the action was NOT applied. A 502
- *      is therefore rendered as an explicit failure, never as a success.
+ *      runs inside Core via the Detection Engine and can fail on its own.
+ *      The response carries a TYPED enforcement outcome
+ *      (`applied` | `refused` | `failed` | `unknown`) and only `applied`
+ *      is rendered as success. `unknown` says exactly that: the outcome
+ *      could not be established, so the action may or may not have been
+ *      enforced. `operation_id` identifies the logical operation so a
+ *      retry after `unknown` is the SAME operation, not a second one.
  *
  *      M14 Final Gate (FG-02, decision D11): Core can also answer **409**
  *      with a *definitive refusal* — the Last Active Admin guard refuses
@@ -45,29 +51,20 @@ import {
   acknowledgeAlert,
   addTimelineEvent,
   assignAlert,
-  resolveAlert,
   runAlertAction,
 } from '@/lib/api/alertMutations.api'
 import { toApiError } from '@/lib/errors'
 import { canMutateAlerts } from '@/app/router/policy'
 import { useAuthContext } from '@/app/providers/useAuthContext'
 import {
-  AlertResolution,
   SecurityAction,
+  type AlertActionResponse,
   type AlertItem,
-  type AlertResolution as AlertResolutionValue,
   type SecurityAction as SecurityActionValue,
 } from '@/types/api'
 
 /** The maximum length of an analyst note. */
 const MAX_NOTE_LENGTH = 2000
-
-const RESOLUTION_LABEL: Record<AlertResolutionValue, string> = {
-  true_attack: 'Đúng là tấn công',
-  false_positive: 'Báo động giả',
-  benign_true_positive: 'Cảnh báo hợp lệ nhưng không nguy hiểm',
-  insufficient_evidence: 'Chưa đủ bằng chứng',
-}
 
 const ACTION_LABEL: Record<SecurityActionValue, string> = {
   REQUIRE_MFA: 'Yêu cầu MFA bắt buộc',
@@ -105,16 +102,29 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   const mayMutate = canMutateAlerts(roles)
 
   const [notes, setNotes] = useState('')
-  const [resolution, setResolution] = useState<AlertResolutionValue>(
-    AlertResolution.true_attack,
-  )
   const [assignee, setAssignee] = useState('')
   const [action, setAction] = useState<SecurityActionValue>(
     SecurityAction.REQUIRE_MFA,
   )
   const [actionReason, setActionReason] = useState('')
+  /**
+   * The identity of the CURRENT logical operation.
+   *
+   * Minted by the CLIENT before the first request, and kept after an
+   * `unknown` outcome (or a transport failure with no answer) so the retry
+   * is the SAME operation: the backend then converges instead of enforcing
+   * twice. It is bound to the action it was minted for - choosing a
+   * different action is a genuinely new operation - and released only when
+   * the operation reaches a definitive end (`applied`, `refused`, `failed`).
+   */
+  const [operation, setOperation] = useState<{ id: string; action: SecurityActionValue } | null>(null)
+  const [lastFailureOperationId, setLastFailureOperationId] = useState<string | null>(null)
+  const [lastOutcome, setLastOutcome] = useState<AlertActionResponse | null>(null)
+  const [assignTarget, setAssignTarget] = useState<{
+    alertId: string
+    expectedAssignedToId: string | null
+  } | null>(null)
 
-  const [resolveOpen, setResolveOpen] = useState(false)
   const [assignOpen, setAssignOpen] = useState(false)
   const [actionOpen, setActionOpen] = useState(false)
 
@@ -128,6 +138,9 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   const isImmutable =
     alert.status === 'resolved' || alert.status === 'false_positive'
   const isOpen = alert.status === 'open'
+  // M16: the submitted round is frozen for reassignment until the Manager
+  // decides; a reopened alert may be reassigned again.
+  const isPendingReview = alert.status === 'pending_review'
 
   /** Refresh every alert query after a successful mutation. */
   function invalidateAlerts() {
@@ -143,67 +156,103 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
     },
   })
 
-  const resolveMutation = useMutation({
-    mutationFn: () =>
-      resolveAlert(alert.id, {
-        resolution,
-        notes: notes.trim() ? notes.trim() : null,
-      }),
-    onSuccess: async () => {
-      setResolveOpen(false)
-      setNotes('')
-      await invalidateAlerts()
-    },
-  })
-
   const assignMutation = useMutation({
-    mutationFn: () =>
-      assignAlert(alert.id, {
+    mutationFn: () => {
+      // M16-R3 (R3-02): send the alertId and expected_assigned_to_id captured
+      // when the dialog OPENED, never whatever a background refetch changed it to.
+      const target = assignTarget ?? {
+        alertId: alert.id,
+        expectedAssignedToId: alert.assigned_to_id ?? null,
+      }
+      return assignAlert(target.alertId, {
         assigned_to_id: assignee.trim(),
         notes: notes.trim() ? notes.trim() : null,
-      }),
+        expected_assigned_to_id: target.expectedAssignedToId,
+      })
+    },
     onSuccess: async () => {
       setAssignOpen(false)
+      setAssignTarget(null)
       setAssignee('')
+      await invalidateAlerts()
+    },
+    onError: async (error) => {
+      const apiError = toApiError(error)
+      if (apiError.status === 409) {
+        // Close and clear the snapshot so the analyst must review the reloaded
+        // assignment and explicitly re-confirm before submitting again.
+        setAssignOpen(false)
+        setAssignTarget(null)
+      }
       await invalidateAlerts()
     },
   })
 
   const actionMutation = useMutation({
-    mutationFn: () =>
-      runAlertAction(alert.id, {
+    mutationFn: () => {
+      // The identity is created BEFORE the first request and reused by every
+      // retry, so a retry can never become a second operation.
+      const id =
+        operation && operation.action === action
+          ? operation.id
+          : typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? crypto.randomUUID()
+            : `op-${Date.now()}-${Math.random().toString(16).slice(2)}`
+      if (!operation || operation.action !== action) {
+        setOperation({ id, action })
+      }
+      setLastFailureOperationId(id)
+      return runAlertAction(alert.id, {
         action,
         reason: actionReason.trim(),
-      }),
-    onSuccess: async () => {
+        operation_id: id,
+      })
+    },
+    onSuccess: async (response) => {
       setActionOpen(false)
       setActionReason('')
+      const normalizedState =
+        response.operation_state ??
+        (response.status === 'already_applied'
+          ? 'already_applied'
+          : response.enforcement === 'applied'
+            ? 'applied'
+            : undefined)
+      setLastOutcome({
+        ...response,
+        operation_state: normalizedState ?? null,
+      })
+      setLastFailureOperationId(null)
+      // A definitive success releases the active retry identity so the next
+      // action mints a fresh operation id.
+      if (normalizedState === 'applied' || normalizedState === 'already_applied') {
+        setOperation(null)
+      }
+      // Refresh alert evidence & timeline even when it was initially empty.
       await invalidateAlerts()
     },
-    /**
-     * The dialog closes on a FAILURE too.
-     *
-     * The failure notice of a protective action lives BELOW the dialog in
-     * the document, and the dialog draws an 85% opaque curtain over the
-     * whole screen.  A notice hidden behind that curtain is not a notice:
-     * the analyst would see the dialog still open and the action form
-     * still filled, with the reason for the refusal unreadable.
-     *
-     * Closing the dialog hands the outcome back to the analyst — the
-     * "HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG" banner is then in full view, next
-     * to the timeline entry that records the failed attempt.
-     *
-     * The alert queries are invalidated on the failure too, and that is
-     * NOT cosmetic.  The backend records the refused attempt in the
-     * timeline before it answers 502, so the timeline HAS changed — but
-     * the client only re-reads it when a mutation SUCCEEDS.  Without the
-     * invalidation the screen keeps showing the timeline as it was
-     * before the action: the analyst is told the action failed and, at
-     * the same time, that nothing was recorded.  The two statements
-     * contradict each other, and the contradiction is invisible.
-     */
-    onError: async () => {
+    onError: async (error) => {
       setActionOpen(false)
+      // M16-R3 (R3-03): only trust an explicit `operationState` header for
+      // definitive ends (`refused`, `failed`, `operation_conflict`).  When a
+      // 409 / 502 / 504 arrives WITHOUT `X-Sentinel-Operation-State`, treat it
+      // as missing evidence (unknown) and KEEP the operation_id for retry.
+      const apiError = toApiError(error)
+      const state = apiError.operationState
+      const definitive =
+        state === 'refused' ||
+        state === 'failed' ||
+        state === 'operation_conflict'
+      const resolvedId = apiError.operationId ?? operation?.id ?? null
+      setLastFailureOperationId(resolvedId)
+      if (!definitive) {
+        if (apiError.operationId) {
+          setOperation({ id: apiError.operationId, action })
+        }
+      } else {
+        setOperation(null)
+      }
+      setLastOutcome(null)
       await invalidateAlerts()
     },
   })
@@ -222,7 +271,6 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
 
   const anyPending =
     acknowledgeMutation.isPending ||
-    resolveMutation.isPending ||
     assignMutation.isPending ||
     actionMutation.isPending ||
     noteMutation.isPending
@@ -293,15 +341,17 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
           </Button>
           <Button
             variant="secondary"
-            onClick={() => setResolveOpen(true)}
-            disabled={isImmutable || anyPending}
-          >
-            Xử lý cảnh báo
-          </Button>
-          <Button
-            variant="secondary"
-            onClick={() => setAssignOpen(true)}
-            disabled={isImmutable || anyPending}
+            onClick={() => {
+              setAssignTarget({
+                alertId: alert.id,
+                expectedAssignedToId: alert.assigned_to_id ?? null,
+              })
+              setAssignOpen(true)
+            }}
+            // M16: reassignment is allowed until the investigation is
+            // frozen - open, acknowledged, in_progress or reopened - and
+            // refused once it is pending review or the alert is terminal.
+            disabled={isImmutable || isPendingReview || anyPending}
           >
             Giao cho analyst
           </Button>
@@ -369,56 +419,6 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
         )}
       </form>
 
-      {/* --- Resolve ---------------------------------------------------- */}
-      <ConfirmDialog
-        open={resolveOpen}
-        title="Xử lý cảnh báo?"
-        message={
-          <div className="flex flex-col gap-3">
-            <p>
-              Kết quả xử lý sẽ đóng băng cảnh báo: mọi thay đổi sau này sẽ bị
-              từ chối.
-            </p>
-            <label
-              htmlFor="alert-resolution"
-              className="label-ops text-text-muted"
-            >
-              Kết quả xử lý
-            </label>
-            <select
-              id="alert-resolution"
-              value={resolution}
-              onChange={(event) =>
-                setResolution(event.target.value as AlertResolutionValue)
-              }
-              className="border border-border bg-surface-sunken px-3 py-2 text-sm text-text outline-none focus:border-primary"
-            >
-              {Object.values(AlertResolution).map((value) => (
-                <option key={value} value={value}>
-                  {RESOLUTION_LABEL[value]}
-                </option>
-              ))}
-            </select>
-            {notes.trim() && (
-              <p className="text-xs text-text-muted">
-                Ghi chú sẽ được lưu kèm: “{notes.trim()}”
-              </p>
-            )}
-          </div>
-        }
-        confirmLabel="Xử lý"
-        busy={resolveMutation.isPending}
-        onCancel={() => setResolveOpen(false)}
-        onConfirm={() => resolveMutation.mutate()}
-      />
-
-      {resolveMutation.isError && (
-        <ErrorState
-          title="Không thể xử lý cảnh báo"
-          message={toApiError(resolveMutation.error).userMessage}
-        />
-      )}
-
       {/* --- Assign ----------------------------------------------------- */}
       <ConfirmDialog
         open={assignOpen}
@@ -446,17 +446,32 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
         confirmLabel="Giao"
         busy={assignMutation.isPending}
         confirmDisabled={assigneeInvalid || !assignee.trim()}
-        onCancel={() => setAssignOpen(false)}
+        onCancel={() => {
+          setAssignOpen(false)
+          setAssignTarget(null)
+        }}
         onConfirm={() => {
           if (!assigneeInvalid && assignee.trim()) assignMutation.mutate()
         }}
       />
 
       {assignMutation.isError && (
-        <ErrorState
-          title="Không thể giao cảnh báo"
-          message={toApiError(assignMutation.error).userMessage}
-        />
+        <div className="flex flex-col gap-2">
+          <ErrorState
+            title={
+              toApiError(assignMutation.error).status === 409
+                ? 'Phân công đã thay đổi'
+                : 'Không thể giao cảnh báo'
+            }
+            message={toApiError(assignMutation.error).userMessage}
+          />
+          {toApiError(assignMutation.error).status === 409 && (
+            <p className="text-xs text-text-muted">
+              Một analyst khác vừa được gán cảnh báo này. Dữ liệu đã được làm
+              mới — mở lại hộp thoại để giao theo phân công hiện tại.
+            </p>
+          )}
+        </div>
       )}
 
       {/* --- Protective action ------------------------------------------ */}
@@ -514,7 +529,43 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
       />
 
       {actionMutation.isError && (
-        <ActionFailureNotice error={actionMutation.error} />
+        <ActionFailureNotice
+          error={actionMutation.error}
+          operationId={operation?.id ?? lastFailureOperationId}
+        />
+      )}
+
+      {lastOutcome && (
+        <div
+          role="status"
+          className="border border-l-4 border-border border-l-success bg-surface-raised p-4 text-sm text-text"
+        >
+          <p className="heading-ops text-text">
+            {lastOutcome.operation_state === 'already_applied' ||
+            lastOutcome.status === 'already_applied'
+              ? 'HÀNH ĐỘNG ĐÃ ĐƯỢC THỰC HIỆN TRƯỚC ĐÓ'
+              : lastOutcome.enforcement === 'applied'
+                ? 'HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG'
+                : 'HÀNH ĐỘNG CHƯA ĐƯỢC ÁP DỤNG'}
+          </p>
+          <p className="mt-1 text-text-muted">
+            {lastOutcome.action} · kết quả thực thi:{' '}
+            <strong>{lastOutcome.enforcement ?? 'không xác định'}</strong>
+            {lastOutcome.operation_state ? (
+              <>
+                {' '}
+                · trạng thái:{' '}
+                <code className="telemetry">{lastOutcome.operation_state}</code>
+              </>
+            ) : null}
+          </p>
+          {lastOutcome.operation_id && (
+            <p className="mt-1 text-xs text-text-muted">
+              Mã thao tác:{' '}
+              <code className="telemetry">{lastOutcome.operation_id}</code>
+            </p>
+          )}
+        </div>
       )}
     </section>
   )
@@ -535,11 +586,39 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
  * last active SECURITY_ADMIN. The notice says the request was REFUSED and
  * that nothing was applied, so the analyst knows the difference between
  * "it did not work" and "it was deliberately turned down".
+ *
+ * M16: a **504** is the `unknown` outcome, and it is neither a failure nor a
+ * success. Core did not answer in time, so the action MAY have been applied.
+ * The notice says exactly that and offers the operation id for a retry that
+ * cannot enforce the action twice.
+ *
+ * The branch is chosen from the machine-readable operation state the backend
+ * sends (`X-Sentinel-Operation-State`), never from the HTTP status alone: a
+ * 409 can be a business refusal, a reused operation id, or an operation that
+ * is still in progress, and those are three different messages.
  */
-function ActionFailureNotice({ error }: { error: unknown }) {
+function ActionFailureNotice({
+  error,
+  operationId,
+}: {
+  error: unknown
+  operationId: string | null
+}) {
   const apiError = toApiError(error)
-  const notApplied = apiError.status === 502
-  const refused = apiError.status === 409
+  const state = apiError.operationState
+  const missingEvidence =
+    state === undefined &&
+    (apiError.status === 409 ||
+      apiError.status === 502 ||
+      apiError.status === 504 ||
+      apiError.kind === 'network' ||
+      apiError.kind === 'cancelled')
+  const unknown = state === 'unknown' || missingEvidence
+  const refused = state === 'refused'
+  const inProgress = state === 'in_progress'
+  const idConflict = state === 'operation_conflict'
+  const notApplied = state === 'failed'
+  const displayOpId = apiError.operationId ?? operationId
 
   return (
     <div
@@ -547,13 +626,67 @@ function ActionFailureNotice({ error }: { error: unknown }) {
       className="border border-l-4 border-border border-l-danger bg-surface-raised p-4 text-sm text-text"
     >
       <p className="heading-ops text-danger">
-        {refused
-          ? 'HÀNH ĐỘNG BỊ TỪ CHỐI'
-          : notApplied
-            ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG'
-            : 'Không thể chạy hành động'}
+        {unknown
+          ? 'KHÔNG XÁC ĐỊNH ĐƯỢC KẾT QUẢ'
+          : inProgress
+            ? 'THAO TÁC ĐANG CHẠY'
+            : idConflict
+              ? 'MÃ THAO TÁC ĐÃ DÙNG CHO HÀNH ĐỘNG KHÁC'
+              : refused
+                ? 'HÀNH ĐỘNG BỊ TỪ CHỐI'
+                : notApplied
+                  ? 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG'
+                  : 'Không thể chạy hành động'}
       </p>
       <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
+      {refused && apiError.refusalReason && (
+        <p className="mt-1 text-xs text-text-muted">
+          Mã lý do từ chối:{' '}
+          <code className="telemetry">{apiError.refusalReason}</code>
+        </p>
+      )}
+      {displayOpId && (
+        <p className="mt-1 text-xs text-text-muted">
+          Mã thao tác: <code className="telemetry">{displayOpId}</code>
+        </p>
+      )}
+      {unknown && (
+        <p className="mt-2 text-text-muted">
+          {missingEvidence
+            ? 'Phản hồi thiếu trạng thái thao tác xác nhận từ backend nên chưa đủ bằng chứng để kết luận kết quả.'
+            : 'Core không phản hồi kịp.'}{' '}
+          Hành động <strong>có thể</strong> đã được áp dụng, và cũng có thể chưa.
+          Đừng thực hiện lại như một hành động mới: thử lại với cùng mã thao tác
+          {displayOpId ? (
+            <>
+              {' '}
+              <code className="telemetry">{displayOpId}</code>
+            </>
+          ) : null}{' '}
+          để hệ thống hội tụ về đúng một kết quả.
+        </p>
+      )}
+      {inProgress && (
+        <p className="mt-2 text-text-muted">
+          Một lần gửi khác của cùng thao tác vẫn đang chạy. Hành động{' '}
+          <strong>chưa</strong> được xác nhận là đã áp dụng. Thử lại sau với
+          cùng mã thao tác
+          {displayOpId ? (
+            <>
+              {' '}
+              <code className="telemetry">{displayOpId}</code>
+            </>
+          ) : null}{' '}
+          để xem kết quả thay vì thực thi lần hai.
+        </p>
+      )}
+      {idConflict && (
+        <p className="mt-2 text-text-muted">
+          Mã thao tác này đã gắn với một hành động bảo vệ khác. Hành động{' '}
+          <strong>chưa</strong> được áp dụng. Chọn đúng hành động đã dùng, hoặc
+          bắt đầu một thao tác mới.
+        </p>
+      )}
       {refused && (
         <p className="mt-2 text-text-muted">
           Core đã từ chối hành động này vì lý do nghiệp vụ. Hành động{' '}
@@ -563,7 +696,7 @@ function ActionFailureNotice({ error }: { error: unknown }) {
       )}
       {notApplied && (
         <p className="mt-2 text-text-muted">
-          Detection Engine không hoàn tất được hành động bên trong Core.
+          Core không áp dụng hành động này (lỗi kết nối hoặc lỗi phía Core).
           Hành động <strong>chưa</strong> được áp dụng — hãy kiểm tra lại
           trạng thái phiên và tài khoản của người dùng trước khi thử lại.
         </p>

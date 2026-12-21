@@ -189,6 +189,69 @@ export async function deleteAlert(key: string): Promise<void> {
 }
 
 /**
+ * Point a suite-owned alert's login attempt at a real Core user.
+ *
+ * The D11 scenario needs the alert's SUBJECT to be the deployment's only
+ * ``SECURITY_ADMIN``, so the protective action really targets the
+ * protected account.
+ */
+export async function pointAlertSubjectAt(
+  loginAttemptId: string,
+  userId: string,
+  key = 'e2e-12-d11',
+  username = 'demo_admin',
+): Promise<void> {
+  const result = await runHelper([
+    'set-alert-subject',
+    '--key',
+    key,
+    '--user-id',
+    userId,
+    '--username',
+    username,
+  ])
+  if (!result.updated || result.login_attempt_id !== loginAttemptId) {
+    throw new Error(
+      `could not point login_attempt ${loginAttemptId} (got ${String(result.login_attempt_id)}) at ${userId}`,
+    )
+  }
+}
+
+/** Update live fields on an E2E-owned alert to prove round snapshots stay immutable. */
+export async function updateAlertLive(
+  key: string,
+  riskLevel: string,
+  detectionReason: string,
+): Promise<void> {
+  const result = await runHelper([
+    'update-alert-live',
+    '--key',
+    key,
+    '--risk',
+    riskLevel,
+    '--reason',
+    detectionReason,
+  ])
+  if (!result.updated) {
+    throw new Error(`could not update live fields of alert fixture ${key}`)
+  }
+}
+
+/** Read a Core account's status and locked_at without initiating an MFA login. */
+export async function getUserStatus(
+  username: string,
+): Promise<{ found: boolean; id?: string; username: string; status: string | null; locked_at: string | null }> {
+  const result = await runHelper(['get-user-status', '--username', username])
+  return result as {
+    found: boolean
+    id?: string
+    username: string
+    status: string | null
+    locked_at: string | null
+  }
+}
+
+/**
  * Arm (or clear) the ONE-TIME MFA gate of an account.
  *
  * `REQUIRE_MFA` sets `users.detection_mfa_once`, and the flag is cleared

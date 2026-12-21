@@ -46,6 +46,27 @@ export interface ApiErrorInit {
   problems?: string[]
   /** Underlying error, kept for logging only. Never rendered. */
   cause?: unknown
+  /**
+   * The logical-operation identity of a protective action (M16).
+   *
+   * A 504 "unknown outcome" carries it in `X-Sentinel-Operation-Id` so the
+   * client can retry the SAME operation instead of enforcing it twice.
+   */
+  operationId?: string
+  /**
+   * The machine-readable state of the operation, from
+   * `X-Sentinel-Operation-State`: `unknown` | `in_progress` | `refused` |
+   * `failed` | `operation_conflict` | `applied` | `already_applied`.
+   *
+   * The UI branches on this instead of parsing the human message, so a
+   * business refusal can never be mistaken for a network failure.
+   */
+  operationState?: string
+  /**
+   * Machine-readable refusal reason from `X-Sentinel-Refusal-Reason`
+   * (for example `LAST_ACTIVE_ADMIN`, decision D11).
+   */
+  refusalReason?: string
 }
 
 /** Default, non-sensitive message per error kind. */
@@ -142,6 +163,24 @@ export interface StructuredDetail {
 }
 
 /**
+ * Pull the operation id out of an error body, when the body carries one.
+ *
+ * The 502 / 504 answers of the protective-action endpoint name the logical
+ * operation in their `detail` text (`... operation_id ('op-...')`).  A
+ * header is preferred, but it is not always the only place the id appears,
+ * and the client must never lose an identity it needs AFTER the response
+ * was already lost.  Only a plain string detail is read, and the quoted id
+ * must look like an operation id, so a free-form message cannot inject one.
+ */
+export function operationIdFromBody(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail !== 'string') return undefined
+  const match = detail.match(/operation_id \('([A-Za-z0-9._:-]+)'\)/)
+  return match ? match[1] : undefined
+}
+
+/**
  * Extract the structured detail, when the body carries one.
  *
  * Returns `undefined` for a body without a structured detail, so the
@@ -170,6 +209,23 @@ export function parseStructuredDetail(
   return { message, problems: list }
 }
 
+/** Read a response header case-insensitively (supports AxiosHeaders and plain objects). */
+function readHeader(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined
+  const lower = name.toLowerCase()
+  const maybeGet = (headers as { get?: (key: string) => unknown }).get
+  if (typeof maybeGet === 'function') {
+    const value = maybeGet.call(headers, name) ?? maybeGet.call(headers, lower)
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
 /**
  * A normalised API error.
  */
@@ -181,6 +237,12 @@ export class ApiError extends Error {
   readonly detail?: string
   /** The actionable problems of a structured backend detail. */
   readonly problems: string[]
+  /** The operation identity of an `unknown` protective action (M16). */
+  readonly operationId?: string
+  /** The machine-readable operation state (M16), when the backend sent one. */
+  readonly operationState?: string
+  /** The machine-readable refusal reason (e.g. `LAST_ACTIVE_ADMIN`). */
+  readonly refusalReason?: string
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -191,6 +253,9 @@ export class ApiError extends Error {
     this.issues = init.issues ?? []
     this.detail = init.detail
     this.problems = init.problems ?? []
+    this.operationId = init.operationId
+    this.operationState = init.operationState
+    this.refusalReason = init.refusalReason
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -292,15 +357,38 @@ export function toApiError(error: unknown): ApiError {
     const candidate = error as {
       isAxiosError?: boolean
       code?: string
-      response?: { status?: number; data?: unknown }
+      response?: {
+        status?: number
+        data?: unknown
+        headers?: Record<string, unknown>
+      }
       message?: string
     }
     if (candidate.response?.status) {
-      return apiErrorFromResponse(
+      const headers = candidate.response.headers
+      const operationId =
+        readHeader(headers, 'X-Sentinel-Operation-Id') ??
+        operationIdFromBody(candidate.response.data)
+      const operationState = readHeader(headers, 'X-Sentinel-Operation-State')
+      const refusalReason = readHeader(headers, 'X-Sentinel-Refusal-Reason')
+      const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,
         error,
       )
+      if (!operationId && !operationState && !refusalReason) return normalized
+      return new ApiError({
+        kind: normalized.kind,
+        status: normalized.status,
+        userMessage: normalized.userMessage,
+        issues: normalized.issues,
+        detail: normalized.detail,
+        problems: normalized.problems,
+        cause: error,
+        operationId,
+        operationState,
+        refusalReason,
+      })
     }
     if (candidate.code === 'ERR_CANCELED' || candidate.code === 'ECONNABORTED') {
       return new ApiError({

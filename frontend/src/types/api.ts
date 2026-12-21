@@ -57,15 +57,25 @@ export const AlertResolution = {
 export type AlertResolution = (typeof AlertResolution)[keyof typeof AlertResolution]
 
 /**
- * The four canonical alert statuses.
+ * The seven alert lifecycle states of M16.
  *
  * Mirrors `app/alerts.py::ALERT_STATUSES` and the `chk_alerts_status`
- * CHECK constraint. `ESCALATED` is deliberately NOT a status: escalation
- * is recorded as an `alert_timeline` event instead.
+ * CHECK constraint:
+ *
+ *   open -> acknowledged -> in_progress -> pending_review
+ *        -> resolved | false_positive | reopened   (reopened -> in_progress)
+ *
+ * A closure is only reachable through the governed path: the assigned SOC
+ * submits an investigation and an INDEPENDENT SECURITY_MANAGER approves it
+ * (D04). `ESCALATED` is deliberately NOT a status: escalation is recorded as
+ * an `alert_timeline` event instead.
  */
 export const AlertStatus = {
   open: 'open',
   acknowledged: 'acknowledged',
+  in_progress: 'in_progress',
+  pending_review: 'pending_review',
+  reopened: 'reopened',
   resolved: 'resolved',
   false_positive: 'false_positive',
 } as const
@@ -87,6 +97,16 @@ export const TimelineEventType = {
   status_changed: 'status_changed',
   resolved: 'resolved',
   false_positive: 'false_positive',
+  // M16 investigation governance
+  investigation_started: 'investigation_started',
+  investigation_submitted: 'investigation_submitted',
+  investigation_approved: 'investigation_approved',
+  reinvestigation_requested: 'reinvestigation_requested',
+  action_attempted: 'action_attempted',
+  action_applied: 'action_applied',
+  action_refused: 'action_refused',
+  action_failed: 'action_failed',
+  action_unknown: 'action_unknown',
 } as const
 export type TimelineEventType = (typeof TimelineEventType)[keyof typeof TimelineEventType]
 
@@ -436,6 +456,16 @@ export interface AlertResolveRequest {
 export interface AlertAssignRequest {
   assigned_to_id: string
   notes?: string | null
+  /**
+   * The assignment the client saw when it opened the dialog (M16 optimistic
+   * concurrency). The backend compares it with the locked row and answers
+   * 409 when another analyst reassigned the alert in the meantime, instead
+   * of silently overwriting that assignment.
+   *
+   * `null` means "I saw the alert unassigned". Omitting it disables the
+   * check, so it is always sent.
+   */
+  expected_assigned_to_id?: string | null
 }
 
 export interface AlertActionRequest {
@@ -450,12 +480,95 @@ export interface AlertActionRequest {
    * server is bound to refuse.
    */
   reason: string
+  /**
+   * The explicit identity of ONE logical operation (M16).
+   *
+   * A retry - including a retry after an `unknown` outcome - sends the SAME
+   * id so the operation is not enforced twice.  A genuinely new operation
+   * sends a NEW id.  When omitted the server mints one.
+   */
+  operation_id?: string
 }
 
 export interface AlertActionResponse {
   status: string
   action: string
   details: Record<string, unknown> | null
+  /** `applied` | `refused` | `failed` | `unknown` (M16 typed outcome). */
+  enforcement?: string | null
+  /** Reuse this id to retry the same logical operation. */
+  operation_id?: string | null
+  /** `applied` | `already_applied` | `in_progress` | `refused` | `failed` | `unknown` | `operation_conflict`. */
+  operation_state?: string | null
+}
+
+// ---------------------------------------------------------------------------
+// M16 - investigation governance and Manager review
+// ---------------------------------------------------------------------------
+
+/** The conclusion the SOC analyst proposes to the Manager. */
+export const InvestigationConclusion = {
+  confirmed_attack: 'confirmed_attack',
+  false_positive: 'false_positive',
+  insufficient_evidence: 'insufficient_evidence',
+} as const
+export type InvestigationConclusion =
+  (typeof InvestigationConclusion)[keyof typeof InvestigationConclusion]
+
+/**
+ * One immutable investigation record (one round).
+ *
+ * A round is never edited: a reinvestigation creates the NEXT round and the
+ * previous record stays exactly as submitted.
+ */
+export interface InvestigationItem {
+  id: string
+  alert_id: string
+  round_number: number
+  /** The SOC who owned the investigation (a users.id). */
+  assigned_soc_id: string
+  /** The SOC who actually submitted it (a users.id). */
+  submitted_by_user_id: string
+  subject_user_id: string | null
+  subject_username: string | null
+  summary: string
+  reasoning: string
+  evidence_snapshot: Record<string, unknown> | null
+  actions_taken: unknown[] | null
+  no_action_rationale: string | null
+  proposed_conclusion: InvestigationConclusion | string
+  submitted_at: string
+}
+
+export interface InvestigationSubmitRequest {
+  summary: string
+  reasoning: string
+  proposed_conclusion: InvestigationConclusion
+  no_action_rationale?: string | null
+}
+
+/** One Manager decision. Exactly one review exists per investigation. */
+export interface ReviewItem {
+  id: string
+  investigation_id: string
+  alert_id: string
+  reviewed_by_user_id: string
+  decision: string
+  approved_conclusion: string | null
+  review_comment: string | null
+  residual_risk_accepted: boolean
+  reviewed_at: string
+}
+
+export interface InvestigationReviewRequest {
+  investigation_id: string
+  comment?: string | null
+  residual_risk_accepted?: boolean
+}
+
+export interface ReinvestigationRequest {
+  investigation_id: string
+  reason: string
 }
 
 export interface TimelineEventCreate {
@@ -1015,10 +1128,15 @@ export interface ManagerTrendsResponse extends ManagerEnvelope {
 
 export interface ManagerAlertTotals {
   created: number
+  /** EXACT ``open`` count - not the backlog. */
   open: number
   acknowledged: number
   resolved: number
   false_positive: number
+  /** M16: the exact statuses the legacy four did not name. */
+  in_progress: number
+  pending_review: number
+  reopened: number
 }
 
 export interface ManagerAlertBacklog {
@@ -1026,6 +1144,8 @@ export interface ManagerAlertBacklog {
   oldest_open_age_hours?: number | null
   unassigned: number
   escalated: number
+  /** M16: every non-terminal status, not only ``open``. */
+  non_terminal_backlog: number
 }
 
 export interface ManagerAlertsResponse extends ManagerEnvelope {
@@ -1040,6 +1160,14 @@ export interface ManagerAlertsResponse extends ManagerEnvelope {
   mttr_seconds?: number | null
   acknowledged_count: number
   resolved_count: number
+  /** M16: closed by a Manager review. */
+  governed_closures: number
+  /** M16: terminal alerts closed by the legacy direct-resolve path. */
+  legacy_closures: number
+  /** M16: approved conclusions, read from the reviews - never from ``resolved``. */
+  confirmed_attack_closures: number
+  reviewed_false_positive_closures: number
+  insufficient_evidence_closures: number
 }
 
 /**

@@ -43,11 +43,20 @@ from fastapi.middleware.cors import CORSMiddleware
 __all__ = [
     "CORS_ALLOWED_ORIGINS_ENV",
     "CORSConfigurationError",
+    "EXPOSED_HEADERS",
     "default_cors_origins",
     "parse_cors_origins",
     "resolve_cors_origins",
     "install_cors_middleware",
 ]
+
+#: Response headers exposed to allow-listed cross-origin browser clients.
+#: Required for the M16 protective-action error/outcome contract.
+EXPOSED_HEADERS = (
+    "X-Sentinel-Operation-State",
+    "X-Sentinel-Operation-Id",
+    "X-Sentinel-Refusal-Reason",
+)
 
 #: Environment variable holding the comma-separated allow-list.
 CORS_ALLOWED_ORIGINS_ENV = "CORS_ALLOWED_ORIGINS"
@@ -174,4 +183,5 @@ def install_cors_middleware(app: FastAPI, allowed_origins: List[str]) -> None:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=list(EXPOSED_HEADERS),
     )

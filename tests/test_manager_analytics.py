@@ -69,7 +69,9 @@ def detection_payload(**overrides: Any) -> Dict[str, Any]:
         },
         "alerts": {
             "created": 120,
-            "by_status": {"open": 12, "acknowledged": 8, "resolved": 90, "false_positive": 10},
+            "by_status": {"open": 12, "acknowledged": 8, "in_progress": 0,
+                          "pending_review": 0, "reopened": 0,
+                          "resolved": 90, "false_positive": 10},
             "by_risk_level": {"low": 5, "medium": 20, "high": 55, "critical": 40},
             "by_rule": [{"rule": "multiple_failures", "count": 41},
                         {"rule": "new_device", "count": 12}],
@@ -111,8 +113,9 @@ def detection_payload(**overrides: Any) -> Dict[str, Any]:
                 },
                 "by_risk_level": {"low": 70, "medium": 32, "high": 13, "critical": 5},
                 "alerts_created": 7,
-                "alerts_by_status": {"open": 2, "acknowledged": 1, "resolved": 3,
-                                     "false_positive": 1},
+                "alerts_by_status": {"open": 2, "acknowledged": 1, "in_progress": 0,
+                                     "pending_review": 0, "reopened": 0,
+                                     "resolved": 3, "false_positive": 1},
                 "avg_combined_score": 0.29,
             },
         ],
@@ -654,6 +657,62 @@ class TestFacadeMapping:
         assert backlog["unassigned"] == alerts["unassigned_open"]
         assert backlog["escalated"] == alerts["escalated_count"]
         assert backlog["oldest_open_age_hours"] == alerts["oldest_open_age_hours"]
+
+    def test_alerts_totals_name_the_seven_statuses(self, client, as_manager, providers):
+        """M16: ``open`` stays exact, and the governed statuses are named."""
+        alerts = providers["detection"]["alerts"]
+        alerts["by_status"] = {
+            "open": 2, "acknowledged": 1, "in_progress": 3,
+            "pending_review": 4, "reopened": 1,
+            "resolved": 5, "false_positive": 2,
+        }
+        body = client.get("/api/v1/manager/alerts").json()
+
+        totals = body["totals"]
+        assert totals["open"] == 2, "open must stay the EXACT open count"
+        assert totals["in_progress"] == 3
+        assert totals["pending_review"] == 4
+        assert totals["reopened"] == 1
+        assert set(body["by_status"]) == {
+            "open", "acknowledged", "in_progress", "pending_review",
+            "reopened", "resolved", "false_positive",
+        }
+
+    def test_backlog_is_the_non_terminal_total_not_only_open(
+        self, client, as_manager, providers
+    ):
+        alerts = providers["detection"]["alerts"]
+        alerts["by_status"] = {
+            "open": 2, "acknowledged": 1, "in_progress": 3,
+            "pending_review": 4, "reopened": 1,
+            "resolved": 5, "false_positive": 2,
+        }
+        alerts["non_terminal_backlog"] = 11
+        backlog = client.get("/api/v1/manager/alerts").json()["backlog"]
+
+        assert backlog["open_count"] == 2
+        assert backlog["non_terminal_backlog"] == 11
+
+    def test_governed_and_legacy_closures_are_reported_separately(
+        self, client, as_manager, providers
+    ):
+        """A governed closure carries a Manager; a legacy one does not."""
+        alerts = providers["detection"]["alerts"]
+        alerts.update(
+            governed_closures=3,
+            legacy_closures=7,
+            confirmed_attack_closures=2,
+            reviewed_false_positive_closures=1,
+            insufficient_evidence_closures=0,
+        )
+        body = client.get("/api/v1/manager/alerts").json()
+
+        assert body["governed_closures"] == 3
+        assert body["legacy_closures"] == 7
+        # resolved is NOT synonymous with a confirmed attack
+        assert body["confirmed_attack_closures"] == 2
+        assert body["reviewed_false_positive_closures"] == 1
+        assert body["insufficient_evidence_closures"] == 0
 
     def test_alerts_breakdowns_are_passed_through(self, client, as_manager, providers):
         body = client.get("/api/v1/manager/alerts").json()

@@ -207,11 +207,16 @@ class TestRbac01ManagerForbiddenMutations:
         assert resp.status_code == 403, resp.json()
 
     def test_resolve_is_forbidden(self, client, db, manager, open_alert):
+        """M16: the direct closure route is disabled for EVERY role (410).
+
+        The Manager is still refused closure without a reviewed investigation;
+        the route itself no longer closes anything.
+        """
         resp = _call(
             client, "POST", f"/api/v1/alerts/{open_alert.id}/resolve",
             manager, db, {"resolution": "true_attack"},
         )
-        assert resp.status_code == 403, resp.json()
+        assert resp.status_code == 410, resp.json()
 
     def test_assign_is_forbidden(self, client, db, manager, open_alert):
         resp = _call(
@@ -668,7 +673,7 @@ class TestRbac12TimelineIntegrity:
         assert event.event_type == "note_added"
 
     def test_the_client_cannot_supply_the_actor(self, client, db, analyst, open_alert):
-        """A forged actor in the body is ignored."""
+        """A forged actor in the body is REJECTED, and the real one is used."""
         resp = _call(
             client, "POST", f"/api/v1/alerts/{open_alert.id}/timeline",
             analyst, db,
@@ -677,6 +682,17 @@ class TestRbac12TimelineIntegrity:
                 "comment": "a real note",
                 "actor_id": str(uuid.uuid4()),
             },
+        )
+        # M16: the server-owned field is rejected by name, not ignored.
+        assert resp.status_code == 422, resp.json()
+        assert "actor_id" in str(resp.json())
+
+        # The genuine request succeeds, and the actor is the authenticated
+        # user - never the client's.
+        resp = _call(
+            client, "POST", f"/api/v1/alerts/{open_alert.id}/timeline",
+            analyst, db,
+            {"event_type": "note_added", "comment": "a real note"},
         )
         assert resp.status_code == 200, resp.json()
 

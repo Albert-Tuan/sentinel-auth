@@ -8,7 +8,7 @@ retained as a schema-compatibility check only.
 What this module proves
 -----------------------
 * ``sentinel_core``      holds the 13 Core base tables and NOTHING else.
-* ``sentinel_detection`` holds the 7 Detection base tables and NOTHING else.
+* ``sentinel_detection`` holds the 13 Detection base tables and NOTHING else.
 * ``sentinel_ml``        holds the 3 ML base tables + the ``local_ml_stats``
   view and NOTHING else.
 * No cross-database foreign key exists.
@@ -86,6 +86,11 @@ DETECTION_TABLES = frozenset({
     "policy_revisions",
     "policy_reviews",
     "policy_governance_events",
+    # M16 alert investigation governance
+    "alert_investigations",
+    "alert_reviews",
+    # M16-R3 protective action lease & fencing-token claim
+    "alert_action_operations",
 })
 
 ML_TABLES = frozenset({
@@ -278,11 +283,11 @@ class TestCoreDatabase:
 
 
 class TestDetectionDatabase:
-    """sentinel_detection holds the 10 Detection base tables and nothing else."""
+    """sentinel_detection holds the 13 Detection base tables and nothing else."""
 
-    def test_detection_has_exactly_ten_base_tables(self, detection_engine, bootstrapped):
+    def test_detection_has_exactly_thirteen_base_tables(self, detection_engine, bootstrapped):
         tables = _base_tables(detection_engine)
-        assert len(tables) == 10, f"expected 10 Detection base tables, got {sorted(tables)}"
+        assert len(tables) == 13, f"expected 13 Detection base tables, got {sorted(tables)}"
 
     def test_detection_has_the_expected_table_set(self, detection_engine, bootstrapped):
         assert _base_tables(detection_engine) == set(DETECTION_TABLES)

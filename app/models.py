@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -35,6 +36,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy import event
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import INET, UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, relationship
@@ -934,10 +936,23 @@ class Alert(Base):
     __tablename__ = "alerts"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('open', 'acknowledged', 'resolved', 'false_positive')",
+            "status IN ('open', 'acknowledged', 'in_progress', 'pending_review',"
+            " 'reopened', 'resolved', 'false_positive')",
             name="chk_alerts_status",
         ),
         CheckConstraint("risk_level IN ('low', 'medium', 'high', 'critical')", name="chk_alerts_risk_level"),
+        # M16 closure consistency: a governed closure always carries BOTH the
+        # Manager who approved it and its timestamp; a legacy closure carries
+        # NEITHER (no reviewer is fabricated for it).  Half a closure is never
+        # a valid state.
+        CheckConstraint(
+            "(closed_by_manager_id IS NULL) = (closed_at IS NULL)",
+            name="chk_alerts_closure_pair",
+        ),
+        CheckConstraint(
+            "closed_at IS NULL OR status IN ('resolved', 'false_positive')",
+            name="chk_alerts_closure_terminal",
+        ),
         Index("idx_alerts_login_attempt", "login_attempt_id"),
         Index("idx_alerts_status", "status"),
         Index("idx_alerts_risk_level", "risk_level"),
@@ -945,6 +960,8 @@ class Alert(Base):
         Index("idx_alerts_resolved_by", "resolved_by_id"),
         Index("idx_alerts_created", "created_at"),
         Index("idx_alerts_policy", "policy_id"),
+        Index("idx_alerts_current_investigation", "current_investigation_id"),
+        Index("idx_alerts_closed_by_manager", "closed_by_manager_id"),
     )
 
     id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
@@ -965,6 +982,14 @@ class Alert(Base):
     )
     resolved_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
     resolution: Mapped[Optional[str]] = Column(Text, nullable=True)
+    # --- M16 investigation governance -------------------------------------
+    current_investigation_id: Mapped[Optional[str]] = Column(
+        uuid_type(), ForeignKey("alert_investigations.id", ondelete="SET NULL"), nullable=True
+    )
+    investigation_round: Mapped[int] = Column(Integer, nullable=False, default=0)
+    # cross-DB: references users.id in core-db (the Manager, NOT a soc_analysts row)
+    closed_by_manager_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    closed_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
     notes: Mapped[Optional[str]] = Column(Text, nullable=True)
     created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
     updated_at: Mapped[datetime] = Column(
@@ -991,7 +1016,11 @@ class AlertTimeline(Base):
     __table_args__ = (
         CheckConstraint(
             "event_type IN ('created', 'acknowledged', 'assigned', 'unassigned',"
-            " 'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive')",
+            " 'escalated', 'note_added', 'status_changed', 'resolved', 'false_positive',"
+            " 'investigation_started', 'investigation_submitted',"
+            " 'investigation_approved', 'reinvestigation_requested',"
+            " 'action_attempted', 'action_applied', 'action_refused', 'action_failed',"
+            " 'action_unknown')",
             name="chk_alert_timeline_event_type",
         ),
         CheckConstraint("actor_type IN ('user', 'system')", name="chk_alert_timeline_actor_type"),
@@ -999,6 +1028,23 @@ class AlertTimeline(Base):
         Index("idx_alert_timeline_created", "created_at"),
         Index("idx_alert_timeline_actor", "actor_id"),
         Index("idx_alert_timeline_event_type", "event_type"),
+        Index("idx_alert_timeline_investigation", "investigation_id"),
+        # Operation identity (F-M16-01): one registration per (alert,
+        # operation_id).  The action_attempted event registers the operation,
+        # so a concurrent duplicate delivery loses this unique insert instead
+        # of enforcing the protective action twice.
+        Index(
+            "uq_alert_timeline_operation",
+            "alert_id",
+            "operation_id",
+            unique=True,
+            postgresql_where=(
+                text("operation_id IS NOT NULL AND event_type = 'action_attempted'")
+            ),
+            sqlite_where=(
+                text("operation_id IS NOT NULL AND event_type = 'action_attempted'")
+            ),
+        ),
     )
 
     id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
@@ -1011,9 +1057,171 @@ class AlertTimeline(Base):
     new_value: Mapped[Optional[str]] = Column(Text, nullable=True)
     comment: Mapped[Optional[str]] = Column(Text, nullable=True)
     ip_address: Mapped[Optional[str]] = Column(inet_type(), nullable=True)
+    # --- M16: server-owned correlation (never client supplied) -------------
+    investigation_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    review_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    operation_id: Mapped[Optional[str]] = Column(Text, nullable=True)
     created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
 
     alert: Mapped["Alert"] = relationship("Alert", back_populates="timeline")
+
+
+class AlertInvestigation(Base):
+    """M16: one IMMUTABLE SOC investigation submission per round.
+
+    ``assigned_soc_id``/``submitted_by_user_id``/``subject_user_id`` are Core
+    ``users.id`` references (cross-context); ``soc_analyst_id`` is the only
+    ``soc_analysts`` foreign key.  Submitted rows are never updated or deleted
+    by the application.
+    """
+    __tablename__ = "alert_investigations"
+    __table_args__ = (
+        UniqueConstraint("alert_id", "round_number", name="uq_alert_investigations_round"),
+        CheckConstraint("round_number >= 1", name="chk_alert_investigations_round"),
+        CheckConstraint(
+            "proposed_conclusion IN ('confirmed_attack', 'false_positive', 'insufficient_evidence')",
+            name="chk_alert_investigations_conclusion",
+        ),
+        Index("idx_alert_investigations_alert", "alert_id", "round_number"),
+        Index("idx_alert_investigations_submitter", "submitted_by_user_id"),
+        Index("idx_alert_investigations_assignee", "assigned_soc_id"),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    alert_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False
+    )
+    round_number: Mapped[int] = Column(Integer, nullable=False)
+    soc_analyst_id: Mapped[Optional[str]] = Column(
+        uuid_type(), ForeignKey("soc_analysts.id", ondelete="SET NULL"), nullable=True
+    )
+    # cross-DB: users.id in core-db
+    assigned_soc_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    submitted_by_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    subject_user_id: Mapped[Optional[str]] = Column(uuid_type(), nullable=True)
+    subject_username: Mapped[Optional[str]] = Column(Text, nullable=True)
+    summary: Mapped[str] = Column(Text, nullable=False)
+    reasoning: Mapped[str] = Column(Text, nullable=False)
+    evidence_snapshot: Mapped[dict] = Column(JSON, nullable=False, default=dict)
+    actions_taken: Mapped[list] = Column(JSON, nullable=False, default=list)
+    no_action_rationale: Mapped[Optional[str]] = Column(Text, nullable=True)
+    proposed_conclusion: Mapped[str] = Column(Text, nullable=False)
+    submitted_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+    created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+
+class AlertReview(Base):
+    """M16: the IMMUTABLE independent Manager decision on one investigation.
+
+    At most one final review per investigation (``uq_alert_reviews_investigation``).
+    ``reviewed_by_user_id`` is a Core ``users.id`` reference.
+    """
+    __tablename__ = "alert_reviews"
+    __table_args__ = (
+        UniqueConstraint("investigation_id", name="uq_alert_reviews_investigation"),
+        CheckConstraint(
+            "decision IN ('approved', 'request_reinvestigation')",
+            name="chk_alert_reviews_decision",
+        ),
+        CheckConstraint(
+            "approved_conclusion IN ('confirmed_attack', 'false_positive', 'insufficient_evidence')"
+            " OR approved_conclusion IS NULL",
+            name="chk_alert_reviews_conclusion",
+        ),
+        CheckConstraint(
+            "decision <> 'approved' OR approved_conclusion IS NOT NULL",
+            name="chk_alert_reviews_approved_conclusion",
+        ),
+        CheckConstraint(
+            "decision <> 'request_reinvestigation'"
+            " OR (review_comment IS NOT NULL AND length(trim(review_comment)) > 0)",
+            name="chk_alert_reviews_reason_required",
+        ),
+        CheckConstraint(
+            "residual_risk_accepted = FALSE OR decision = 'approved'",
+            name="chk_alert_reviews_residual_risk",
+        ),
+        Index("idx_alert_reviews_investigation", "investigation_id"),
+        Index("idx_alert_reviews_alert", "alert_id", "reviewed_at"),
+        Index("idx_alert_reviews_reviewer", "reviewed_by_user_id"),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    investigation_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("alert_investigations.id", ondelete="CASCADE"), nullable=False
+    )
+    alert_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False
+    )
+    reviewed_by_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    decision: Mapped[str] = Column(Text, nullable=False)
+    approved_conclusion: Mapped[Optional[str]] = Column(Text, nullable=True)
+    review_comment: Mapped[Optional[str]] = Column(Text, nullable=True)
+    residual_risk_accepted: Mapped[bool] = Column(Boolean, nullable=False, default=False)
+    reviewed_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+    created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+
+class AlertActionOperation(Base):
+    """M16-R3: durable lease and monotonic fencing-token claim per action op.
+
+    Separates mutable claim/lease ownership from the append-only
+    ``alert_timeline`` audit trail.  ``claim_token`` monotonically increases on
+    every claim takeover, and finalization uses conditional Compare-And-Swap
+    (``WHERE claim_token = :expected AND owner_id = :owner AND state =
+    'in_progress'``) so a stale worker can never overwrite a terminal state or
+    emit a duplicate ``action_applied`` event.
+    """
+    __tablename__ = "alert_action_operations"
+    __table_args__ = (
+        UniqueConstraint("alert_id", "operation_id", name="uq_alert_action_operations_key"),
+        CheckConstraint(
+            "action IN ('REQUIRE_MFA', 'REVOKE_SESSIONS', 'LOCK_USER', 'FORCE_LOGOUT')",
+            name="chk_alert_action_operations_action",
+        ),
+        CheckConstraint(
+            "state IN ('in_progress', 'applied', 'refused', 'failed', 'unknown')",
+            name="chk_alert_action_operations_state",
+        ),
+        CheckConstraint("claim_token >= 1", name="chk_alert_action_operations_claim_token"),
+        CheckConstraint(
+            "(state = 'in_progress' AND lease_expires_at IS NOT NULL AND owner_id IS NOT NULL)"
+            " OR state <> 'in_progress'",
+            name="chk_alert_action_operations_lease",
+        ),
+        Index("idx_alert_action_operations_alert", "alert_id", "created_at"),
+        Index(
+            "idx_alert_action_operations_state_lease",
+            "state",
+            "lease_expires_at",
+            postgresql_where=text("state = 'in_progress'"),
+            sqlite_where=text("state = 'in_progress'"),
+        ),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    alert_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False
+    )
+    operation_id: Mapped[str] = Column(Text, nullable=False)
+    action: Mapped[str] = Column(Text, nullable=False)
+    # cross-DB: references users.id in core-db
+    target_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    request_hash: Mapped[str] = Column(Text, nullable=False)
+    state: Mapped[str] = Column(Text, nullable=False, default="in_progress")
+    claim_token: Mapped[int] = Column(BigInteger, nullable=False, default=1)
+    owner_id: Mapped[Optional[str]] = Column(Text, nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
+    refusal_reason: Mapped[Optional[str]] = Column(Text, nullable=True)
+    refusal_detail: Mapped[Optional[str]] = Column(Text, nullable=True)
+    response_status: Mapped[Optional[str]] = Column(Text, nullable=True)
+    result_details: Mapped[Optional[dict]] = Column(JSON, nullable=True)
+    error_detail: Mapped[Optional[str]] = Column(Text, nullable=True)
+    created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+    updated_at: Mapped[datetime] = Column(
+        DateTime(timezone=True), nullable=False, default=now_utc, onupdate=now_utc
+    )
+    completed_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
 
 
 # =============================================================================

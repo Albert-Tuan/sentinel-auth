@@ -61,6 +61,8 @@ from sqlalchemy.pool import StaticPool
 from app import db as app_db
 from app.models import (
     Alert,
+    AlertInvestigation,
+    AlertReview,
     AlertTimeline,
     DetectionLog,
     LoginAttempt,
@@ -462,6 +464,13 @@ def _seed_rows(conn) -> Dict[str, Any]:
                 detection_scores=scores,
                 assigned_to_id=assigned,
                 resolved_at=resolved_at,
+                # M16: the legacy fixture closes without a Manager review,
+                # so it stays a LEGACY closure on both engines.  The closure
+                # pair invariant requires closed_at to be NULL without a
+                # Manager (closed_by_manager_id), so only resolved_at is set.
+                closed_by_manager_id=None,
+                closed_at=None,
+                investigation_round=0,
                 created_at=created_at,
                 updated_at=created_at,
             )
@@ -607,7 +616,8 @@ class TestContractShape:
         assert set(login["by_risk_level"]) == {"low", "medium", "high", "critical"}
         assert set(login["by_decision"]) == {"allow", "challenge", "block"}
         assert set(body["alerts"]["by_status"]) == {
-            "open", "acknowledged", "resolved", "false_positive",
+            "open", "acknowledged", "in_progress", "pending_review",
+            "reopened", "resolved", "false_positive",
         }
         assert set(body["alerts"]["by_risk_level"]) == {
             "low", "medium", "high", "critical",
@@ -1080,7 +1090,8 @@ class TestBucketing:
             }
             assert set(item["by_risk_level"]) == {"low", "medium", "high", "critical"}
             assert set(item["alerts_by_status"]) == {
-                "open", "acknowledged", "resolved", "false_positive",
+                "open", "acknowledged", "in_progress", "pending_review",
+                "reopened", "resolved", "false_positive",
             }
 
     def test_bucket_auto_resolves_from_the_window_length(self, get):
@@ -1263,6 +1274,8 @@ def _sqlite_detection_engine() -> Engine:
         for name in (
             "policies", "login_attempts", "risk_assessments", "detection_logs",
             "soc_analysts", "alerts", "alert_timeline",
+            # M16: the governance counts join these two tables.
+            "alert_investigations", "alert_reviews",
         )
     ]
     Base.metadata.create_all(engine, tables=wanted, checkfirst=True)
@@ -1383,3 +1396,164 @@ class TestCrossDatabaseParity:
             item["bucket_start"].endswith(":00:00+00:00")
             for item in postgres["series"]
         )
+
+
+# ---------------------------------------------------------------------------
+# L. M16 governance counts (seven statuses, reviewed and legacy closures)
+# ---------------------------------------------------------------------------
+
+class TestGovernanceCounts:
+    """The governed view of the alert population.
+
+    The legacy counts keep their exact meaning; these tests pin the M16
+    additions:
+
+    * ``non_terminal_backlog`` is every non-terminal status, not only open.
+    * a governed closure is terminal WITH a Manager, a legacy closure is
+      terminal WITHOUT one.
+    * the conclusion counts come from the actual review rows, so
+      ``resolved`` is never assumed to be a confirmed attack.
+    """
+
+    @pytest.fixture()
+    def governed(self, pg_engine: Engine, seeded):
+        """Seven alerts, one per status, plus reviewed and legacy closures.
+
+        The base fixture is kept: the assertions below compare against it
+        where the population is shared, and use fresh rows for governance.
+        """
+        analyst = seeded["analyst_active"]
+        attempt = next(iter(seeded["attempts"].values()))
+        manager_id = _fid("user-manager")
+        rows = [
+            # (key, status, closed_by_manager, approved_conclusion)
+            ("g-open", "open", None, None),
+            ("g-ack", "acknowledged", None, None),
+            ("g-progress", "in_progress", None, None),
+            ("g-review", "pending_review", None, None),
+            ("g-reopened", "reopened", None, None),
+            ("g-resolved", "resolved", manager_id, "confirmed_attack"),
+            ("g-fp", "false_positive", manager_id, "false_positive"),
+            ("g-insufficient", "resolved", manager_id, "insufficient_evidence"),
+            # A LEGACY closure: terminal, no Manager, no review.
+            ("g-legacy", "resolved", None, None),
+        ]
+        with pg_engine.begin() as conn:
+            for index, (key, status, closer, conclusion) in enumerate(rows):
+                alert_id = _fid(f"governed-{key}")
+                created = WINDOW_FROM + timedelta(days=2, minutes=index)
+                conn.execute(
+                    insert(Alert.__table__).values(
+                        id=alert_id,
+                        login_attempt_id=attempt,
+                        policy_id=None,
+                        status=status,
+                        risk_level="medium",
+                        detection_reason="M16 governance fixture",
+                        detection_scores={},
+                        assigned_to_id=analyst,
+                        resolved_at=(
+                            created + timedelta(minutes=5)
+                            if status in ("resolved", "false_positive") else None
+                        ),
+                        closed_by_manager_id=closer,
+                        # The closure pair invariant: closed_at exists exactly
+                        # when a Manager closed it.  A LEGACY closure is
+                        # terminal with resolved_at only, no Manager.
+                        closed_at=(
+                            created + timedelta(minutes=5)
+                            if closer is not None else None
+                        ),
+                        investigation_round=1 if closer is not None else 0,
+                        created_at=created,
+                        updated_at=created,
+                    )
+                )
+                if conclusion is None:
+                    continue
+                investigation_id = _fid(f"governed-inv-{key}")
+                conn.execute(
+                    insert(AlertInvestigation.__table__).values(
+                        id=investigation_id,
+                        alert_id=alert_id,
+                        round_number=1,
+                        soc_analyst_id=analyst,
+                        assigned_soc_id=analyst,
+                        submitted_by_user_id=manager_id,
+                        summary="M16 governance fixture",
+                        reasoning="M16 governance fixture",
+                        evidence_snapshot={},
+                        actions_taken=[],
+                        proposed_conclusion=conclusion,
+                        submitted_at=created,
+                        created_at=created,
+                    )
+                )
+                conn.execute(
+                    insert(AlertReview.__table__).values(
+                        id=_fid(f"governed-review-{key}"),
+                        investigation_id=investigation_id,
+                        alert_id=alert_id,
+                        reviewed_by_user_id=manager_id,
+                        decision="approved",
+                        approved_conclusion=conclusion,
+                        residual_risk_accepted=False,
+                        reviewed_at=created + timedelta(minutes=6),
+                        created_at=created + timedelta(minutes=6),
+                    )
+                )
+                conn.execute(
+                    text(
+                        "UPDATE alerts SET current_investigation_id = :inv "
+                        "WHERE id = :id"
+                    ),
+                    {"inv": investigation_id, "id": alert_id},
+                )
+
+    def test_non_terminal_backlog_sums_every_working_status(self, get, governed):
+        body = get(from_=WINDOW_FROM.isoformat(), to=WINDOW_TO.isoformat())
+        alerts = body["alerts"]
+        by_status = alerts["by_status"]
+
+        assert alerts["non_terminal_backlog"] == (
+            by_status["open"] + by_status["acknowledged"]
+            + by_status["in_progress"] + by_status["pending_review"]
+            + by_status["reopened"]
+        )
+        # The exact open count is NOT the backlog.
+        assert by_status["open"] < alerts["non_terminal_backlog"]
+        assert set(by_status) == {
+            "open", "acknowledged", "in_progress", "pending_review",
+            "reopened", "resolved", "false_positive",
+        }
+
+    def test_governed_and_legacy_closures_are_counted_separately(self, get, governed):
+        body = get(from_=WINDOW_FROM.isoformat(), to=WINDOW_TO.isoformat())
+        alerts = body["alerts"]
+
+        assert alerts["governed_closures"] == 3
+        # The base fixture's terminal alerts plus ``g-legacy`` carry no
+        # Manager, so the legacy count is strictly greater than zero and
+        # disjoint from the governed one.
+        assert alerts["legacy_closures"] >= 1
+        terminal = alerts["by_status"]["resolved"] + alerts["by_status"]["false_positive"]
+        assert alerts["governed_closures"] + alerts["legacy_closures"] == terminal
+
+    def test_conclusions_come_from_reviews_not_from_resolved(self, get, governed):
+        body = get(from_=WINDOW_FROM.isoformat(), to=WINDOW_TO.isoformat())
+        alerts = body["alerts"]
+
+        assert alerts["confirmed_attack_closures"] == 1
+        assert alerts["reviewed_false_positive_closures"] == 1
+        assert alerts["insufficient_evidence_closures"] == 1
+        # Several alerts are ``resolved`` (the base fixture adds its own),
+        # yet only ONE is a reviewed confirmed attack: resolved is not
+        # synonymous with confirmed attack.
+        assert alerts["by_status"]["resolved"] > alerts["confirmed_attack_closures"]
+        assert alerts["confirmed_attack_closures"] != alerts["by_status"]["resolved"]
+
+    def test_pending_review_and_reopened_are_named(self, get, governed):
+        body = get(from_=WINDOW_FROM.isoformat(), to=WINDOW_TO.isoformat())
+        assert body["alerts"]["pending_review_count"] >= 1
+        assert body["alerts"]["reopened_count"] >= 1
+        assert body["alerts"]["in_progress_count"] >= 1
