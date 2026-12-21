@@ -199,6 +199,7 @@ export async function pointAlertSubjectAt(
   loginAttemptId: string,
   userId: string,
   key = 'e2e-12-d11',
+  username = 'demo_admin',
 ): Promise<void> {
   const result = await runHelper([
     'set-alert-subject',
@@ -207,12 +208,33 @@ export async function pointAlertSubjectAt(
     '--user-id',
     userId,
     '--username',
-    'demo_admin',
+    username,
+  ])
+  if (!result.updated || result.login_attempt_id !== loginAttemptId) {
+    throw new Error(
+      `could not point login_attempt ${loginAttemptId} (got ${String(result.login_attempt_id)}) at ${userId}`,
+    )
+  }
+}
+
+/** Update live fields on an E2E-owned alert to prove round snapshots stay immutable. */
+export async function updateAlertLive(
+  key: string,
+  riskLevel: string,
+  detectionReason: string,
+): Promise<void> {
+  const result = await runHelper([
+    'update-alert-live',
+    '--key',
+    key,
+    '--risk',
+    riskLevel,
+    '--reason',
+    detectionReason,
   ])
   if (!result.updated) {
-    throw new Error(`could not point the alert attempt at ${userId}`)
+    throw new Error(`could not update live fields of alert fixture ${key}`)
   }
-  void loginAttemptId
 }
 
 /**

@@ -25,7 +25,13 @@ M14_MIGRATION = ROOT / "infra/postgres/migrations/v3.4/001-separation-of-duties.
 M15_MIGRATION = ROOT / "infra/postgres/migrations/v3.4/002-policy-governance.sql"
 M16_MIGRATION = ROOT / "infra/postgres/migrations/v3.4/003-alert-investigation-governance.sql"
 
-GOVERNANCE_TABLES = ("alerts", "alert_timeline", "alert_investigations", "alert_reviews")
+GOVERNANCE_TABLES = (
+    "alerts",
+    "alert_timeline",
+    "alert_investigations",
+    "alert_reviews",
+    "alert_action_operations",
+)
 
 _COLUMNS = """
 SELECT table_name, column_name, data_type, is_nullable
@@ -178,13 +184,13 @@ def test_the_fresh_install_and_the_upgrade_have_the_same_m16_catalogue(fresh, up
     assert a["indexes"] == b["indexes"], set(a["indexes"]) ^ set(b["indexes"])
 
 
-def test_the_detection_table_count_is_twelve(fresh):
+def test_the_detection_table_count_is_thirteen(fresh):
     with fresh.connect() as conn:
         count = conn.execute(text(
             "SELECT count(*) FROM information_schema.tables"
             " WHERE table_schema='public' AND table_type='BASE TABLE'"
         )).scalar_one()
-    assert count == 12
+    assert count == 13
 
 
 def test_no_immutability_trigger_is_installed(upgraded):
@@ -273,13 +279,13 @@ def test_the_documented_rollback_restores_the_legacy_shape(engine_factory, datab
                 " ALTER TABLE alerts DROP CONSTRAINT IF EXISTS chk_alerts_status;"
                 " ALTER TABLE alerts ADD CONSTRAINT chk_alerts_status CHECK (status IN"
                 " ('open','acknowledged','resolved','false_positive'));"
-                " DROP TABLE IF EXISTS alert_reviews, alert_investigations;"
+                " DROP TABLE IF EXISTS alert_action_operations, alert_reviews, alert_investigations;"
             ))
         with engine.connect() as conn:
             tables = conn.execute(text(
                 "SELECT table_name FROM information_schema.tables"
                 " WHERE table_schema='public' AND table_name IN"
-                " ('alert_investigations','alert_reviews')"
+                " ('alert_action_operations','alert_investigations','alert_reviews')"
             )).fetchall()
             column = conn.execute(text(
                 "SELECT count(*) FROM information_schema.columns"

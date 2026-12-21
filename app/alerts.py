@@ -23,15 +23,19 @@ path is a submitted investigation plus an independent Manager approval.
 The ``SECURITY_ADMIN`` is NOT a SOC role and the ``USER`` role gets 403 on
 every alert endpoint.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
+import json
+import logging
 
 from app.client_ip import get_client_ip
 from app.time_utils import utc_now
 from typing import List, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import and_, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
@@ -39,9 +43,11 @@ from app.db import get_detection_db
 from app import alert_governance, internal_client
 from app.internal_client import REFUSAL_REASON_HEADER
 from app.models import (
-    Alert, AlertTimeline, LoginAttempt, RiskAssessment,
+    Alert, AlertActionOperation, AlertTimeline, LoginAttempt, RiskAssessment,
     DetectionLog, SocAnalyst,
 )
+
+logger = logging.getLogger(__name__)
 from app.schemas import SecurityAction
 from app.authz import (
     AuthContext,
@@ -761,9 +767,14 @@ async def assign_alert(
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
     """Assign an alert to an eligible active SOC analyst (SOC only)."""
+    expected = (
+        request.expected_assigned_to_id
+        if "expected_assigned_to_id" in request.model_fields_set
+        else alert_governance.UNSET
+    )
     alert = alert_governance.assign(
         db, ctx, alert_id, request.assigned_to_id, request.notes,
-        expected_assigned_to_id=request.expected_assigned_to_id,
+        expected_assigned_to_id=expected,
     )
     return AlertItem.model_validate(_alert_to_dict(alert))
 
@@ -862,131 +873,391 @@ async def get_reviews(
     return [ReviewItem.model_validate(_review_to_dict(r)) for r in rows]
 
 
-def _operation_evidence(db: OrmSession, alert_id: UUID, operation_id: str):
-    """The newest evidence of one operation, if any."""
+#: Lease duration (seconds) for an in-flight protective-action claim.
+#: Exceeding this allows a recovery worker to take over with a higher
+#: monotonic ``claim_token`` and converge using the same Core idempotency key.
+OPERATION_LEASE_SECONDS = 30.0
+
+#: Terminal operation states: once reached, a stale worker can never regress
+#: the operation back to ``unknown`` or ``in_progress``.
+_TERMINAL_OPERATION_STATES = frozenset({"applied", "refused", "failed"})
+
+#: The PostgreSQL constraint names owned by protective-action registration.
+_OPERATION_UNIQUE_CONSTRAINTS = frozenset({
+    "uq_alert_action_operations_key",
+    "uq_alert_timeline_operation",
+})
+
+
+def _operation_request_hash(action_value: str, target_user_id: UUID) -> str:
+    """Deterministic fingerprint binding an operation_id to action + target."""
+    canonical = json.dumps(
+        {"action": action_value, "target_user_id": str(target_user_id)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _operation_headers(
+    operation_id: str,
+    operation_state: str,
+    *,
+    refusal_reason: Optional[str] = None,
+) -> dict:
+    headers = {
+        "X-Sentinel-Operation-Id": operation_id,
+        "X-Sentinel-Operation-State": operation_state,
+    }
+    if refusal_reason:
+        headers[REFUSAL_REASON_HEADER] = refusal_reason
+    return headers
+
+
+def _get_operation(
+    db: OrmSession, alert_id: UUID, operation_id: str
+) -> Optional[AlertActionOperation]:
+    """Read the authoritative claim row for ``(alert_id, operation_id)``."""
     return (
-        db.query(AlertTimeline)
+        db.query(AlertActionOperation)
         .filter(
-            AlertTimeline.alert_id == alert_id,
-            AlertTimeline.operation_id == operation_id,
-            AlertTimeline.event_type.in_((
-                TimelineEventType.ACTION_ATTEMPTED,
-                TimelineEventType.ACTION_APPLIED,
-                TimelineEventType.ACTION_REFUSED,
-                TimelineEventType.ACTION_FAILED,
-                TimelineEventType.ACTION_UNKNOWN,
-            )),
+            AlertActionOperation.alert_id == alert_id,
+            AlertActionOperation.operation_id == operation_id,
         )
-        .order_by(AlertTimeline.created_at.desc())
+        .populate_existing()
         .first()
     )
 
 
-def _classify_previous_operation(
-    previous, action, operation_id: str, *, concurrent_delivery: bool = False
-) -> None:
-    """Decide what a repeated delivery of ``operation_id`` may do.
-
-    * a DIFFERENT action -> 409 (the id is bound to one operation);
-    * a final APPLIED outcome -> ``already_applied`` (a no-op replay);
-    * a final REFUSED outcome -> 409 with the stable D11 reason when known;
-    * a final FAILED outcome -> 502 (definitive, nothing was applied);
-    * ATTEMPTED or UNKNOWN -> return, so the caller retries with the SAME
-      identity: the outcome is not known and the retry converges.
-
-    ``concurrent_delivery`` marks the duplicate-REGISTRATION path: there a
-    second delivery raced the first one that is still running, so an
-    ATTEMPTED/UNKNOWN operation is ``in_progress`` (409) instead of a retry
-    that would enforce the action twice.  A sequential retry after a 504
-    takes the pre-check path and converges.
-    """
-    if previous.new_value != action.value:
+def _raise_for_operation_row(
+    op_row: AlertActionOperation,
+    action_value: str,
+    request_hash: str,
+    operation_id: str,
+    response: Response,
+) -> AlertActionResponse:
+    """Return replay response or raise typed HTTP error for an existing op row."""
+    if op_row.action != action_value or op_row.request_hash != request_hash:
         raise HTTPException(
             status_code=409,
             detail=(
                 f"operation_id {operation_id!r} was already used for "
-                f"{previous.new_value!r}; it cannot be reused for {action.value!r}"
+                f"{op_row.action!r}; it cannot be reused for {action_value!r}"
             ),
-            headers={
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "operation_conflict",
-            },
+            headers=_operation_headers(operation_id, "operation_conflict"),
         )
-    event = previous.event_type
-    if event == TimelineEventType.ACTION_APPLIED:
-        raise _OperationAlreadyApplied(operation_id)
-    if event == TimelineEventType.ACTION_REFUSED:
+    if op_row.state == "applied":
+        details = dict(op_row.result_details or {})
+        details["operation_id"] = operation_id
+        details["deduplicated"] = True
+        details["already_applied"] = True
+        for key, value in _operation_headers(operation_id, "already_applied").items():
+            response.headers[key] = value
+        return AlertActionResponse(
+            status="already_applied",
+            action=action_value,
+            details=details,
+            enforcement="applied",
+            operation_id=operation_id,
+            operation_state="already_applied",
+        )
+    if op_row.state == "refused":
+        reason = op_row.refusal_reason
         raise HTTPException(
             status_code=409,
-            detail=(
+            detail=op_row.refusal_detail or (
                 f"operation_id {operation_id!r} was already refused by Core. "
                 "Start a new operation to try again."
             ),
-            headers={
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "refused",
-            },
+            headers=_operation_headers(
+                operation_id, "refused", refusal_reason=reason
+            ),
         )
-    if event == TimelineEventType.ACTION_FAILED:
+    if op_row.state == "failed":
         raise HTTPException(
             status_code=502,
             detail=(
                 f"operation_id {operation_id!r} already failed definitively; "
                 "Core did not apply it. Start a new operation to try again."
             ),
-            headers={
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "failed",
-            },
+            headers=_operation_headers(operation_id, "failed"),
         )
-    # ATTEMPTED or UNKNOWN: the outcome is not known.  A concurrent delivery
-    # must wait (the first one is still running); a sequential retry goes on
-    # with the SAME identity - the same Core idempotency key - and converges.
-    if concurrent_delivery:
+    if op_row.state == "unknown":
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"The outcome of the {action_value} action is unknown: Core did not "
+                f"answer in time. It may have been applied. Retry with the same "
+                f"operation_id ({operation_id!r})."
+            ),
+            headers=_operation_headers(operation_id, "unknown"),
+        )
+    # state == 'in_progress' (active lease held by another worker)
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f"operation_id {operation_id!r} is already in progress. "
+            "Retry later with the same operation_id to observe its outcome."
+        ),
+        headers=_operation_headers(operation_id, "in_progress"),
+    )
+
+
+def _is_operation_registration_conflict(exc: BaseException) -> bool:
+    """True ONLY for the registration's own unique violation.
+
+    On PostgreSQL: SQLSTATE ``23505`` AND an exact match on
+    ``uq_alert_action_operations_key`` or ``uq_alert_timeline_operation``.
+    Any other integrity error (FK, CHECK, another unique index) is a real
+    failure and is never treated as a duplicate operation.
+    """
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate is not None:
+        if sqlstate != "23505":
+            return False
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+        if constraint:
+            return constraint in _OPERATION_UNIQUE_CONSTRAINTS
+        return any(name in str(orig) for name in _OPERATION_UNIQUE_CONSTRAINTS)
+    # SQLite (unit-test matrix) carries no sqlstate/pgcode; match exact
+    # unique constraint message only.
+    message = str(orig or "")
+    return (
+        "UNIQUE constraint failed: alert_action_operations.alert_id, alert_action_operations.operation_id"
+        in message
+        or any(name in message for name in _OPERATION_UNIQUE_CONSTRAINTS)
+    )
+
+
+def _claim_operation(
+    db: OrmSession,
+    *,
+    alert_id: UUID,
+    operation_id: str,
+    action_value: str,
+    target_user_id: UUID,
+    request_hash: str,
+    actor_id: Optional[str],
+    client_ip: Optional[str],
+    reason: str,
+    owner_id: str,
+    response: Response,
+):
+    """Phase 1: atomic claim/lease takeover in a short committed transaction.
+
+    Returns ``claim_token`` (int) when THIS worker owns the lease and may call
+    Core, or an ``AlertActionResponse`` when the operation was already applied
+    (replay).  Raises ``HTTPException`` for conflict, in_progress, refused or
+    failed states, or safe 500 for unexpected database errors.
+    """
+    now = utc_now()
+    lease_until = now + timedelta(seconds=OPERATION_LEASE_SECONDS)
+
+    existing = _get_operation(db, alert_id, operation_id)
+    if existing is None:
+        op_row = AlertActionOperation(
+            alert_id=alert_id,
+            operation_id=operation_id,
+            action=action_value,
+            target_user_id=target_user_id,
+            request_hash=request_hash,
+            state="in_progress",
+            claim_token=1,
+            owner_id=owner_id,
+            lease_expires_at=lease_until,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(op_row)
+        _create_timeline_event(
+            db=db,
+            alert_id=alert_id,
+            event_type=TimelineEventType.ACTION_ATTEMPTED,
+            actor_id=actor_id,
+            actor_type="user",
+            new_value=action_value,
+            comment=f"Requested {action_value}. Reason: {reason}",
+            ip_address=client_ip,
+            operation_id=operation_id,
+        )
+        try:
+            # Explicit flush catches the exact unique constraint HERE, before
+            # commit, and never autoflushes inside a later query.
+            db.flush()
+            db.commit()
+            return 1
+        except IntegrityError as exc:
+            db.rollback()
+            if not _is_operation_registration_conflict(exc):
+                logger.error(
+                    "unexpected IntegrityError while registering operation %s on alert %s: %s",
+                    operation_id, alert_id, type(exc.orig).__name__ if getattr(exc, "orig", None) else type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not register protective action due to a database error",
+                ) from exc
+            existing = _get_operation(db, alert_id, operation_id)
+            if existing is None:
+                # Legacy pre-existing action_attempted timeline row without an
+                # operations row: treat as in_progress rather than executing twice.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"operation_id {operation_id!r} is already in progress. "
+                        "Retry later with the same operation_id to observe its outcome."
+                    ),
+                    headers=_operation_headers(operation_id, "in_progress"),
+                )
+
+    # Check action/target conflict before attempting any lease takeover.
+    if existing.action != action_value or existing.request_hash != request_hash:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} was already used for "
+                f"{existing.action!r}; it cannot be reused for {action_value!r}"
+            ),
+            headers=_operation_headers(operation_id, "operation_conflict"),
+        )
+
+    if existing.state in _TERMINAL_OPERATION_STATES:
+        return _raise_for_operation_row(existing, action_value, request_hash, operation_id, response)
+
+    # Atomic Compare-And-Swap claim for `unknown` or expired `in_progress` lease.
+    # Increments the monotonic `claim_token` so any previous stale worker fails
+    # its fenced finalize UPDATE.
+    now = utc_now()
+    lease_until = now + timedelta(seconds=OPERATION_LEASE_SECONDS)
+    claimed = db.execute(
+        update(AlertActionOperation)
+        .where(
+            AlertActionOperation.alert_id == alert_id,
+            AlertActionOperation.operation_id == operation_id,
+            AlertActionOperation.action == action_value,
+            AlertActionOperation.request_hash == request_hash,
+            or_(
+                AlertActionOperation.state == "unknown",
+                and_(
+                    AlertActionOperation.state == "in_progress",
+                    AlertActionOperation.lease_expires_at <= now,
+                ),
+            ),
+        )
+        .values(
+            state="in_progress",
+            claim_token=AlertActionOperation.claim_token + 1,
+            owner_id=owner_id,
+            lease_expires_at=lease_until,
+            updated_at=now,
+        )
+        .returning(AlertActionOperation.claim_token),
+        execution_options={"synchronize_session": False},
+    ).scalar_one_or_none()
+    db.commit()
+
+    if claimed is not None:
+        return int(claimed)
+
+    # Lost the CAS race: re-read authoritative state and respond accurately.
+    refreshed = _get_operation(db, alert_id, operation_id)
+    if refreshed is None:
         raise HTTPException(
             status_code=409,
             detail=(
                 f"operation_id {operation_id!r} is already in progress. "
                 "Retry later with the same operation_id to observe its outcome."
             ),
-            headers={
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "in_progress",
-            },
+            headers=_operation_headers(operation_id, "in_progress"),
         )
+    return _raise_for_operation_row(refreshed, action_value, request_hash, operation_id, response)
 
 
-class _OperationAlreadyApplied(Exception):
-    """Internal signal: the operation already succeeded; return the replay."""
+def _finalize_operation(
+    db: OrmSession,
+    *,
+    alert_id: UUID,
+    operation_id: str,
+    action_value: str,
+    request_hash: str,
+    claim_token: int,
+    owner_id: str,
+    new_state: str,
+    timeline_event_type: str,
+    timeline_comment: str,
+    actor_id: Optional[str],
+    client_ip: Optional[str],
+    refusal_reason: Optional[str] = None,
+    refusal_detail: Optional[str] = None,
+    response_status: Optional[str] = None,
+    result_details: Optional[dict] = None,
+    error_detail: Optional[str] = None,
+    response: Response,
+) -> Optional[AlertActionResponse]:
+    """Phase 3: fenced conditional finalize; stale workers write nothing."""
+    now = utc_now()
+    result = db.execute(
+        update(AlertActionOperation)
+        .where(
+            AlertActionOperation.alert_id == alert_id,
+            AlertActionOperation.operation_id == operation_id,
+            AlertActionOperation.claim_token == claim_token,
+            AlertActionOperation.owner_id == owner_id,
+            AlertActionOperation.state == "in_progress",
+        )
+        .values(
+            state=new_state,
+            owner_id=None,
+            lease_expires_at=None,
+            refusal_reason=refusal_reason,
+            refusal_detail=refusal_detail,
+            response_status=response_status,
+            result_details=result_details,
+            error_detail=error_detail,
+            completed_at=now if new_state in _TERMINAL_OPERATION_STATES else None,
+            updated_at=now,
+        ),
+        execution_options={"synchronize_session": False},
+    )
+    if result.rowcount == 1:
+        _create_timeline_event(
+            db=db,
+            alert_id=alert_id,
+            event_type=timeline_event_type,
+            actor_id=actor_id,
+            actor_type="user",
+            new_value=action_value,
+            comment=timeline_comment,
+            ip_address=client_ip,
+            operation_id=operation_id,
+        )
+        db.commit()
+        return None
 
-    def __init__(self, operation_id: str) -> None:
-        self.operation_id = operation_id
-
-
-def _is_operation_registration_conflict(exc: BaseException) -> bool:
-    """True ONLY for the registration's own unique violation.
-
-    SQLSTATE 23505 AND the constraint ``uq_alert_timeline_operation``.  Any
-    other integrity error (a foreign key, a CHECK, another unique index) is a
-    real failure and is re-raised, never reported as a duplicate operation.
-    """
-    orig = getattr(exc, "orig", None)
-    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-    if sqlstate != "23505":
-        return False
-    diag = getattr(orig, "diag", None)
-    constraint = getattr(diag, "constraint_name", None) if diag is not None else None
-    if constraint:
-        return constraint == "uq_alert_timeline_operation"
-    # SQLite (the application test matrix) has no constraint name in the
-    # error: its message names the index instead.
-    return "uq_alert_timeline_operation" in str(orig)
+    # Stale / zombie worker: lease was reclaimed by another worker (or already
+    # finalized).  NEVER emit a timeline event and NEVER overwrite final state.
+    db.rollback()
+    authoritative = _get_operation(db, alert_id, operation_id)
+    if authoritative is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"operation_id {operation_id!r} ownership expired before finalize."
+            ),
+            headers=_operation_headers(operation_id, "in_progress"),
+        )
+    return _raise_for_operation_row(
+        authoritative, action_value, request_hash, operation_id, response
+    )
 
 
 @router.post("/alerts/{alert_id}/actions")
 async def request_security_action(
     alert_id: UUID,
     request: AlertActionRequest,
+    response: Response,
     ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertActionResponse:
@@ -998,20 +1269,13 @@ async def request_security_action(
     Core through ``POST /api/v1/internal/actions``; Core owns the
     enforcement rules, the audit trail and the idempotency bookkeeping.
 
-    **Operation identity (M16).**  The idempotency key is derived from an
-    explicit ``operation_id`` (client supplied, or minted here for a fresh
-    request), NOT from ``alert:{id}:{action}``.  So a retry of the same
-    logical operation reuses the key, while a genuinely new operation after a
-    completed one gets a new key and is not suppressed.  Reusing an
-    ``operation_id`` with different action parameters is rejected (409).
-
-    **Typed outcomes.**  ``applied`` (Core confirmed), ``refused`` (Core
-    business refusal, e.g. the D11 last-admin guard: 409), ``failed`` (a
-    definitive failure: 502) and ``unknown`` (the outcome could not be
-    established - a transport error or timeout: 504).  A timeout never proves
-    that Core did not apply the action.
-
-    **No Detection row lock is held across the Core HTTP call.**
+    **Atomic claim & fencing (M16-R3, R3-01).**  Phase 1 atomically claims
+    ``(alert_id, operation_id)`` in ``alert_action_operations`` with a TTL
+    lease and monotonic ``claim_token`` and commits BEFORE calling Core.
+    Phase 2 calls Core with NO Detection row lock held.  Phase 3 finalizes
+    conditionally ``WHERE claim_token = :token AND owner_id = :owner AND
+    state = 'in_progress'`` so a stale/zombie worker can never regress a
+    terminal state or emit a duplicate ``action_applied`` timeline event.
     """
     # --- read the alert (NO lock across the Core call) --------------------
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
@@ -1041,74 +1305,28 @@ async def request_security_action(
     actor_id = get_authenticated_user_id(ctx)
     client_ip = get_client_ip(ctx.request) if ctx.request else None
     operation_id = request.operation_id or f"op-{uuid4()}"
+    request_hash = _operation_request_hash(action.value, login_attempt.user_id)
+    owner_id = f"w-{uuid4()}"
 
-    # --- operation identity: ONE registration per (alert, operation_id) ---
-    # The action_attempted event registers the operation.  A later delivery
-    # of the same operation never registers again: it is classified from the
-    # evidence already recorded.
-    previous = _operation_evidence(db, alert_id, operation_id)
-    if previous is not None:
-        try:
-            _classify_previous_operation(previous, action, operation_id)
-        except _OperationAlreadyApplied as replay:
-            return AlertActionResponse(
-                status="already_applied",
-                action=action.value,
-                details={"operation_id": replay.operation_id, "deduplicated": True},
-                enforcement="applied",
-                operation_id=replay.operation_id,
-                operation_state="already_applied",
-            )
-    else:
-        _create_timeline_event(
-            db=db,
-            alert_id=alert_id,
-            event_type=TimelineEventType.ACTION_ATTEMPTED,
-            actor_id=actor_id,
-            actor_type="user",
-            new_value=action.value,
-            comment=f"Requested {action.value}. Reason: {request.reason}",
-            ip_address=client_ip,
-            operation_id=operation_id,
-        )
-        try:
-            # The flush is explicit so the registration's unique violation
-            # is caught HERE (a later query would autoflush it instead).
-            db.flush()
-            db.commit()
-        except IntegrityError as exc:
-            # ONLY SQLSTATE 23505 on uq_alert_timeline_operation is a
-            # duplicate registration.  Anything else is a real failure.
-            db.rollback()
-            if not _is_operation_registration_conflict(exc):
-                raise
-            previous = _operation_evidence(db, alert_id, operation_id)
-            if previous is None:  # pragma: no cover - the winner rolled back
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"operation_id {operation_id!r} is already in progress. "
-                        "Retry later with the same operation_id to observe its outcome."
-                    ),
-                    headers={
-                        "X-Sentinel-Operation-Id": operation_id,
-                        "X-Sentinel-Operation-State": "in_progress",
-                    },
-                )
-            try:
-                _classify_previous_operation(
-                    previous, action, operation_id, concurrent_delivery=True
-                )
-            except _OperationAlreadyApplied as replay:
-                return AlertActionResponse(
-                    status="already_applied",
-                    action=action.value,
-                    details={"operation_id": replay.operation_id, "deduplicated": True},
-                    enforcement="applied",
-                    operation_id=replay.operation_id,
-                    operation_state="already_applied",
-                )
+    # --- Phase 1: atomic claim / lease takeover (committed before Core) ----
+    claim = _claim_operation(
+        db,
+        alert_id=alert_id,
+        operation_id=operation_id,
+        action_value=action.value,
+        target_user_id=login_attempt.user_id,
+        request_hash=request_hash,
+        actor_id=actor_id,
+        client_ip=client_ip,
+        reason=request.reason,
+        owner_id=owner_id,
+        response=response,
+    )
+    if isinstance(claim, AlertActionResponse):
+        return claim
+    claim_token = claim
 
+    # --- Phase 2: call Core HTTP (no Detection DB lock held) ---------------
     outcome = await internal_client.enforce_action_in_core_detailed(
         action.value,
         login_attempt.user_id,
@@ -1118,85 +1336,110 @@ async def request_security_action(
         detected_at=login_attempt.timestamp,
     )
 
+    # --- Phase 3: fenced conditional finalize ------------------------------
     if outcome.enforced:
         core_response = outcome.response or {}
+        core_status = core_response.get("status", "applied")
         details = dict(core_response.get("details") or {})
         details["reason"] = request.reason
         details["alert_id"] = str(alert_id)
         details["operation_id"] = operation_id
-        _create_timeline_event(
-            db=db,
+        op_state = "already_applied" if core_status == "already_applied" else "applied"
+        if op_state == "already_applied":
+            details.setdefault("deduplicated", True)
+            details.setdefault("already_applied", True)
+        fenced_replay = _finalize_operation(
+            db,
             alert_id=alert_id,
-            event_type=TimelineEventType.ACTION_APPLIED,
-            actor_id=actor_id,
-            actor_type="user",
-            new_value=action.value,
-            comment=f"Protective action applied: {action.value}. Reason: {request.reason}",
-            ip_address=client_ip,
             operation_id=operation_id,
+            action_value=action.value,
+            request_hash=request_hash,
+            claim_token=claim_token,
+            owner_id=owner_id,
+            new_state="applied",
+            timeline_event_type=TimelineEventType.ACTION_APPLIED,
+            timeline_comment=(
+                f"Protective action applied: {action.value}. Reason: {request.reason}"
+            ),
+            actor_id=actor_id,
+            client_ip=client_ip,
+            response_status=core_status,
+            result_details=details,
+            response=response,
         )
-        db.commit()
+        if fenced_replay is not None:
+            return fenced_replay
+        for key, value in _operation_headers(operation_id, op_state).items():
+            response.headers[key] = value
         return AlertActionResponse(
-            status=core_response.get("status", "applied"),
+            status=core_status,
             action=action.value,
             details=details,
             enforcement="applied",
             operation_id=operation_id,
-            operation_state="applied",
+            operation_state=op_state,
         )
 
     if outcome.refused:
-        # D11: a definitive Core refusal - never applied, never substituted.
-        _create_timeline_event(
-            db=db,
+        refusal_detail = outcome.refusal_detail or (
+            f"Core refused the {action.value} action ({outcome.refusal_reason}). "
+            "The protective action was NOT applied."
+        )
+        fenced_replay = _finalize_operation(
+            db,
             alert_id=alert_id,
-            event_type=TimelineEventType.ACTION_REFUSED,
-            actor_id=actor_id,
-            actor_type="user",
-            new_value=action.value,
-            comment=(
+            operation_id=operation_id,
+            action_value=action.value,
+            request_hash=request_hash,
+            claim_token=claim_token,
+            owner_id=owner_id,
+            new_state="refused",
+            timeline_event_type=TimelineEventType.ACTION_REFUSED,
+            timeline_comment=(
                 f"Protective action {action.value} was REFUSED by Core "
                 f"({outcome.refusal_reason}). The action was NOT applied. "
                 f"Reason: {request.reason}"
             ),
-            ip_address=client_ip,
-            operation_id=operation_id,
+            actor_id=actor_id,
+            client_ip=client_ip,
+            refusal_reason=outcome.refusal_reason,
+            refusal_detail=refusal_detail,
+            response=response,
         )
-        db.commit()
+        if fenced_replay is not None:
+            return fenced_replay
         raise HTTPException(
             status_code=outcome.status_code or 409,
-            detail=outcome.refusal_detail or (
-                f"Core refused the {action.value} action ({outcome.refusal_reason}). "
-                "The protective action was NOT applied."
+            detail=refusal_detail,
+            headers=_operation_headers(
+                operation_id, "refused", refusal_reason=outcome.refusal_reason
             ),
-            headers={
-                REFUSAL_REASON_HEADER: outcome.refusal_reason,
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "refused",
-            },
         )
 
     if outcome.unknown:
-        # The call may have reached Core and been applied.  Record it as
-        # UNKNOWN - not applied, not definitively not applied - and keep the
-        # operation identity so a retry stays the SAME logical operation.
-        _create_timeline_event(
-            db=db,
+        fenced_replay = _finalize_operation(
+            db,
             alert_id=alert_id,
-            event_type=TimelineEventType.ACTION_UNKNOWN,
-            actor_id=actor_id,
-            actor_type="user",
-            new_value=action.value,
-            comment=(
+            operation_id=operation_id,
+            action_value=action.value,
+            request_hash=request_hash,
+            claim_token=claim_token,
+            owner_id=owner_id,
+            new_state="unknown",
+            timeline_event_type=TimelineEventType.ACTION_UNKNOWN,
+            timeline_comment=(
                 f"Protective action {action.value} has an UNKNOWN outcome "
                 f"({outcome.error}). It may or may not have been applied by Core. "
                 f"Retry with operation_id={operation_id!r} to converge. "
                 f"Reason: {request.reason}"
             ),
-            ip_address=client_ip,
-            operation_id=operation_id,
+            actor_id=actor_id,
+            client_ip=client_ip,
+            error_detail=outcome.error,
+            response=response,
         )
-        db.commit()
+        if fenced_replay is not None:
+            return fenced_replay
         raise HTTPException(
             status_code=504,
             detail=(
@@ -1204,45 +1447,38 @@ async def request_security_action(
                 f"answer in time. It may have been applied. Retry with the same "
                 f"operation_id ({operation_id!r})."
             ),
-            headers={
-                "X-Sentinel-Operation-Id": operation_id,
-                "X-Sentinel-Operation-State": "unknown",
-            },
+            headers=_operation_headers(operation_id, "unknown"),
         )
 
     # Definitive failure: Core answered with an error, or the secret is missing.
-    # A transport failure that never reached Core is also definitive - the
-    # request was not delivered - so it is FAILED, not UNKNOWN.  Only a call
-    # that may have been received and committed is UNKNOWN.
-    failed = not outcome.unknown
-    _create_timeline_event(
-        db=db,
+    fenced_replay = _finalize_operation(
+        db,
         alert_id=alert_id,
-        event_type=(
-            TimelineEventType.ACTION_FAILED
-            if failed else TimelineEventType.ACTION_UNKNOWN
-        ),
-        actor_id=actor_id,
-        actor_type="user",
-        new_value=action.value,
-        comment=(
+        operation_id=operation_id,
+        action_value=action.value,
+        request_hash=request_hash,
+        claim_token=claim_token,
+        owner_id=owner_id,
+        new_state="failed",
+        timeline_event_type=TimelineEventType.ACTION_FAILED,
+        timeline_comment=(
             f"Protective action {action.value} was NOT enforced by Core "
             f"({outcome.error or 'unknown error'}). Reason: {request.reason}"
         ),
-        ip_address=client_ip,
-        operation_id=operation_id,
+        actor_id=actor_id,
+        client_ip=client_ip,
+        error_detail=outcome.error,
+        response=response,
     )
-    db.commit()
+    if fenced_replay is not None:
+        return fenced_replay
     raise HTTPException(
         status_code=502,
         detail=(
             f"Core did not apply the {action.value} action. "
             "The protective action was NOT enforced."
         ),
-        headers={
-            "X-Sentinel-Operation-Id": operation_id,
-            "X-Sentinel-Operation-State": "failed",
-        },
+        headers=_operation_headers(operation_id, "failed"),
     )
 
 

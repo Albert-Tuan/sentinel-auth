@@ -541,6 +541,63 @@ CREATE INDEX idx_alerts_current_investigation ON alerts(current_investigation_id
 CREATE INDEX idx_alerts_closed_by_manager ON alerts(closed_by_manager_id);
 
 -- =============================================================================
+-- ALERT ACTION OPERATIONS (M16-R3 - durable lease & fencing-token claim)
+-- =============================================================================
+-- Owns the execution lease and final outcome of each logical protective-action
+-- operation keyed by (alert_id, operation_id).  Separating mutable claim state
+-- from the append-only alert_timeline keeps the audit trail immutable while
+-- preventing concurrent duplicate retries and stale-worker regressions:
+--
+--   * claim_token is monotonic (BIGINT) and increments on every claim takeover;
+--   * finalize updates conditionally WHERE claim_token = :token AND owner_id =
+--     :owner AND state = 'in_progress', so a stale worker never overwrites a
+--     terminal state or emits a duplicate action_applied timeline event;
+--   * no Detection row lock is held across the Core HTTP call.
+
+CREATE TABLE IF NOT EXISTS alert_action_operations (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    alert_id          UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    operation_id      TEXT NOT NULL,
+    action            TEXT NOT NULL,
+    target_user_id    UUID NOT NULL,
+    request_hash      TEXT NOT NULL,
+    state             TEXT NOT NULL,
+    claim_token       BIGINT NOT NULL DEFAULT 1,
+    owner_id          TEXT,
+    lease_expires_at  TIMESTAMPTZ,
+    refusal_reason    TEXT,
+    refusal_detail    TEXT,
+    response_status   TEXT,
+    result_details    JSONB,
+    error_detail      TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at      TIMESTAMPTZ,
+    CONSTRAINT uq_alert_action_operations_key UNIQUE (alert_id, operation_id),
+    CONSTRAINT chk_alert_action_operations_action CHECK (
+        action IN ('REQUIRE_MFA', 'REVOKE_SESSIONS', 'LOCK_USER', 'FORCE_LOGOUT')
+    ),
+    CONSTRAINT chk_alert_action_operations_state CHECK (
+        state IN ('in_progress', 'applied', 'refused', 'failed', 'unknown')
+    ),
+    CONSTRAINT chk_alert_action_operations_claim_token CHECK (claim_token >= 1),
+    CONSTRAINT chk_alert_action_operations_lease CHECK (
+        (state = 'in_progress' AND lease_expires_at IS NOT NULL AND owner_id IS NOT NULL)
+        OR state <> 'in_progress'
+    )
+);
+
+CREATE TRIGGER trg_alert_action_operations_updated_at
+    BEFORE UPDATE ON alert_action_operations
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE INDEX idx_alert_action_operations_alert
+    ON alert_action_operations(alert_id, created_at);
+CREATE INDEX idx_alert_action_operations_state_lease
+    ON alert_action_operations(state, lease_expires_at)
+    WHERE state = 'in_progress';
+
+-- =============================================================================
 
 
 -- SEED DATA: Default Policy v1.0

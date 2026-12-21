@@ -26,10 +26,10 @@
  */
 
 import { expect, test } from './support/fixtures'
-import { loginAndWait, passwordOfUsername } from './support/login'
+import { loginAndWait, passwordOf, passwordOfUsername } from './support/login'
 import { navigateTo, openAlertDetail } from './support/navigation'
 import { createAlert, createOrphanAlert, setMfaGate } from './support/fixtureBridge'
-import { probeLogin } from './support/api'
+import { apiLogin, apiRequest, probeLogin } from './support/api'
 
 /** The key of the alert with a real subject. */
 const ALERT_KEY = 'e2e-04-action'
@@ -42,16 +42,24 @@ test.describe('E2E-04 — Protective actions', () => {
     page,
     manifest,
   }) => {
-    // The alert this scenario owns, with a REAL subject.
     const alert = await createAlert(ALERT_KEY, 'high', 'open')
+    await setMfaGate(alert.subject_username, false)
 
-    // The one-time MFA gate is re-armed before the action, so the
-    // scenario can prove it again on a second run.
-    await setMfaGate(alert.subject_username, true)
+    // Capture timeline event IDs BEFORE this action so we prove a NEW event.
+    const analystSession = await apiLogin(
+      manifest.core.users.analyst.username,
+      passwordOf('analyst'),
+    )
+    const beforeTimelineRes = await apiRequest(`/alerts/${alert.alert_id}/timeline`, {
+      token: analystSession.accessToken,
+    })
+    expect(beforeTimelineRes.status, beforeTimelineRes.raw).toBe(200)
+    const beforeIds = new Set(
+      ((beforeTimelineRes.body ?? []) as Array<{ id: string }>).map((e) => e.id),
+    )
 
     await loginAndWait(page, manifest, 'analyst')
 
-    // --- the action ------------------------------------------------------
     await openAlertDetail(page, alert.alert_id, `(e2e-04-action)`)
     await expect(page.getByRole('heading', { name: 'Chi tiết cảnh báo' })).toBeVisible()
     await expect(
@@ -66,28 +74,34 @@ test.describe('E2E-04 — Protective actions', () => {
 
     await dialog.locator('#alert-action').selectOption('REQUIRE_MFA')
     await dialog.getByLabel('Lý do', { exact: true }).fill('M13.2 E2E-04 — force the MFA.')
+
+    const responsePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' &&
+        res.url().includes(`/api/v1/alerts/${alert.alert_id}/actions`),
+    )
     await dialog.getByRole('button', { name: 'Chạy hành động' }).click()
+    const actionResp = await responsePromise
+    expect(actionResp.status()).toBe(200)
+    expect(actionResp.headers()['x-sentinel-operation-state']).toBe('applied')
 
-    // The action was accepted: the panel reports the typed enforcement
-    // outcome, and the alert's timeline records the applied event.
-    //
-    // `.first()` for the same reason as below: every run appends one more
-    // event to the same alert.
-    await expect(
-      page.getByText('HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG').first(),
-    ).toBeVisible({ timeout: 20_000 })
-    await expect(
-      page.getByText(/REQUIRE_MFA · kết quả thực thi:/).first(),
-    ).toBeVisible({ timeout: 20_000 })
-    await expect(
-      page.getByText(/Protective action applied: REQUIRE_MFA/).first(),
-    ).toBeVisible({ timeout: 20_000 })
+    const statusBanner = page
+      .getByRole('status')
+      .filter({ hasText: 'HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG' })
+    await expect(statusBanner).toBeVisible({ timeout: 15_000 })
+    await expect(statusBanner).toContainText(/REQUIRE_MFA · kết quả thực thi:/)
 
-    // --- the Core state, proven BEHAVIOURALLY ----------------------------
-    //
-    // The next login of the SUBJECT must be held for an MFA challenge.
-    // The probe goes straight to the backend — the question is about the
-    // SERVER's answer, not about what the browser renders.
+    // Prove a NEW action_applied event was written on this first attempt.
+    const afterTimelineRes = await apiRequest(`/alerts/${alert.alert_id}/timeline`, {
+      token: analystSession.accessToken,
+    })
+    expect(afterTimelineRes.status, afterTimelineRes.raw).toBe(200)
+    const newEvents = (
+      (afterTimelineRes.body ?? []) as Array<{ id: string; event_type: string }>
+    ).filter((e) => !beforeIds.has(e.id))
+    expect(newEvents.some((e) => e.event_type === 'action_applied')).toBe(true)
+
+    // Prove Core state really changed behaviourally (flag was cleared before).
     const login = await probeLogin(
       alert.subject_username,
       passwordOfUsername(manifest, alert.subject_username),
@@ -97,8 +111,18 @@ test.describe('E2E-04 — Protective actions', () => {
   })
 
   test('reports a 502 as "the action was NOT applied"', async ({ page, manifest }) => {
-    // The alert whose subject the core context does NOT know.
     const orphan = await createOrphanAlert(ORPHAN_KEY)
+    const analystSession = await apiLogin(
+      manifest.core.users.analyst.username,
+      passwordOf('analyst'),
+    )
+    const beforeTimelineRes = await apiRequest(`/alerts/${orphan.alert_id}/timeline`, {
+      token: analystSession.accessToken,
+    })
+    expect(beforeTimelineRes.status, beforeTimelineRes.raw).toBe(200)
+    const beforeIds = new Set(
+      ((beforeTimelineRes.body ?? []) as Array<{ id: string }>).map((e) => e.id),
+    )
 
     await loginAndWait(page, manifest, 'analyst')
 
@@ -112,30 +136,29 @@ test.describe('E2E-04 — Protective actions', () => {
 
     await dialog.locator('#alert-action').selectOption('REQUIRE_MFA')
     await dialog.getByLabel('Lý do').fill('M13.2 E2E-04 — orphan subject, Core cannot enforce.')
+
+    const responsePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' &&
+        res.url().includes(`/api/v1/alerts/${orphan.alert_id}/actions`),
+    )
     await dialog.getByRole('button', { name: 'Chạy hành động' }).click()
+    const actionResp = await responsePromise
+    expect(actionResp.status()).toBe(502)
+    expect(actionResp.headers()['x-sentinel-operation-state']).toBe('failed')
 
-    // -------------------------------------------------------------------------
-    // The failure notice.
-    //
-    // The UI must say — in those words — that the action was NOT applied.
-    // A screen that reported "done" would be worse than no screen at all.
-    // -------------------------------------------------------------------------
     const notice = page.getByRole('alert').filter({ hasText: 'HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG' })
-    await expect(notice).toBeVisible({ timeout: 20_000 })
-
-    // The notice also says what to do about it.
+    await expect(notice).toBeVisible({ timeout: 15_000 })
     await expect(notice).toContainText('chưa được áp dụng')
 
-    // The failure was recorded in the timeline, so the SOC can see that
-    // the action was requested and did not take effect.
-    //
-    // `.first()` matters: every run of the scenario appends ONE more
-    // failed-action event to the SAME alert, so the timeline legitimately
-    // holds several copies of the note.  The assertion is about the
-    // presence of the record, not about how many times the suite ran.
-    await expect(
-      page.getByText(/Protective action REQUIRE_MFA was NOT enforced by Core/).first(),
-    ).toBeVisible({ timeout: 20_000 })
+    const afterTimelineRes = await apiRequest(`/alerts/${orphan.alert_id}/timeline`, {
+      token: analystSession.accessToken,
+    })
+    expect(afterTimelineRes.status, afterTimelineRes.raw).toBe(200)
+    const newEvents = (
+      (afterTimelineRes.body ?? []) as Array<{ id: string; event_type: string }>
+    ).filter((e) => !beforeIds.has(e.id))
+    expect(newEvents.some((e) => e.event_type === 'action_failed')).toBe(true)
 
     // The client keeps working after the failure.
     await navigateTo(page, '/alerts')

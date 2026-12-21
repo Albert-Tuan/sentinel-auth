@@ -177,7 +177,7 @@ do
         >/dev/null 2>&1 || true
 done
 legacy_tables="$(count_base_tables "${LEGACY_DB}")"
-log "  ${LEGACY_DB}: ${legacy_tables} base tables (expected 28)"
+log "  ${LEGACY_DB}: ${legacy_tables} base tables (expected 29)"
 
 # --- Verify the topology ----------------------------------------------------
 # The table counts are the same ones the canonical init script asserts, so CI
@@ -189,11 +189,11 @@ ml_tables="$(count_base_tables "${ML_DB}")"
 ml_views="$(count_views "${ML_DB}")"
 
 log "sentinel_core_test:      ${core_tables} base tables (expected 13)"
-log "sentinel_detection_test: ${detection_tables} base tables (expected 12)"
+log "sentinel_detection_test: ${detection_tables} base tables (expected 13)"
 log "sentinel_ml_test:        ${ml_tables} base tables (expected 3), ${ml_views} view(s) (expected 1)"
 
 [ "${core_tables}" -eq 13 ]      || fail "${CORE_DB} has ${core_tables} base tables, expected 13"
-[ "${detection_tables}" -eq 12 ] || fail "${DETECTION_DB} has ${detection_tables} base tables, expected 12"
+[ "${detection_tables}" -eq 13 ] || fail "${DETECTION_DB} has ${detection_tables} base tables, expected 13"
 [ "${ml_tables}" -eq 3 ]         || fail "${ML_DB} has ${ml_tables} base tables, expected 3"
 [ "${ml_views}" -ge 1 ]          || fail "${ML_DB} has no view, expected at least the local_ml_stats view"
 

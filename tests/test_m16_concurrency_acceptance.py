@@ -29,7 +29,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from app import alert_governance
+from app import alert_governance, alerts
 from app.authz import AuthContext
 from app.models import (
     Alert,
@@ -211,6 +211,94 @@ def test_two_competing_assignments_exactly_one_commit_wins_per_lock_order(maker)
     with maker() as db:
         after = db.query(Alert).filter(Alert.id == ids["alert_id"]).first().updated_at
         assert after >= before
+
+
+def test_two_soc_assign_expecting_null_exactly_one_wins(maker):
+    """R3-02: two SOCs both send expected_assigned_to_id=None on an unassigned
+    alert.  Exactly one succeeds (200) and the other gets 409; exactly one
+    assignment event lands on the timeline."""
+    ids = _seed(maker)
+    with maker() as db:
+        db.query(Alert).filter(Alert.id == ids["alert_id"]).update(
+            {Alert.assigned_to_id: None}
+        )
+        db.commit()
+
+    def _claim(actor_id, target_profile_id):
+        with maker() as db:
+            alert_governance.assign(
+                db,
+                _ctx(actor_id, "SOC_ANALYST"),
+                ids["alert_id"],
+                str(target_profile_id),
+                "claim unassigned",
+                expected_assigned_to_id=None,
+            )
+            return str(target_profile_id)
+
+    results = _run_pair(
+        lambda: _claim(ids["soc_id"], ids["profile_id"]),
+        lambda: _claim(ids["soc2_id"], ids["profile2_id"]),
+    )
+    outcomes = sorted(r[0] for r in results.values())
+    assert outcomes == ["err", "ok"], results
+    winner_target = [r[1] for r in results.values() if r[0] == "ok"][0]
+    loser_exc = [r[1] for r in results.values() if r[0] == "err"][0]
+    assert getattr(loser_exc, "status_code", None) == 409, repr(loser_exc)
+
+    with maker() as db:
+        alert = db.query(Alert).filter(Alert.id == ids["alert_id"]).first()
+        assert str(alert.assigned_to_id) == winner_target
+        events = [
+            e for e in alert.timeline if e.event_type in ("assigned", "status_changed")
+        ]
+        assert len(events) == 1
+        assert str(events[0].new_value) == winner_target
+
+
+def test_two_soc_assign_expecting_old_uuid_exactly_one_wins(maker):
+    """R3-02: two SOCs both send expected_assigned_to_id=<old_uuid>.  Exactly
+    one succeeds and the other gets 409; exactly one timeline change occurs."""
+    ids = _seed(maker)
+    old_uuid = str(ids["profile_id"])
+    new_target_1 = str(ids["profile2_id"])
+    third_user = uuid.uuid4()
+    with maker() as db:
+        profile3 = SocAnalyst(user_id=third_user, display_name="soc3", is_active=True)
+        db.add(profile3)
+        db.commit()
+        new_target_2 = str(profile3.id)
+
+    def _reassign(actor_id, target_profile_id):
+        with maker() as db:
+            alert_governance.assign(
+                db,
+                _ctx(actor_id, "SOC_ANALYST"),
+                ids["alert_id"],
+                target_profile_id,
+                "reassign",
+                expected_assigned_to_id=old_uuid,
+            )
+            return target_profile_id
+
+    results = _run_pair(
+        lambda: _reassign(ids["soc_id"], new_target_1),
+        lambda: _reassign(ids["soc2_id"], new_target_2),
+    )
+    outcomes = sorted(r[0] for r in results.values())
+    assert outcomes == ["err", "ok"], results
+    winner_target = [r[1] for r in results.values() if r[0] == "ok"][0]
+    loser_exc = [r[1] for r in results.values() if r[0] == "err"][0]
+    assert getattr(loser_exc, "status_code", None) == 409, repr(loser_exc)
+
+    with maker() as db:
+        alert = db.query(Alert).filter(Alert.id == ids["alert_id"]).first()
+        assert str(alert.assigned_to_id) == winner_target
+        events = [
+            e for e in alert.timeline if e.event_type in ("assigned", "status_changed")
+        ]
+        assert len(events) == 1
+        assert str(events[0].new_value) == winner_target
 
 
 # =============================================================================
@@ -799,12 +887,128 @@ def _timeline(route_env, alert_id):
         ]
 
 
+def _op_row(route_env, alert_id, operation_id):
+    from app.models import AlertActionOperation
+
+    with route_env.maker() as db:
+        return (
+            db.query(AlertActionOperation)
+            .filter(
+                AlertActionOperation.alert_id == alert_id,
+                AlertActionOperation.operation_id == operation_id,
+            )
+            .first()
+        )
+
+
+def _core_audit_count(route_env, user_id, action, operation_id):
+    from app.models import AuditLog
+
+    with route_env.maker() as db:
+        return (
+            db.query(AuditLog)
+            .filter(
+                AuditLog.action == f"protective_action:{action}",
+                AuditLog.resource == "user",
+                AuditLog.resource_id == user_id,
+                AuditLog.change_reason.like(f"%{operation_id}%"),
+            )
+            .count()
+        )
+
+
+def test_route_two_concurrent_first_requests_execute_once(
+    route_env, maker, monkeypatch, core_receiver
+):
+    """R3-01 Group 1a: two simultaneous first deliveries for the same
+    (alert_id, operation_id).  Worker B gets 409 in_progress while A is paused
+    before Core answers; releasing A produces 200 applied, exactly 1 Core call,
+    1 registration, 1 Core audit, 1 action_applied, and a replay with no Core call."""
+    from app import internal_client
+    from app.models import User
+
+    ids = _route_alert(route_env, maker)
+    real = internal_client.enforce_action_in_core_detailed
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    async def _gated_core(*a, **k):
+        with lock:
+            calls["n"] += 1
+            call_num = calls["n"]
+        if call_num == 1:
+            entered.set()
+            assert release.wait(timeout=15), "worker A was never released"
+        return await real(*a, **k)
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _gated_core)
+    op = f"op-{uuid.uuid4()}"
+    body = {"action": "REQUIRE_MFA", "reason": "containment", "operation_id": op}
+
+    holder = {}
+
+    def _run_a():
+        try:
+            holder["a"] = _post_action(route_env, ids["alert_id"], body)
+        except Exception as exc:  # pragma: no cover
+            holder["a_exc"] = exc
+
+    def _run_b():
+        try:
+            holder["b"] = _post_action(route_env, ids["alert_id"], body)
+        except Exception as exc:  # pragma: no cover
+            holder["b_exc"] = exc
+
+    ta = threading.Thread(target=_run_a)
+    ta.start()
+    assert entered.wait(timeout=15), "worker A never reached Core"
+
+    tb = threading.Thread(target=_run_b)
+    tb.start()
+    tb.join(timeout=15)
+    assert "b_exc" not in holder, holder.get("b_exc")
+    assert "b" in holder, "worker B timed out"
+    assert holder["b"].status_code == 409, holder["b"].text
+    assert holder["b"].headers.get("X-Sentinel-Operation-State") == "in_progress"
+    assert holder["b"].headers.get("X-Sentinel-Operation-Id") == op
+
+    release.set()
+    ta.join(timeout=15)
+    assert "a_exc" not in holder, holder.get("a_exc")
+    assert "a" in holder, "worker A timed out"
+    assert holder["a"].status_code == 200, holder["a"].text
+    assert holder["a"].json()["operation_state"] == "applied"
+    assert holder["a"].headers.get("X-Sentinel-Operation-State") == "applied"
+    assert calls["n"] == 1
+
+    # Replay after completion must not call Core again.
+    replay = _post_action(route_env, ids["alert_id"], body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["status"] == "already_applied"
+    assert replay.json()["operation_state"] == "already_applied"
+    assert replay.json()["details"]["deduplicated"] is True
+    assert replay.headers.get("X-Sentinel-Operation-State") == "already_applied"
+    assert calls["n"] == 1
+
+    events = _timeline(route_env, ids["alert_id"])
+    assert sum(e[0] == "action_attempted" for e in events) == 1
+    assert sum(e[0] == "action_applied" for e in events) == 1
+    assert _core_audit_count(route_env, ids["subject_id"], "REQUIRE_MFA", op) == 1
+    op_row = _op_row(route_env, ids["alert_id"], op)
+    assert op_row is not None and op_row.state == "applied" and op_row.claim_token == 1
+    with route_env.maker() as db:
+        assert db.query(User).filter(User.id == ids["subject_id"]).first().detection_mfa_once is True
+
+
 def test_route_lost_answer_core_not_applied_then_retry_converges(
     route_env, maker, monkeypatch, core_receiver
 ):
-    """Case A: Core never received the request.  Same id, one registration,
-    one real effect, a final ``applied`` and a replay ``already_applied``."""
+    """R3-01 Group 2a: lost response BEFORE Core commits.  Same id, one
+    registration, one real effect, one Core audit, final applied and replay."""
     from app import internal_client
+    from app.models import User
 
     ids = _route_alert(route_env, maker)
     real = internal_client.enforce_action_in_core_detailed
@@ -825,35 +1029,51 @@ def test_route_lost_answer_core_not_applied_then_retry_converges(
     first = _post_action(route_env, ids["alert_id"], body)
     assert first.status_code == 504, first.text
     assert first.headers.get("X-Sentinel-Operation-Id") == op
+    assert first.headers.get("X-Sentinel-Operation-State") == "unknown"
 
     retry = _post_action(route_env, ids["alert_id"], body)
     assert retry.status_code == 200, retry.text
     assert retry.json()["enforcement"] == "applied"
+    assert retry.json()["operation_state"] == "applied"
     assert calls["n"] == 2
 
     replay = _post_action(route_env, ids["alert_id"], body)
     assert replay.status_code == 200, replay.text
     assert replay.json()["status"] == "already_applied"
+    assert replay.json()["operation_state"] == "already_applied"
+    assert replay.json()["details"]["deduplicated"] is True
+    assert calls["n"] == 2
 
     events = _timeline(route_env, ids["alert_id"])
-    # ONE registration for the operation, ONE applied, and no second effect.
     assert sum(e[0] == "action_attempted" for e in events) == 1
     assert sum(e[0] == "action_applied" for e in events) == 1
+    assert _core_audit_count(route_env, ids["subject_id"], "REQUIRE_MFA", op) == 1
     with route_env.maker() as db:
-        from app.models import User
         user = db.query(User).filter(User.id == ids["subject_id"]).first()
         assert user.detection_mfa_once is True
 
 
-def test_route_lost_answer_core_committed_then_retry_reports_applied(
+def test_route_lost_answer_core_committed_then_retry_reports_already_applied(
     route_env, maker, monkeypatch, core_receiver
 ):
-    """Case B: Core committed but the answer was lost.  The retry reuses the
-    SAME Core idempotency key, so Core reports ``already_applied`` and the
-    Detection timeline ends with exactly one applied event."""
+    """R3-01 Group 2b: Core committed AND revoked the live test session, then
+    the answer was lost (504).  The retry uses the SAME Core idempotency key,
+    receives already_applied + deduplicated, and leaves 1 effect & 1 audit."""
+    from datetime import timedelta
     from app import internal_client
+    from app.models import Session as UserSession
 
     ids = _route_alert(route_env, maker)
+    session_id = uuid.uuid4()
+    with route_env.maker() as db:
+        db.add(UserSession(
+            id=session_id,
+            user_id=ids["subject_id"],
+            access_token_hash=f"hash-{session_id.hex}",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ))
+        db.commit()
+
     real = internal_client.enforce_action_in_core_detailed
     keys = []
     calls = {"n": 0}
@@ -862,9 +1082,7 @@ def test_route_lost_answer_core_committed_then_retry_reports_applied(
         calls["n"] += 1
         keys.append(k.get("idempotency_key"))
         if calls["n"] == 1:
-            # Core really applies it ...
             await real(*a, **k)
-            # ... and the answer is lost on the way back.
             return internal_client.ActionOutcome(
                 error="core_unreachable:ReadTimeout", uncertain=True
             )
@@ -876,27 +1094,49 @@ def test_route_lost_answer_core_committed_then_retry_reports_applied(
 
     first = _post_action(route_env, ids["alert_id"], body)
     assert first.status_code == 504, first.text
+    assert first.headers.get("X-Sentinel-Operation-State") == "unknown"
+
+    # Prove the live test session REALLY was revoked on attempt 1.
+    with route_env.maker() as db:
+        sess = db.query(UserSession).filter(UserSession.id == session_id).one()
+        assert sess.revoked_at is not None, "Core did not revoke the live session"
+
     retry = _post_action(route_env, ids["alert_id"], body)
     assert retry.status_code == 200, retry.text
     assert retry.json()["enforcement"] == "applied"
-    # The SAME Core idempotency key on both deliveries.
+    assert retry.json()["status"] == "already_applied"
+    assert retry.json()["operation_state"] == "already_applied"
+    assert retry.json()["details"]["deduplicated"] is True
+    assert retry.headers.get("X-Sentinel-Operation-State") == "already_applied"
     assert len(set(keys)) == 1 and keys[0].endswith(op)
 
     events = _timeline(route_env, ids["alert_id"])
     assert sum(e[0] == "action_attempted" for e in events) == 1
     assert sum(e[0] == "action_applied" for e in events) == 1
+    assert _core_audit_count(route_env, ids["subject_id"], "REVOKE_SESSIONS", op) == 1
 
 
-def test_route_two_concurrent_retries_do_not_both_enforce(route_env, maker, monkeypatch):
-    """Two simultaneous retries after ``unknown``: one executes, the other is
-    told the operation is in progress - never a second effect."""
+def test_route_two_concurrent_retries_after_504_execute_once(
+    route_env, maker, monkeypatch, core_receiver
+):
+    """R3-01 Group 1b: two simultaneous retries after 504 unknown.  Worker A
+    claims the unknown row via CAS and pauses before Core answers; worker B
+    gets 409 in_progress; releasing A yields 200 applied, 1 Core call, 1 effect,
+    1 audit, 1 action_applied, and a replay with no extra Core call."""
+    from app import internal_client
+    from app.models import AlertActionOperation, AlertTimeline
+
     ids = _route_alert(route_env, maker)
     op = f"op-{uuid.uuid4()}"
     body = {"action": "REQUIRE_MFA", "reason": "containment", "operation_id": op}
 
-    # Register the operation as UNKNOWN first (the state after a 504).
-    from app.models import AlertTimeline
+    req_hash = alerts._operation_request_hash("REQUIRE_MFA", ids["subject_id"])
     with route_env.maker() as db:
+        db.add(AlertActionOperation(
+            alert_id=ids["alert_id"], operation_id=op, action="REQUIRE_MFA",
+            target_user_id=ids["subject_id"], request_hash=req_hash,
+            state="unknown", claim_token=1, owner_id=None, lease_expires_at=None,
+        ))
         db.add(AlertTimeline(
             alert_id=ids["alert_id"], event_type="action_attempted",
             actor_type="system", new_value="REQUIRE_MFA", operation_id=op,
@@ -907,63 +1147,250 @@ def test_route_two_concurrent_retries_do_not_both_enforce(route_env, maker, monk
         ))
         db.commit()
 
-    barrier = threading.Barrier(2)
-    statuses = []
+    real = internal_client.enforce_action_in_core_detailed
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
 
-    def _retry():
-        barrier.wait(timeout=30)
-        statuses.append(_post_action(route_env, ids["alert_id"], body).status_code)
+    async def _gated_core(*a, **k):
+        with lock:
+            calls["n"] += 1
+            call_num = calls["n"]
+        if call_num == 1:
+            entered.set()
+            assert release.wait(timeout=15), "worker A was never released"
+        return await real(*a, **k)
 
-    threads = [threading.Thread(target=_retry) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=60)
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _gated_core)
+    holder = {}
 
-    # Exactly one registration, so at most one of them can apply it.
+    def _run(key):
+        try:
+            holder[key] = _post_action(route_env, ids["alert_id"], body)
+        except Exception as exc:  # pragma: no cover
+            holder[f"{key}_exc"] = exc
+
+    ta = threading.Thread(target=_run, args=("a",))
+    ta.start()
+    assert entered.wait(timeout=15), "retry worker A never reached Core"
+
+    tb = threading.Thread(target=_run, args=("b",))
+    tb.start()
+    tb.join(timeout=15)
+    assert "b_exc" not in holder, holder.get("b_exc")
+    assert holder["b"].status_code == 409, holder["b"].text
+    assert holder["b"].headers.get("X-Sentinel-Operation-State") == "in_progress"
+
+    release.set()
+    ta.join(timeout=15)
+    assert "a_exc" not in holder, holder.get("a_exc")
+    assert holder["a"].status_code == 200, holder["a"].text
+    assert holder["a"].json()["operation_state"] == "applied"
+    assert calls["n"] == 1
+
+    replay = _post_action(route_env, ids["alert_id"], body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["operation_state"] == "already_applied"
+    assert calls["n"] == 1
+
     events = _timeline(route_env, ids["alert_id"])
     assert sum(e[0] == "action_attempted" for e in events) == 1
-    assert sum(e[0] == "action_applied" for e in events) <= 1
+    assert sum(e[0] == "action_applied" for e in events) == 1
+    assert _core_audit_count(route_env, ids["subject_id"], "REQUIRE_MFA", op) == 1
+    assert _op_row(route_env, ids["alert_id"], op).claim_token == 2
 
 
-def test_route_unexpected_integrity_error_is_not_a_duplicate(route_env, maker):
-    """A different unique constraint is a safe 5xx, never an operation
-    conflict, and the transaction is rolled back."""
-    from app.models import AlertTimeline
+def test_route_reusing_operation_id_for_different_action_conflicts(
+    route_env, maker, monkeypatch, core_receiver
+):
+    """R3-01 Group 3a: reusing an operation_id with a different action returns
+    409 operation_conflict and never calls Core."""
+    from app import internal_client
+    from app.models import AlertActionOperation
 
     ids = _route_alert(route_env, maker)
     op = f"op-{uuid.uuid4()}"
-    # Pre-insert an applied event for the id with a DIFFERENT action, so the
-    # pre-check classifies it as a conflicting reuse (409) - the typed path.
+    req_hash = alerts._operation_request_hash("LOCK_USER", ids["subject_id"])
     with route_env.maker() as db:
-        db.add(AlertTimeline(
-            alert_id=ids["alert_id"], event_type="action_applied",
-            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        db.add(AlertActionOperation(
+            alert_id=ids["alert_id"], operation_id=op, action="LOCK_USER",
+            target_user_id=ids["subject_id"], request_hash=req_hash,
+            state="applied", claim_token=1, owner_id=None, lease_expires_at=None,
+            completed_at=datetime.now(timezone.utc),
         ))
         db.commit()
+
+    core_calls = {"n": 0}
+
+    async def _should_not_call(*a, **k):
+        core_calls["n"] += 1
+        raise AssertionError("Core must not be called on operation_conflict")
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _should_not_call)
     resp = _post_action(
         route_env, ids["alert_id"],
         {"action": "REQUIRE_MFA", "reason": "x", "operation_id": op},
     )
-    assert resp.status_code == 409
+    assert resp.status_code == 409, resp.text
+    assert resp.headers.get("X-Sentinel-Operation-State") == "operation_conflict"
+    assert resp.headers.get("X-Sentinel-Operation-Id") == op
     assert "already used for" in resp.json()["detail"]
+    assert core_calls["n"] == 0
 
 
-def test_route_refused_operation_is_not_retried(route_env, maker):
-    from app.models import AlertTimeline
+def test_route_unexpected_integrity_error_is_safe_500_without_attempt_or_core_call(
+    route_env, maker, monkeypatch
+):
+    """R3-01 Group 3b: a non-registration IntegrityError during flush rolls
+    back cleanly, returns a safe 500, records NO attempt, and never calls Core."""
+    from sqlalchemy.exc import IntegrityError
+    from app import alerts as alerts_mod, internal_client
+    from app.models import AlertActionOperation
 
     ids = _route_alert(route_env, maker)
     op = f"op-{uuid.uuid4()}"
+    core_calls = {"n": 0}
+
+    async def _should_not_call(*a, **k):
+        core_calls["n"] += 1
+        raise AssertionError("Core must not be called on DB IntegrityError")
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _should_not_call)
+
+    class _FakeDiag:
+        constraint_name = "fk_some_unrelated_constraint"
+
+    class _FakePgError(Exception):
+        pgcode = "23503"
+        sqlstate = "23503"
+        diag = _FakeDiag()
+
+    from sqlalchemy.orm import Session as _OrmSession
+    real_flush = _OrmSession.flush
+
+    def _boom_flush(self, *a, **k):
+        if any(isinstance(obj, AlertActionOperation) for obj in self.new):
+            raise IntegrityError("INSERT ...", {}, _FakePgError("fk violation"))
+        return real_flush(self, *a, **k)
+
+    monkeypatch.setattr(_OrmSession, "flush", _boom_flush)
+    resp = _post_action(
+        route_env, ids["alert_id"],
+        {"action": "REQUIRE_MFA", "reason": "x", "operation_id": op},
+    )
+    assert resp.status_code == 500, resp.text
+    assert "fk_some_unrelated_constraint" not in resp.text
+    assert core_calls["n"] == 0
+    assert _op_row(route_env, ids["alert_id"], op) is None
+    assert _timeline(route_env, ids["alert_id"]) == []
+
+
+def test_route_stale_worker_after_lease_takeover_cannot_regress_final_state(
+    route_env, maker, monkeypatch, core_receiver
+):
+    """R3-01 Group 4: worker A stalls past its lease TTL, worker B takes over
+    with a higher claim_token and finalizes applied.  When stale worker A
+    returns late with unknown (ReadTimeout), the final state remains applied,
+    claim_token stays B's, and NO second action_applied or action_unknown row
+    is written."""
+    from datetime import timedelta
+    from app import internal_client
+    from app.models import AlertActionOperation
+
+    ids = _route_alert(route_env, maker)
+    real = internal_client.enforce_action_in_core_detailed
+    a_entered = threading.Event()
+    a_release = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    async def _stale_a_then_real_b(*a, **k):
+        with lock:
+            calls["n"] += 1
+            num = calls["n"]
+        if num == 1:
+            a_entered.set()
+            assert a_release.wait(timeout=15), "stale worker A was never released"
+            return internal_client.ActionOutcome(
+                error="core_unreachable:ReadTimeout", uncertain=True
+            )
+        return await real(*a, **k)
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _stale_a_then_real_b)
+    op = f"op-{uuid.uuid4()}"
+    body = {"action": "REQUIRE_MFA", "reason": "containment", "operation_id": op}
+    holder = {}
+
+    def _run_a():
+        holder["a"] = _post_action(route_env, ids["alert_id"], body)
+
+    ta = threading.Thread(target=_run_a)
+    ta.start()
+    assert a_entered.wait(timeout=15)
+
+    # Expire worker A's lease so worker B can legally take over.
     with route_env.maker() as db:
-        db.add(AlertTimeline(
-            alert_id=ids["alert_id"], event_type="action_refused",
-            actor_type="system", new_value="LOCK_USER", operation_id=op,
+        db.query(AlertActionOperation).filter(
+            AlertActionOperation.alert_id == ids["alert_id"],
+            AlertActionOperation.operation_id == op,
+        ).update({
+            AlertActionOperation.lease_expires_at: datetime.now(timezone.utc) - timedelta(seconds=60)
+        })
+        db.commit()
+
+    # Worker B takes over (claim_token -> 2) and finalizes `applied`.
+    resp_b = _post_action(route_env, ids["alert_id"], body)
+    assert resp_b.status_code == 200, resp_b.text
+    assert resp_b.json()["operation_state"] == "applied"
+    assert _op_row(route_env, ids["alert_id"], op).claim_token == 2
+
+    # Now stale worker A wakes up with `unknown` (timeout): fencing must block it!
+    a_release.set()
+    ta.join(timeout=15)
+    assert holder["a"].status_code == 200, holder["a"].text
+    assert holder["a"].json()["operation_state"] == "already_applied"
+    assert holder["a"].json()["details"]["deduplicated"] is True
+
+    final_row = _op_row(route_env, ids["alert_id"], op)
+    assert final_row.state == "applied"
+    assert final_row.claim_token == 2
+    events = _timeline(route_env, ids["alert_id"])
+    assert sum(e[0] == "action_attempted" for e in events) == 1
+    assert sum(e[0] == "action_applied" for e in events) == 1
+    assert sum(e[0] == "action_unknown" for e in events) == 0
+
+
+def test_route_refused_operation_replay_preserves_reason_and_never_retries(
+    route_env, maker, monkeypatch
+):
+    from app import internal_client
+    from app.models import AlertActionOperation
+
+    ids = _route_alert(route_env, maker)
+    op = f"op-{uuid.uuid4()}"
+    req_hash = alerts._operation_request_hash("LOCK_USER", ids["subject_id"])
+    with route_env.maker() as db:
+        db.add(AlertActionOperation(
+            alert_id=ids["alert_id"], operation_id=op, action="LOCK_USER",
+            target_user_id=ids["subject_id"], request_hash=req_hash,
+            state="refused", claim_token=1, owner_id=None, lease_expires_at=None,
+            refusal_reason="LAST_ACTIVE_ADMIN",
+            refusal_detail="Cannot remove or lock the last active SECURITY_ADMIN",
+            completed_at=datetime.now(timezone.utc),
         ))
         db.commit()
+
+    async def _should_not_call(*a, **k):
+        raise AssertionError("Core must not be called on refused replay")
+
+    monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _should_not_call)
     resp = _post_action(
         route_env, ids["alert_id"],
         {"action": "LOCK_USER", "reason": "x", "operation_id": op},
     )
-    assert resp.status_code == 409
-    assert "already refused" in resp.json()["detail"]
+    assert resp.status_code == 409, resp.text
+    assert resp.headers.get("X-Sentinel-Operation-State") == "refused"
+    assert resp.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+    assert "last active SECURITY_ADMIN" in resp.json()["detail"]
 

@@ -62,6 +62,11 @@ export interface ApiErrorInit {
    * business refusal can never be mistaken for a network failure.
    */
   operationState?: string
+  /**
+   * Machine-readable refusal reason from `X-Sentinel-Refusal-Reason`
+   * (for example `LAST_ACTIVE_ADMIN`, decision D11).
+   */
+  refusalReason?: string
 }
 
 /** Default, non-sensitive message per error kind. */
@@ -204,6 +209,23 @@ export function parseStructuredDetail(
   return { message, problems: list }
 }
 
+/** Read a response header case-insensitively (supports AxiosHeaders and plain objects). */
+function readHeader(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined
+  const lower = name.toLowerCase()
+  const maybeGet = (headers as { get?: (key: string) => unknown }).get
+  if (typeof maybeGet === 'function') {
+    const value = maybeGet.call(headers, name) ?? maybeGet.call(headers, lower)
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
 /**
  * A normalised API error.
  */
@@ -219,6 +241,8 @@ export class ApiError extends Error {
   readonly operationId?: string
   /** The machine-readable operation state (M16), when the backend sent one. */
   readonly operationState?: string
+  /** The machine-readable refusal reason (e.g. `LAST_ACTIVE_ADMIN`). */
+  readonly refusalReason?: string
 
   constructor(init: ApiErrorInit) {
     super(init.userMessage)
@@ -231,6 +255,7 @@ export class ApiError extends Error {
     this.problems = init.problems ?? []
     this.operationId = init.operationId
     this.operationState = init.operationState
+    this.refusalReason = init.refusalReason
     if (init.cause !== undefined) {
       ;(this as { cause?: unknown }).cause = init.cause
     }
@@ -340,24 +365,18 @@ export function toApiError(error: unknown): ApiError {
       message?: string
     }
     if (candidate.response?.status) {
-      const headers = candidate.response.headers ?? {}
-      const rawOperation =
-        headers['x-sentinel-operation-id'] ?? headers['X-Sentinel-Operation-Id']
-      const rawState =
-        headers['x-sentinel-operation-state'] ??
-        headers['X-Sentinel-Operation-State']
+      const headers = candidate.response.headers
       const operationId =
-        typeof rawOperation === 'string' && rawOperation
-          ? rawOperation
-          : operationIdFromBody(candidate.response.data)
-      const operationState =
-        typeof rawState === 'string' && rawState ? rawState : undefined
+        readHeader(headers, 'X-Sentinel-Operation-Id') ??
+        operationIdFromBody(candidate.response.data)
+      const operationState = readHeader(headers, 'X-Sentinel-Operation-State')
+      const refusalReason = readHeader(headers, 'X-Sentinel-Refusal-Reason')
       const normalized = apiErrorFromResponse(
         candidate.response.status,
         candidate.response.data,
         error,
       )
-      if (!operationId && !operationState) return normalized
+      if (!operationId && !operationState && !refusalReason) return normalized
       return new ApiError({
         kind: normalized.kind,
         status: normalized.status,
@@ -368,6 +387,7 @@ export function toApiError(error: unknown): ApiError {
         cause: error,
         operationId,
         operationState,
+        refusalReason,
       })
     }
     if (candidate.code === 'ERR_CANCELED' || candidate.code === 'ECONNABORTED') {

@@ -40,9 +40,10 @@ when the environment is complete, as above).
 
 ## Bootstrap topology
 
-`sentinel_core`: 13 base tables. `sentinel_detection`: 12 base tables
-(includes `alert_investigations`, `alert_reviews`). `sentinel_ml`: 3 base
-tables + the `local_ml_stats` view. Combined legacy database: 28 base tables.
+`sentinel_core`: 13 base tables. `sentinel_detection`: 13 base tables
+(includes `alert_investigations`, `alert_reviews`, `alert_action_operations`).
+`sentinel_ml`: 3 base tables + the `local_ml_stats` view. Combined legacy
+database: 29 base tables.
 
 ## Acceptance matrix (INV-01..24)
 
@@ -78,17 +79,16 @@ tables + the `local_ml_stats` view. Combined legacy database: 28 base tables.
 * The frontend `homeRedirect`/MFA failures seen on the baseline (an
   `AbortSignal` incompatibility of the Node test environment) are pre-existing
   and not caused by M16.
-* Operation identity is registered by the `action_attempted` timeline event,
-  protected by the partial unique index `uq_alert_timeline_operation`
-  (`(alert_id, operation_id)` where `event_type = 'action_attempted'`): a
-  concurrent duplicate delivery loses the insert instead of enforcing twice.
-* The action route answers with a machine-readable operation state
-  (`X-Sentinel-Operation-State`: `applied` | `already_applied` |
-  `in_progress` | `refused` | `failed` | `unknown` | `operation_conflict`),
-  so the SOC UI never has to parse a human message to tell a business
-  refusal from a network failure. The client keeps the operation id only for
-  an uncertain outcome (`unknown` / `in_progress` / no answer) and releases
-  it after a definitive end.
+* Operation identity and ownership live in `alert_action_operations`
+  (`uq_alert_action_operations_key`, lease TTL + monotonic `claim_token`
+  fencing); `alert_timeline` remains append-only with the partial unique index
+  `uq_alert_timeline_operation` as an additional registration backstop.
+* The action route exposes machine-readable headers
+  (`X-Sentinel-Operation-State`, `X-Sentinel-Operation-Id`,
+  `X-Sentinel-Refusal-Reason`) on same-origin and allow-listed cross-origin
+  responses (via CORS `expose_headers`). The client treats a 409/502 without
+  `X-Sentinel-Operation-State` as uncertain (retains `operation_id`) and only
+  concludes `refused`/`failed`/`operation_conflict` when the contract confirms it.
 * The investigation snapshot records the round it belongs to: the round is
   passed to `_alert_evidence_snapshot` explicitly, because
   `alert.investigation_round` still holds the PREVIOUS round at submission

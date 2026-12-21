@@ -31,16 +31,18 @@
 
 | Capability | SOC_ANALYST | SECURITY_MANAGER | SECURITY_ADMIN | USER |
 |---|---|---|---|---|
-| read alerts/evidence/timeline | ✔ | ✔ | ✔ | ✘ |
+| read alerts/evidence/timeline | ✔ | ✔ | ✘ | ✘ |
 | acknowledge / assign | ✔ | ✘ | ✘ | ✘ |
 | start / submit investigation | ✔ (assigned) | ✘ | ✘ | ✘ |
 | protective action | ✔ | ✘ | ✘ | ✘ |
 | add note | ✔ | ✘ | ✘ | ✘ |
 | approve / request reinvestigation | ✘ | ✔ (independent) | ✘ | ✘ |
-| read investigations / reviews | ✔ | ✔ | ✔ | ✘ |
+| read investigations / reviews | ✔ | ✔ | ✘ | ✘ |
 
 The Manager is READ/REVIEW (D01): it can read everything and decide, but it
-owns no SOC mutation.
+owns no SOC mutation. `SECURITY_ADMIN` is NOT a SOC or alert-review role and
+receives `403` on every alert endpoint (including `investigations` and
+`reviews`), matching `app/alerts.py` and `frontend/src/app/router/policy.ts`.
 
 ## 3. Ownership
 

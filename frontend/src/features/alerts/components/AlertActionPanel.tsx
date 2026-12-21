@@ -118,8 +118,12 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
    * the operation reaches a definitive end (`applied`, `refused`, `failed`).
    */
   const [operation, setOperation] = useState<{ id: string; action: SecurityActionValue } | null>(null)
-  const operationId = operation?.id ?? null
+  const [lastFailureOperationId, setLastFailureOperationId] = useState<string | null>(null)
   const [lastOutcome, setLastOutcome] = useState<AlertActionResponse | null>(null)
+  const [assignTarget, setAssignTarget] = useState<{
+    alertId: string
+    expectedAssignedToId: string | null
+  } | null>(null)
 
   const [assignOpen, setAssignOpen] = useState(false)
   const [actionOpen, setActionOpen] = useState(false)
@@ -153,22 +157,33 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
   })
 
   const assignMutation = useMutation({
-    mutationFn: () =>
-      assignAlert(alert.id, {
+    mutationFn: () => {
+      // M16-R3 (R3-02): send the alertId and expected_assigned_to_id captured
+      // when the dialog OPENED, never whatever a background refetch changed it to.
+      const target = assignTarget ?? {
+        alertId: alert.id,
+        expectedAssignedToId: alert.assigned_to_id ?? null,
+      }
+      return assignAlert(target.alertId, {
         assigned_to_id: assignee.trim(),
         notes: notes.trim() ? notes.trim() : null,
-        // The assignment this analyst SAW: the backend answers 409 instead
-        // of overwriting a reassignment made in the meantime.
-        expected_assigned_to_id: alert.assigned_to_id || null,
-      }),
+        expected_assigned_to_id: target.expectedAssignedToId,
+      })
+    },
     onSuccess: async () => {
       setAssignOpen(false)
+      setAssignTarget(null)
       setAssignee('')
       await invalidateAlerts()
     },
-    onError: async () => {
-      // A 409 means someone else reassigned the alert: re-read it so the
-      // next attempt sends the CURRENT assignment as its expected token.
+    onError: async (error) => {
+      const apiError = toApiError(error)
+      if (apiError.status === 409) {
+        // Close and clear the snapshot so the analyst must review the reloaded
+        // assignment and explicitly re-confirm before submitting again.
+        setAssignOpen(false)
+        setAssignTarget(null)
+      }
       await invalidateAlerts()
     },
   })
@@ -186,6 +201,7 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
       if (!operation || operation.action !== action) {
         setOperation({ id, action })
       }
+      setLastFailureOperationId(id)
       return runAlertAction(alert.id, {
         action,
         reason: actionReason.trim(),
@@ -195,55 +211,44 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
     onSuccess: async (response) => {
       setActionOpen(false)
       setActionReason('')
-      setLastOutcome(response)
-      // A definitive end releases the identity; a non-applied outcome keeps
-      // it so the next attempt is a retry of the SAME operation.
-      if (response.enforcement === 'applied') setOperation(null)
+      const normalizedState =
+        response.operation_state ??
+        (response.status === 'already_applied'
+          ? 'already_applied'
+          : response.enforcement === 'applied'
+            ? 'applied'
+            : undefined)
+      setLastOutcome({
+        ...response,
+        operation_state: normalizedState ?? null,
+      })
+      setLastFailureOperationId(null)
+      // A definitive success releases the active retry identity so the next
+      // action mints a fresh operation id.
+      if (normalizedState === 'applied' || normalizedState === 'already_applied') {
+        setOperation(null)
+      }
+      // Refresh alert evidence & timeline even when it was initially empty.
+      await invalidateAlerts()
     },
-    /**
-     * The dialog closes on a FAILURE too.
-     *
-     * The failure notice of a protective action lives BELOW the dialog in
-     * the document, and the dialog draws an 85% opaque curtain over the
-     * whole screen.  A notice hidden behind that curtain is not a notice:
-     * the analyst would see the dialog still open and the action form
-     * still filled, with the reason for the refusal unreadable.
-     *
-     * Closing the dialog hands the outcome back to the analyst — the
-     * "HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG" banner is then in full view, next
-     * to the timeline entry that records the failed attempt.
-     *
-     * The alert queries are invalidated on the failure too, and that is
-     * NOT cosmetic.  The backend records the refused attempt in the
-     * timeline before it answers 502, so the timeline HAS changed — but
-     * the client only re-reads it when a mutation SUCCEEDS.  Without the
-     * invalidation the screen keeps showing the timeline as it was
-     * before the action: the analyst is told the action failed and, at
-     * the same time, that nothing was recorded.  The two statements
-     * contradict each other, and the contradiction is invisible.
-     */
     onError: async (error) => {
       setActionOpen(false)
-      // Only an UNCERTAIN outcome keeps the identity. The backend marks it
-      // machine-readably in `X-Sentinel-Operation-State`:
-      //   - `unknown`  (504) or no answer at all -> keep it: the request may
-      //     have been committed, so the retry must be the SAME operation;
-      //   - `in_progress` -> keep it: the operation is still running;
-      //   - `refused` / `failed` / `operation_conflict` -> release it: those
-      //     are definitive ends, and retrying them is a NEW operation.
+      // M16-R3 (R3-03): only trust an explicit `operationState` header for
+      // definitive ends (`refused`, `failed`, `operation_conflict`).  When a
+      // 409 / 502 / 504 arrives WITHOUT `X-Sentinel-Operation-State`, treat it
+      // as missing evidence (unknown) and KEEP the operation_id for retry.
       const apiError = toApiError(error)
-      const uncertain =
-        apiError.operationState === 'unknown' ||
-        apiError.operationState === 'in_progress' ||
-        (apiError.operationState === undefined &&
-          (apiError.status === 504 ||
-            apiError.kind === 'network' ||
-            apiError.kind === 'cancelled'))
-      if (uncertain && apiError.operationId) {
-        setOperation({ id: apiError.operationId, action })
-      } else if (uncertain) {
-        // No answer reached us at all: the identity minted for this attempt
-        // is retained unchanged, never discarded.
+      const state = apiError.operationState
+      const definitive =
+        state === 'refused' ||
+        state === 'failed' ||
+        state === 'operation_conflict'
+      const resolvedId = apiError.operationId ?? operation?.id ?? null
+      setLastFailureOperationId(resolvedId)
+      if (!definitive) {
+        if (apiError.operationId) {
+          setOperation({ id: apiError.operationId, action })
+        }
       } else {
         setOperation(null)
       }
@@ -336,7 +341,13 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
           </Button>
           <Button
             variant="secondary"
-            onClick={() => setAssignOpen(true)}
+            onClick={() => {
+              setAssignTarget({
+                alertId: alert.id,
+                expectedAssignedToId: alert.assigned_to_id ?? null,
+              })
+              setAssignOpen(true)
+            }}
             // M16: reassignment is allowed until the investigation is
             // frozen - open, acknowledged, in_progress or reopened - and
             // refused once it is pending review or the alert is terminal.
@@ -435,7 +446,10 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
         confirmLabel="Giao"
         busy={assignMutation.isPending}
         confirmDisabled={assigneeInvalid || !assignee.trim()}
-        onCancel={() => setAssignOpen(false)}
+        onCancel={() => {
+          setAssignOpen(false)
+          setAssignTarget(null)
+        }}
         onConfirm={() => {
           if (!assigneeInvalid && assignee.trim()) assignMutation.mutate()
         }}
@@ -517,7 +531,7 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
       {actionMutation.isError && (
         <ActionFailureNotice
           error={actionMutation.error}
-          operationId={operationId}
+          operationId={operation?.id ?? lastFailureOperationId}
         />
       )}
 
@@ -527,14 +541,30 @@ export function AlertActionPanel({ alert }: AlertActionPanelProps) {
           className="border border-l-4 border-border border-l-success bg-surface-raised p-4 text-sm text-text"
         >
           <p className="heading-ops text-text">
-            {lastOutcome.enforcement === 'applied'
-              ? 'HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG'
-              : 'HÀNH ĐỘNG CHƯA ĐƯỢC ÁP DỤNG'}
+            {lastOutcome.operation_state === 'already_applied' ||
+            lastOutcome.status === 'already_applied'
+              ? 'HÀNH ĐỘNG ĐÃ ĐƯỢC THỰC HIỆN TRƯỚC ĐÓ'
+              : lastOutcome.enforcement === 'applied'
+                ? 'HÀNH ĐỘNG ĐÃ ĐƯỢC ÁP DỤNG'
+                : 'HÀNH ĐỘNG CHƯA ĐƯỢC ÁP DỤNG'}
           </p>
           <p className="mt-1 text-text-muted">
             {lastOutcome.action} · kết quả thực thi:{' '}
             <strong>{lastOutcome.enforcement ?? 'không xác định'}</strong>
+            {lastOutcome.operation_state ? (
+              <>
+                {' '}
+                · trạng thái:{' '}
+                <code className="telemetry">{lastOutcome.operation_state}</code>
+              </>
+            ) : null}
           </p>
+          {lastOutcome.operation_id && (
+            <p className="mt-1 text-xs text-text-muted">
+              Mã thao tác:{' '}
+              <code className="telemetry">{lastOutcome.operation_id}</code>
+            </p>
+          )}
         </div>
       )}
     </section>
@@ -576,15 +606,19 @@ function ActionFailureNotice({
 }) {
   const apiError = toApiError(error)
   const state = apiError.operationState
-  const unknown =
-    state === 'unknown' || (state === undefined && apiError.status === 504)
-  const refused =
-    state === 'refused' ||
-    (state === undefined && apiError.status === 409)
+  const missingEvidence =
+    state === undefined &&
+    (apiError.status === 409 ||
+      apiError.status === 502 ||
+      apiError.status === 504 ||
+      apiError.kind === 'network' ||
+      apiError.kind === 'cancelled')
+  const unknown = state === 'unknown' || missingEvidence
+  const refused = state === 'refused'
   const inProgress = state === 'in_progress'
   const idConflict = state === 'operation_conflict'
-  const notApplied =
-    !unknown && !refused && !inProgress && !idConflict && apiError.status === 502
+  const notApplied = state === 'failed'
+  const displayOpId = apiError.operationId ?? operationId
 
   return (
     <div
@@ -605,15 +639,28 @@ function ActionFailureNotice({
                   : 'Không thể chạy hành động'}
       </p>
       <p className="mt-1 text-text-muted">{apiError.userMessage}</p>
+      {refused && apiError.refusalReason && (
+        <p className="mt-1 text-xs text-text-muted">
+          Mã lý do từ chối:{' '}
+          <code className="telemetry">{apiError.refusalReason}</code>
+        </p>
+      )}
+      {displayOpId && (
+        <p className="mt-1 text-xs text-text-muted">
+          Mã thao tác: <code className="telemetry">{displayOpId}</code>
+        </p>
+      )}
       {unknown && (
         <p className="mt-2 text-text-muted">
-          Core không phản hồi kịp. Hành động <strong>có thể</strong> đã được áp
-          dụng, và cũng có thể chưa. Đừng thực hiện lại như một hành động mới:
-          thử lại với cùng mã thao tác
-          {operationId ? (
+          {missingEvidence
+            ? 'Phản hồi thiếu trạng thái thao tác xác nhận từ backend nên chưa đủ bằng chứng để kết luận thành công hay thất bại.'
+            : 'Core không phản hồi kịp.'}{' '}
+          Hành động <strong>có thể</strong> đã được áp dụng, và cũng có thể chưa.
+          Đừng thực hiện lại như một hành động mới: thử lại với cùng mã thao tác
+          {displayOpId ? (
             <>
               {' '}
-              <code className="telemetry">{operationId}</code>
+              <code className="telemetry">{displayOpId}</code>
             </>
           ) : null}{' '}
           để hệ thống hội tụ về đúng một kết quả.
@@ -624,10 +671,10 @@ function ActionFailureNotice({
           Một lần gửi khác của cùng thao tác vẫn đang chạy. Hành động{' '}
           <strong>chưa</strong> được xác nhận là đã áp dụng. Thử lại sau với
           cùng mã thao tác
-          {operationId ? (
+          {displayOpId ? (
             <>
               {' '}
-              <code className="telemetry">{operationId}</code>
+              <code className="telemetry">{displayOpId}</code>
             </>
           ) : null}{' '}
           để xem kết quả thay vì thực thi lần hai.

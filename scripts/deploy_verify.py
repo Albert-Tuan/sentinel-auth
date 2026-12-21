@@ -129,7 +129,7 @@ def check_databases() -> None:
         DETECTION_DB: create_engine(DETECTION_URL),
         ML_DB: create_engine(ML_URL),
     }
-    expected = {CORE_DB: 13, DETECTION_DB: 12, ML_DB: 3}
+    expected = {CORE_DB: 13, DETECTION_DB: 13, ML_DB: 3}
     try:
         for name, engine in engines.items():
             with engine.connect() as conn:

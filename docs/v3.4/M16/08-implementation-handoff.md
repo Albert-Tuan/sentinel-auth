@@ -4,18 +4,19 @@
 
 | File | Change |
 |---|---|
-| `app/models.py` | `AlertInvestigation`, `AlertReview`; extended `Alert`, `AlertTimeline` |
-| `app/alert_governance.py` | new: the lifecycle service (lock, ownership, submit, review) |
-| `app/alerts.py` | routes, schemas, disabled resolve, operation-identity actions |
+| `app/models.py` | `AlertInvestigation`, `AlertReview`, `AlertActionOperation`; extended `Alert`, `AlertTimeline` |
+| `app/alert_governance.py` | lifecycle service (lock with `populate_existing`, ownership, conditional assign `UNSET`, submit, review) |
+| `app/alerts.py` | routes, schemas, disabled resolve, 3-phase lease/fencing-token protective actions, `model_fields_set` conditional assign |
+| `app/cors_config.py` | `expose_headers` for `X-Sentinel-Operation-State`, `X-Sentinel-Operation-Id`, `X-Sentinel-Refusal-Reason` |
 | `app/internal_client.py` | typed `ActionOutcome` with `unknown` |
 | `app/detection_analytics.py` | canonical 7-status list |
-| `infra/postgres/schema-detection-v3.4.sql` | 12-table canonical schema |
-| `infra/postgres/migrations/v3.4/003-alert-investigation-governance.sql` | migration |
-| `frontend/src/types/api.ts`, `lib/api/endpoints.ts`, `lib/api/alertMutations.api.ts`, `lib/errors.ts` | API layer |
-| `frontend/src/features/alerts/components/{SocInvestigationPanel,ManagerReviewPanel}.tsx` | UI |
+| `infra/postgres/schema-detection-v3.4.sql` | 13-table canonical schema |
+| `infra/postgres/migrations/v3.4/003-alert-investigation-governance.sql` | migration (incl. `alert_action_operations`) |
+| `frontend/src/types/api.ts`, `lib/api/endpoints.ts`, `lib/api/alertMutations.api.ts`, `lib/errors.ts` | API layer, header sync & `refusalReason` |
+| `frontend/src/features/alerts/components/{SocInvestigationPanel,ManagerReviewPanel,AlertActionPanel}.tsx` | UI, assign snapshot & 5-group error contract |
 | `frontend/src/features/alerts/pages/AlertDetailPage.tsx` | wiring |
-| `tests/test_m16_*.py`, `frontend/.../alertGovernance.test.tsx` | acceptance |
-| `scripts/ci_bootstrap*.sh`, `infra/postgres/init/00-init-databases.sh`, `tests/test_postgres_topology.py` | 10→12 / 26→28 |
+| `tests/test_m16_*.py`, `frontend/.../alertGovernance.test.tsx`, `frontend/.../alertMutations.test.tsx` | acceptance |
+| `scripts/ci_bootstrap*.sh`, `infra/postgres/init/00-init-databases.sh`, `tests/test_postgres_topology.py` | 10→13 / 26→29 |
 
 ## Running it
 

@@ -45,7 +45,7 @@
 --       DROP CONSTRAINT IF EXISTS chk_alerts_status;
 --     ALTER TABLE alerts ADD CONSTRAINT chk_alerts_status CHECK (status IN
 --       ('open','acknowledged','resolved','false_positive'));
---     DROP TABLE IF EXISTS alert_reviews, alert_investigations;
+--     DROP TABLE IF EXISTS alert_action_operations, alert_reviews, alert_investigations;
 --     COMMIT;
 --   It is only safe when no governed (M16) alert exists.
 --
@@ -210,6 +210,54 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_timeline_operation
     WHERE operation_id IS NOT NULL AND event_type = 'action_attempted';
 
 -- -----------------------------------------------------------------------------
+-- Step 4b - alert_action_operations (M16-R3 lease & fencing-token claim)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS alert_action_operations (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    alert_id          UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    operation_id      TEXT NOT NULL,
+    action            TEXT NOT NULL,
+    target_user_id    UUID NOT NULL,
+    request_hash      TEXT NOT NULL,
+    state             TEXT NOT NULL,
+    claim_token       BIGINT NOT NULL DEFAULT 1,
+    owner_id          TEXT,
+    lease_expires_at  TIMESTAMPTZ,
+    refusal_reason    TEXT,
+    refusal_detail    TEXT,
+    response_status   TEXT,
+    result_details    JSONB,
+    error_detail      TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at      TIMESTAMPTZ,
+    CONSTRAINT uq_alert_action_operations_key UNIQUE (alert_id, operation_id),
+    CONSTRAINT chk_alert_action_operations_action CHECK (
+        action IN ('REQUIRE_MFA', 'REVOKE_SESSIONS', 'LOCK_USER', 'FORCE_LOGOUT')
+    ),
+    CONSTRAINT chk_alert_action_operations_state CHECK (
+        state IN ('in_progress', 'applied', 'refused', 'failed', 'unknown')
+    ),
+    CONSTRAINT chk_alert_action_operations_claim_token CHECK (claim_token >= 1),
+    CONSTRAINT chk_alert_action_operations_lease CHECK (
+        (state = 'in_progress' AND lease_expires_at IS NOT NULL AND owner_id IS NOT NULL)
+        OR state <> 'in_progress'
+    )
+);
+
+DROP TRIGGER IF EXISTS trg_alert_action_operations_updated_at ON alert_action_operations;
+CREATE TRIGGER trg_alert_action_operations_updated_at
+    BEFORE UPDATE ON alert_action_operations
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE INDEX IF NOT EXISTS idx_alert_action_operations_alert
+    ON alert_action_operations(alert_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_alert_action_operations_state_lease
+    ON alert_action_operations(state, lease_expires_at)
+    WHERE state = 'in_progress';
+
+-- -----------------------------------------------------------------------------
 -- Step 5 - verify the resulting catalogue
 -- -----------------------------------------------------------------------------
 
@@ -240,6 +288,22 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.tables
                     WHERE table_name = 'alert_reviews') THEN
         v_missing := v_missing || ' alert_reviews';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.tables
+                    WHERE table_name = 'alert_action_operations') THEN
+        v_missing := v_missing || ' alert_action_operations';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'uq_alert_action_operations_key'
+    ) THEN
+        v_missing := v_missing || ' alert_action_operations uq_alert_action_operations_key';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_alert_action_operations_lease'
+    ) THEN
+        v_missing := v_missing || ' alert_action_operations chk_alert_action_operations_lease';
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint

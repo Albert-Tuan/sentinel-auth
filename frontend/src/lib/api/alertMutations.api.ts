@@ -37,7 +37,7 @@
  *      whether it was enforced" - never "it was not".
  */
 
-import { apiGet, apiPost } from '@/lib/api/client'
+import { apiClient, apiGet, apiPost } from '@/lib/api/client'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import type {
   AlertAcknowledgeRequest,
@@ -107,14 +107,38 @@ export async function assignAlert(
  * only `applied` means the action took effect. `operation_id` identifies
  * the logical operation and makes a retry idempotent.
  */
+function readResponseHeader(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== 'object') return undefined
+  const lower = name.toLowerCase()
+  const maybeGet = (headers as { get?: (key: string) => unknown }).get
+  if (typeof maybeGet === 'function') {
+    const value = maybeGet.call(headers, name) ?? maybeGet.call(headers, lower)
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
 export async function runAlertAction(
   alertId: string,
   payload: AlertActionRequest,
 ): Promise<AlertActionResponse> {
-  return apiPost<AlertActionResponse>(
+  const response = await apiClient.post<AlertActionResponse>(
     ENDPOINTS.alerts.actions(alertId),
     payload,
   )
+  const data = response.data
+  const headerOpId = readResponseHeader(response.headers, 'X-Sentinel-Operation-Id')
+  const headerState = readResponseHeader(response.headers, 'X-Sentinel-Operation-State')
+  return {
+    ...data,
+    operation_id: data.operation_id ?? headerOpId ?? payload.operation_id ?? null,
+    operation_state: data.operation_state ?? headerState ?? null,
+  }
 }
 
 /**

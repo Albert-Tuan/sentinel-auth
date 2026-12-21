@@ -270,8 +270,16 @@ describe('S-21 Alert mutations', () => {
 
   it('reports a failed protective action as NOT applied', async () => {
     mockReads()
-    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply(502, {
-      detail: 'Detection Engine unreachable',
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      return [
+        502,
+        { detail: 'Detection Engine unreachable' },
+        {
+          'X-Sentinel-Operation-Id': body.operation_id,
+          'X-Sentinel-Operation-State': 'failed',
+        },
+      ]
     })
 
     renderDetail()
@@ -312,9 +320,18 @@ describe('S-21 Alert mutations', () => {
       return [200, []]
     })
     // The real refusal contract: 409, the established detail and the
-    // stable machine-readable reason header.
-    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply(409, {
-      detail: 'Cannot remove or lock the last active SECURITY_ADMIN',
+    // stable machine-readable operation state + refusal reason headers.
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      return [
+        409,
+        { detail: 'Cannot remove or lock the last active SECURITY_ADMIN' },
+        {
+          'X-Sentinel-Operation-Id': body.operation_id,
+          'X-Sentinel-Operation-State': 'refused',
+          'X-Sentinel-Refusal-Reason': 'LAST_ACTIVE_ADMIN',
+        },
+      ]
     })
 
     renderDetail()
@@ -497,14 +514,31 @@ describe('S-21 Alert mutations', () => {
     const sent: Array<Record<string, unknown>> = []
     let attempt = 0
     mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
-      sent.push(JSON.parse(config.data))
+      const body = JSON.parse(config.data as string)
+      sent.push(body)
       attempt += 1
-      return attempt === 1 ? [500, { detail: 'boom' }] : [200, {
-        status: 'applied', action: 'LOCK_USER', details: {}, enforcement: 'applied',
-      }]
+      return attempt === 1
+        ? [
+            502,
+            { detail: 'Core did not apply the action' },
+            {
+              'X-Sentinel-Operation-Id': body.operation_id,
+              'X-Sentinel-Operation-State': 'failed',
+            },
+          ]
+        : [
+            200,
+            {
+              status: 'applied',
+              action: 'LOCK_USER',
+              details: {},
+              enforcement: 'applied',
+              operation_id: body.operation_id,
+              operation_state: 'applied',
+            },
+          ]
     })
-    // The first answer is a server error: it is DEFINITIVE, so the next
-    // attempt is a NEW operation with a NEW identity.
+    // A confirmed 502/failed is DEFINITIVE, so the next attempt is a NEW operation.
     renderDetail()
     await userEvent.click(
       await screen.findByRole('button', { name: /hành động bảo vệ/i }),
@@ -592,5 +626,205 @@ describe('S-21 Alert mutations', () => {
     expect(
       screen.getByText(/đã được xử lý và bị đóng băng/i),
     ).toBeInTheDocument()
+  })
+
+  it('captures expected_assigned_to_id when opening the assign dialog despite background refetch', async () => {
+    let detailReads = 0
+    mock.onGet(ENDPOINTS.alerts.detail(ALERT_ID)).reply(() => {
+      detailReads += 1
+      // First load is unassigned; a refetch before submit returns VALID_ASSIGNEE.
+      return [200, makeAlert({ assigned_to_id: detailReads === 1 ? null : VALID_ASSIGNEE })]
+    })
+    mock.onGet(ENDPOINTS.alerts.evidence(ALERT_ID)).reply(200, {
+      alert: makeAlert({ assigned_to_id: null }),
+      login_attempt: null,
+      risk_assessment: null,
+      detection_logs: [],
+      timeline: [],
+    })
+    mock.onGet(ENDPOINTS.alerts.timeline(ALERT_ID)).reply(200, [])
+    let sentBody: Record<string, unknown> | null = null
+    mock.onPost(ENDPOINTS.alerts.assign(ALERT_ID)).reply((config) => {
+      sentBody = JSON.parse(config.data as string)
+      return [409, { detail: 'The assignment changed since you read the alert' }]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /giao cho analyst/i }),
+    )
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(
+      within(dialog).getByLabelText(/uuid analyst/i),
+      '11111111-1111-4111-8111-111111111111',
+    )
+    await userEvent.click(within(dialog).getByRole('button', { name: /^giao$/i }))
+
+    await waitFor(() => expect(sentBody).not.toBeNull())
+    expect(sentBody?.['expected_assigned_to_id']).toBeNull()
+    // On 409 the dialog closes so the user must re-open after reload.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(await screen.findByText(/phân công đã thay đổi/i)).toBeInTheDocument()
+  })
+
+  it('distinguishes applied vs already_applied and refreshes timeline on 200', async () => {
+    let timelineReads = 0
+    mock.onGet(ENDPOINTS.alerts.detail(ALERT_ID)).reply(200, makeAlert())
+    mock.onGet(ENDPOINTS.alerts.evidence(ALERT_ID)).reply(200, {
+      alert: makeAlert(),
+      login_attempt: null,
+      risk_assessment: null,
+      detection_logs: [],
+      timeline: [],
+    })
+    mock.onGet(ENDPOINTS.alerts.timeline(ALERT_ID)).reply(() => {
+      timelineReads += 1
+      return [200, []]
+    })
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).replyOnce((config) => {
+      const body = JSON.parse(config.data as string)
+      return [
+        200,
+        {
+          status: 'already_applied',
+          action: 'REQUIRE_MFA',
+          details: { deduplicated: true, operation_id: body.operation_id },
+          enforcement: 'applied',
+          operation_id: body.operation_id,
+          operation_state: 'already_applied',
+        },
+        {
+          'X-Sentinel-Operation-Id': body.operation_id,
+          'X-Sentinel-Operation-State': 'already_applied',
+        },
+      ]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Retry check')
+    const readsBefore = timelineReads
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    expect(
+      await screen.findByText(/HÀNH ĐỘNG ĐÃ ĐƯỢC THỰC HIỆN TRƯỚC ĐÓ/i),
+    ).toBeInTheDocument()
+    await waitFor(() => expect(timelineReads).toBeGreaterThan(readsBefore))
+  })
+
+  it('treats 409 without X-Sentinel-Operation-State as unknown and keeps operation_id', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      sent.push(body)
+      if (sent.length === 1) {
+        return [409, { detail: 'conflict without state header' }]
+      }
+      return [
+        200,
+        {
+          status: 'applied',
+          action: 'REQUIRE_MFA',
+          details: {},
+          enforcement: 'applied',
+          operation_id: body.operation_id,
+          operation_state: 'applied',
+        },
+      ]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Check')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    expect(await screen.findByText(/KHÔNG XÁC ĐỊNH ĐƯỢC KẾT QUẢ/i)).toBeInTheDocument()
+    expect(screen.queryByText(/HÀNH ĐỘNG BỊ TỪ CHỐI/i)).not.toBeInTheDocument()
+
+    await userEvent.click(await screen.findByRole('button', { name: /hành động bảo vệ/i }))
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Check')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(sent[1].operation_id).toBe(sent[0].operation_id)
+  })
+
+  it('treats 502 without X-Sentinel-Operation-State as unknown and keeps operation_id', async () => {
+    mockReads()
+    const sent: Array<Record<string, unknown>> = []
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      sent.push(body)
+      if (sent.length === 1) {
+        return [502, { detail: 'gateway error without state' }]
+      }
+      return [
+        200,
+        {
+          status: 'applied',
+          action: 'REQUIRE_MFA',
+          details: {},
+          enforcement: 'applied',
+          operation_id: body.operation_id,
+          operation_state: 'applied',
+        },
+      ]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Check')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    expect(await screen.findByText(/KHÔNG XÁC ĐỊNH ĐƯỢC KẾT QUẢ/i)).toBeInTheDocument()
+    expect(screen.queryByText(/HÀNH ĐỘNG KHÔNG ĐƯỢC ÁP DỤNG/i)).not.toBeInTheDocument()
+
+    await userEvent.click(await screen.findByRole('button', { name: /hành động bảo vệ/i }))
+    dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Check')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(sent[1].operation_id).toBe(sent[0].operation_id)
+  })
+
+  it('shows operation_conflict and keeps the operation_id visible in the notice', async () => {
+    mockReads()
+    let usedOpId = ''
+    mock.onPost(ENDPOINTS.alerts.actions(ALERT_ID)).reply((config) => {
+      const body = JSON.parse(config.data as string)
+      usedOpId = body.operation_id as string
+      return [
+        409,
+        { detail: `operation_id '${usedOpId}' was already used for 'LOCK_USER'` },
+        {
+          'X-Sentinel-Operation-Id': usedOpId,
+          'X-Sentinel-Operation-State': 'operation_conflict',
+        },
+      ]
+    })
+
+    renderDetail()
+    await userEvent.click(
+      await screen.findByRole('button', { name: /hành động bảo vệ/i }),
+    )
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/lý do/i), 'Conflict check')
+    await userEvent.click(within(dialog).getByRole('button', { name: /chạy hành động/i }))
+
+    const notice = await screen.findByRole('alert')
+    expect(notice).toHaveTextContent(/MÃ THAO TÁC ĐÃ DÙNG CHO HÀNH ĐỘNG KHÁC/i)
+    expect(notice).toHaveTextContent(usedOpId)
   })
 })

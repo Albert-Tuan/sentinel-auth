@@ -7,7 +7,7 @@ All paths are relative to `/api/v1`.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | POST | `/alerts/{id}/acknowledge` | `{notes?}` | `AlertItem` |
-| POST | `/alerts/{id}/assign` | `{assigned_to_id, notes?}` | `AlertItem` |
+| POST | `/alerts/{id}/assign` | `{assigned_to_id, notes?, expected_assigned_to_id?}` | `AlertItem` |
 | POST | `/alerts/{id}/start-investigation` | – | `AlertItem` |
 | POST | `/alerts/{id}/submit-review` | `InvestigationSubmitRequest` | `InvestigationItem` |
 
@@ -47,15 +47,31 @@ All paths are relative to `/api/v1`.
 
 ```json
 { "status": "...", "action": "LOCK_USER", "details": {...},
-  "enforcement": "applied", "operation_id": "op-..." }
+  "enforcement": "applied", "operation_id": "op-...",
+  "operation_state": "applied" }
 ```
 
-| HTTP | `enforcement` | Meaning |
+Every response exposes `X-Sentinel-Operation-Id`,
+`X-Sentinel-Operation-State` (and `X-Sentinel-Refusal-Reason` on refusal),
+including cross-origin responses from allow-listed origins via CORS
+`expose_headers`.
+
+| HTTP | `enforcement` / `operation_state` | Meaning |
 |---|---|---|
-| 200 | `applied` | Core applied it |
-| 409 | `refused` | Core refused on business grounds (e.g. D11) |
-| 502 | `failed` | Core definitively did not apply it |
-| 504 | `unknown` | The outcome could not be established; retry with the SAME `operation_id` (`X-Sentinel-Operation-Id` header) |
+| 200 | `applied` / `applied` | Core applied it |
+| 200 | `applied` / `already_applied` | Idempotent replay (`details.deduplicated = true`) |
+| 409 | `in_progress` | Another active lease owns `(alert_id, operation_id)`; keep ID and retry later |
+| 409 | `operation_conflict` | `operation_id` was already bound to a different action/target |
+| 409 | `refused` / `refused` | Core refused on business grounds (e.g. D11 `LAST_ACTIVE_ADMIN`, preserved on replay) |
+| 502 | `failed` / `failed` | Core definitively did not apply it |
+| 504 | `unknown` / `unknown` | The outcome could not be established; retry with the SAME `operation_id` |
+
+For `POST /alerts/{id}/assign`, `expected_assigned_to_id` uses
+`model_fields_set` semantics:
+
+* omitted -> backward-compatible unconditional assignment;
+* explicit `null` -> succeeds only when the alert is currently unassigned (else 409);
+* UUID string -> succeeds only when the current assignee matches (else 409).
 
 ## Deprecated
 

@@ -376,6 +376,38 @@ def set_alert_subject(key: str, user_id: str, username: str = "target") -> Dict[
     }
 
 
+def update_alert_live(key: str, risk_level: str, detection_reason: str) -> Dict[str, Any]:
+    """Update live alert fields on a suite-owned alert (never modifies snapshots)."""
+    from sqlalchemy import text
+
+    alert_id = _resolve_alert_id(key)
+    engine = _engine()
+    try:
+        with engine.begin() as connection:
+            updated = connection.execute(
+                text(
+                    "UPDATE alerts SET risk_level = :risk_level, "
+                    "detection_reason = :reason, updated_at = now() "
+                    "WHERE id = :alert_id AND notes = :marker RETURNING id"
+                ),
+                {
+                    "alert_id": alert_id,
+                    "risk_level": risk_level,
+                    "reason": detection_reason,
+                    "marker": E2E_MARKER,
+                },
+            ).fetchone()
+    finally:
+        engine.dispose()
+
+    return {
+        "alert_id": alert_id,
+        "risk_level": risk_level,
+        "detection_reason": detection_reason,
+        "updated": bool(updated),
+    }
+
+
 def delete_alert(key: str) -> Dict[str, Any]:
     """Remove an alert this suite owns.
 
@@ -866,6 +898,14 @@ def main(argv: Optional[list] = None) -> int:
     subject.add_argument("--user-id", required=True)
     subject.add_argument("--username", default="target")
 
+    live = sub.add_parser(
+        "update-alert-live",
+        help="update live risk_level and detection_reason on a suite-owned alert",
+    )
+    live.add_argument("--key", required=True)
+    live.add_argument("--risk", required=True)
+    live.add_argument("--reason", required=True)
+
     gate = sub.add_parser(
         "set-mfa-gate", help="arm or clear the one-time MFA gate of an account"
     )
@@ -924,6 +964,8 @@ def main(argv: Optional[list] = None) -> int:
         result = delete_alert(args.key)
     elif args.command == "set-alert-subject":
         result = set_alert_subject(args.key, args.user_id, args.username)
+    elif args.command == "update-alert-live":
+        result = update_alert_live(args.key, args.risk, args.reason)
     elif args.command == "set-mfa-gate":
         result = set_detection_mfa_gate(args.username, args.armed == "true")
     elif args.command == "reset-rate-limits":

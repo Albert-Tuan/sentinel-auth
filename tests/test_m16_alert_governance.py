@@ -1141,3 +1141,215 @@ class TestInv24ProtectedBehaviour:
     def test_an_unknown_status_filter_is_400(self, client, db, analyst):
         resp = _call(client, "GET", "/api/v1/alerts?status=escalated", analyst, db)
         assert resp.status_code == 400
+
+    def test_security_admin_cannot_read_investigations_or_reviews(self, client, db, alert):
+        """M16-R3 (R3-04): SECURITY_ADMIN is NOT a SOC/Manager alert reader."""
+        admin = _make_user(db, "m16_admin_reader", ("USER", "SECURITY_ADMIN"))
+        assert _call(client, "GET", f"/api/v1/alerts/{alert.id}", admin, db).status_code == 403
+        assert _call(
+            client, "GET", f"/api/v1/alerts/{alert.id}/investigations", admin, db
+        ).status_code == 403
+        assert _call(
+            client, "GET", f"/api/v1/alerts/{alert.id}/reviews", admin, db
+        ).status_code == 403
+
+
+# =============================================================================
+# M16-R3 - conditional assignment (R3-02) & CORS/headers contract (R3-03)
+# =============================================================================
+
+class TestR3ConditionalAssignmentAndHeaders:
+    def test_assign_expecting_null_succeeds_when_unassigned_and_fails_409_when_assigned(
+        self, client, db, alert, analyst, analyst2
+    ):
+        target = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst.id).first()
+        target2 = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst2.id).first()
+        # First assign expecting null on an unassigned alert -> 200.
+        first = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst, db,
+            {"assigned_to_id": str(target.id), "expected_assigned_to_id": None},
+        )
+        assert first.status_code == 200, first.json()
+        assert first.json()["assigned_to_id"] == str(target.id)
+
+        # Second assign explicitly expecting null when already assigned -> 409!
+        conflict = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst2, db,
+            {"assigned_to_id": str(target2.id), "expected_assigned_to_id": None},
+        )
+        assert conflict.status_code == 409, conflict.json()
+        db.expire_all()
+        assert str(db.query(Alert).get(alert.id).assigned_to_id) == str(target.id)
+
+    def test_assign_omitting_expected_assigned_to_id_stays_backward_compatible(
+        self, client, db, alert, analyst, analyst2
+    ):
+        target = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst.id).first()
+        target2 = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst2.id).first()
+        assert _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst, db,
+            {"assigned_to_id": str(target.id)},
+        ).status_code == 200
+        # Legacy client omits expected_assigned_to_id entirely -> allowed.
+        second = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst2, db,
+            {"assigned_to_id": str(target2.id)},
+        )
+        assert second.status_code == 200, second.json()
+        assert second.json()["assigned_to_id"] == str(target2.id)
+
+    def test_assign_with_stale_uuid_is_409(
+        self, client, db, alert, analyst, analyst2
+    ):
+        target = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst.id).first()
+        target2 = db.query(SocAnalyst).filter(SocAnalyst.user_id == analyst2.id).first()
+        assert _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst, db,
+            {"assigned_to_id": str(target.id), "expected_assigned_to_id": None},
+        ).status_code == 200
+        stale = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/assign", analyst2, db,
+            {
+                "assigned_to_id": str(target2.id),
+                "expected_assigned_to_id": str(uuid.uuid4()),
+            },
+        )
+        assert stale.status_code == 409, stale.json()
+
+    def test_action_response_headers_and_refusal_replay_reason(
+        self, client, db, analyst, core_receiver
+    ):
+        admin = _make_user(db, "m16_r3_last_admin", ("USER", "SECURITY_ADMIN"))
+        attempt = LoginAttempt(
+            event_id=uuid.uuid4(),
+            user_id=admin.id,
+            username_attempted=admin.username,
+            outcome="success",
+            timestamp=datetime.now(timezone.utc),
+        )
+        db.add(attempt)
+        db.flush()
+        admin_alert = Alert(login_attempt_id=attempt.id, status="open", risk_level="critical")
+        db.add(admin_alert)
+        db.commit()
+
+        op = f"op-{uuid.uuid4()}"
+        first = _call(
+            client, "POST", f"/api/v1/alerts/{admin_alert.id}/actions",
+            analyst, db, {"action": "LOCK_USER", "reason": "d11", "operation_id": op},
+        )
+        assert first.status_code == 409
+        assert first.headers.get("X-Sentinel-Operation-Id") == op
+        assert first.headers.get("X-Sentinel-Operation-State") == "refused"
+        assert first.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+
+        replay = _call(
+            client, "POST", f"/api/v1/alerts/{admin_alert.id}/actions",
+            analyst, db, {"action": "LOCK_USER", "reason": "d11", "operation_id": op},
+        )
+        assert replay.status_code == 409
+        assert replay.headers.get("X-Sentinel-Operation-Id") == op
+        assert replay.headers.get("X-Sentinel-Operation-State") == "refused"
+        assert replay.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+
+    def test_action_200_sets_operation_headers_for_applied_and_already_applied(
+        self, client, db, alert, analyst, core_receiver
+    ):
+        op = f"op-{uuid.uuid4()}"
+        first = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            analyst, db, {"action": "REVOKE_SESSIONS", "reason": "x", "operation_id": op},
+        )
+        assert first.status_code == 200
+        assert first.headers.get("X-Sentinel-Operation-Id") == op
+        assert first.headers.get("X-Sentinel-Operation-State") in ("applied", "already_applied")
+        assert first.json()["operation_state"] == first.headers.get("X-Sentinel-Operation-State")
+
+        replay = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            analyst, db, {"action": "REVOKE_SESSIONS", "reason": "x", "operation_id": op},
+        )
+        assert replay.status_code == 200
+        assert replay.headers.get("X-Sentinel-Operation-Id") == op
+        assert replay.headers.get("X-Sentinel-Operation-State") == "already_applied"
+        assert replay.json()["operation_state"] == "already_applied"
+        assert replay.json()["details"]["deduplicated"] is True
+
+    def test_cors_exposes_sentinel_operation_headers_for_allowlisted_origin_only(self):
+        from fastapi import FastAPI
+        from fastapi.responses import JSONResponse
+        from fastapi.testclient import TestClient
+        from app.cors_config import EXPOSED_HEADERS, install_cors_middleware
+
+        mini = FastAPI()
+        install_cors_middleware(mini, ["https://soc.example.test"])
+
+        @mini.post("/probe")
+        def _probe():
+            return JSONResponse(
+                {"ok": True},
+                headers={
+                    "X-Sentinel-Operation-Id": "op-12345678",
+                    "X-Sentinel-Operation-State": "refused",
+                    "X-Sentinel-Refusal-Reason": "LAST_ACTIVE_ADMIN",
+                },
+            )
+
+        tc = TestClient(mini)
+        # Allow-listed cross-origin receives expose-headers and exact origin.
+        allowed = tc.post("/probe", headers={"Origin": "https://soc.example.test"})
+        assert allowed.headers.get("access-control-allow-origin") == "https://soc.example.test"
+        exposed = {
+            h.strip().lower()
+            for h in (allowed.headers.get("access-control-expose-headers") or "").split(",")
+            if h.strip()
+        }
+        for header in EXPOSED_HEADERS:
+            assert header.lower() in exposed, exposed
+
+        # Disallowed origin does not receive access-control-allow-origin.
+        disallowed = tc.post("/probe", headers={"Origin": "https://evil.example.test"})
+        assert "access-control-allow-origin" not in {
+            k.lower() for k in disallowed.headers.keys()
+        }
+
+        # Same-origin (no Origin header) still receives the headers directly.
+        same = tc.post("/probe")
+        assert same.headers.get("X-Sentinel-Operation-State") == "refused"
+        assert same.headers.get("X-Sentinel-Refusal-Reason") == "LAST_ACTIVE_ADMIN"
+
+    def test_unexpected_integrity_error_rolls_back_and_skips_core(
+        self, client, db, alert, analyst, monkeypatch
+    ):
+        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.orm import Session as _OrmSession
+        from app import internal_client
+        from app.models import AlertActionOperation
+
+        called = {"n": 0}
+
+        async def _no_core(*a, **k):
+            called["n"] += 1
+            raise AssertionError("Core must not be called")
+
+        monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _no_core)
+        real_flush = _OrmSession.flush
+
+        class _FakeErr(Exception):
+            pass
+
+        def _boom(self, *a, **k):
+            if any(isinstance(o, AlertActionOperation) for o in self.new):
+                raise IntegrityError("INSERT", {}, _FakeErr("CHECK constraint failed: other"))
+            return real_flush(self, *a, **k)
+
+        monkeypatch.setattr(_OrmSession, "flush", _boom)
+        op = f"op-{uuid.uuid4()}"
+        resp = _call(
+            client, "POST", f"/api/v1/alerts/{alert.id}/actions",
+            analyst, db, {"action": "REQUIRE_MFA", "reason": "x", "operation_id": op},
+        )
+        assert resp.status_code == 500
+        assert called["n"] == 0
+        assert db.query(AlertActionOperation).filter_by(operation_id=op).first() is None
+        assert db.query(AlertTimeline).filter_by(operation_id=op).count() == 0

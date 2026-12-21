@@ -29,15 +29,36 @@ deterministic interleaving:
 | failure during closure | no false review, status `pending_review` |
 | history across rounds | round 1 unchanged when round 2 is submitted |
 
-## 3. Operation identity
+## 3. Operation identity, lease & fencing token (M16-R3)
 
-The idempotency key is `alert:{alert_id}:action:{operation_id}`, minted by the
-client for one logical operation (or by the server for a fresh request).
+Mutable claim ownership lives in `alert_action_operations` (Detection DB),
+separating execution leases from the append-only `alert_timeline` audit trail:
 
-* Replaying a COMPLETED operation is a no-op (`already_applied`).
-* Reusing an id for a DIFFERENT action is a 409.
-* An `unknown` (504) outcome keeps the id: the retry converges instead of
-  enforcing twice.
+1. **Phase 1 (Atomic Claim):** inserts `(alert_id, operation_id)` with
+   `state = 'in_progress'`, `claim_token = 1`, `owner_id`, and
+   `lease_expires_at` (TTL). For `unknown` or expired `in_progress` leases,
+   acquires ownership via Compare-And-Swap (`UPDATE ... SET claim_token =
+   claim_token + 1 ... WHERE state = 'unknown' OR (state = 'in_progress' AND
+   lease_expires_at <= now)`). Only SQLSTATE `23505` on the exact unique
+   constraints (`uq_alert_action_operations_key` /
+   `uq_alert_timeline_operation`) is treated as a duplicate registration; any
+   other `IntegrityError` rolls back, writes no attempt, skips Core, and returns
+   a safe 500. Phase 1 commits and releases all DB locks before Phase 2.
+2. **Phase 2 (Core HTTP Call):** calls Core with
+   `idempotency_key = alert:{alert_id}:action:{operation_id}` and NO Detection
+   row lock held.
+3. **Phase 3 (Fenced Finalize):** updates conditionally
+   `WHERE claim_token = :token AND owner_id = :owner AND state = 'in_progress'`.
+   If `rowcount == 0` (stale/zombie worker whose lease expired and was taken
+   over), it writes NO timeline event, never regresses a terminal state back to
+   `unknown`, and returns the authoritative state.
+
+* Replaying a COMPLETED operation is a no-op (`already_applied`, `deduplicated`).
+* Reusing an id for a DIFFERENT action/target is a `409 operation_conflict`.
+* Replaying a REFUSED operation returns `409 refused` and preserves
+  `X-Sentinel-Refusal-Reason` (e.g. `LAST_ACTIVE_ADMIN`).
+* An active lease returns `409 in_progress`; a lost response (`504 unknown`)
+  keeps the id so the retry converges instead of enforcing twice.
 
 ## 4. Enforcement outcomes
 

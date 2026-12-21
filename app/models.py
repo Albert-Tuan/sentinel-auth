@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -1159,6 +1160,68 @@ class AlertReview(Base):
     residual_risk_accepted: Mapped[bool] = Column(Boolean, nullable=False, default=False)
     reviewed_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
     created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+
+class AlertActionOperation(Base):
+    """M16-R3: durable lease and monotonic fencing-token claim per action op.
+
+    Separates mutable claim/lease ownership from the append-only
+    ``alert_timeline`` audit trail.  ``claim_token`` monotonically increases on
+    every claim takeover, and finalization uses conditional Compare-And-Swap
+    (``WHERE claim_token = :expected AND owner_id = :owner AND state =
+    'in_progress'``) so a stale worker can never overwrite a terminal state or
+    emit a duplicate ``action_applied`` event.
+    """
+    __tablename__ = "alert_action_operations"
+    __table_args__ = (
+        UniqueConstraint("alert_id", "operation_id", name="uq_alert_action_operations_key"),
+        CheckConstraint(
+            "action IN ('REQUIRE_MFA', 'REVOKE_SESSIONS', 'LOCK_USER', 'FORCE_LOGOUT')",
+            name="chk_alert_action_operations_action",
+        ),
+        CheckConstraint(
+            "state IN ('in_progress', 'applied', 'refused', 'failed', 'unknown')",
+            name="chk_alert_action_operations_state",
+        ),
+        CheckConstraint("claim_token >= 1", name="chk_alert_action_operations_claim_token"),
+        CheckConstraint(
+            "(state = 'in_progress' AND lease_expires_at IS NOT NULL AND owner_id IS NOT NULL)"
+            " OR state <> 'in_progress'",
+            name="chk_alert_action_operations_lease",
+        ),
+        Index("idx_alert_action_operations_alert", "alert_id", "created_at"),
+        Index(
+            "idx_alert_action_operations_state_lease",
+            "state",
+            "lease_expires_at",
+            postgresql_where=text("state = 'in_progress'"),
+            sqlite_where=text("state = 'in_progress'"),
+        ),
+    )
+
+    id: Mapped[str] = Column(uuid_type(), primary_key=True, default=uuid4)
+    alert_id: Mapped[str] = Column(
+        uuid_type(), ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False
+    )
+    operation_id: Mapped[str] = Column(Text, nullable=False)
+    action: Mapped[str] = Column(Text, nullable=False)
+    # cross-DB: references users.id in core-db
+    target_user_id: Mapped[str] = Column(uuid_type(), nullable=False)
+    request_hash: Mapped[str] = Column(Text, nullable=False)
+    state: Mapped[str] = Column(Text, nullable=False, default="in_progress")
+    claim_token: Mapped[int] = Column(BigInteger, nullable=False, default=1)
+    owner_id: Mapped[Optional[str]] = Column(Text, nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
+    refusal_reason: Mapped[Optional[str]] = Column(Text, nullable=True)
+    refusal_detail: Mapped[Optional[str]] = Column(Text, nullable=True)
+    response_status: Mapped[Optional[str]] = Column(Text, nullable=True)
+    result_details: Mapped[Optional[dict]] = Column(JSON, nullable=True)
+    error_detail: Mapped[Optional[str]] = Column(Text, nullable=True)
+    created_at: Mapped[datetime] = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+    updated_at: Mapped[datetime] = Column(
+        DateTime(timezone=True), nullable=False, default=now_utc, onupdate=now_utc
+    )
+    completed_at: Mapped[Optional[datetime]] = Column(DateTime(timezone=True), nullable=True)
 
 
 # =============================================================================

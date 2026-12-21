@@ -18,11 +18,12 @@
 | MD-2 | An `insufficient_evidence` conclusion requires `residual_risk_accepted`. | it closes an alert without asserting an attack or a benign cause; the Manager must say so explicitly |
 | MD-3 | No DB trigger for immutability. | the application never updates the record, and a trigger would add a hidden failure mode; the acceptance suite proves the freeze |
 | MD-4 | A unique review per investigation is a database constraint, not a service check. | it survives concurrency and any future code path |
+| MD-5 | Protective-action execution leases live in `alert_action_operations` with monotonic `claim_token` fencing (Detection: 12 → 13 tables, legacy: 28 → 29). | keeps `alert_timeline` strictly append-only while guaranteeing atomic CAS takeover and stale-worker fencing |
 
 ## Rollback
 
 The migration's documented rollback restores the 4-state CHECK and drops
-`alert_reviews` / `alert_investigations`. It is only safe when no governed
+`alert_action_operations` / `alert_reviews` / `alert_investigations`. It is only safe when no governed
 alert exists (every closed alert would otherwise lose its review history). The
 additive columns on `alerts` are intentionally left in place: dropping them
 would destroy an audit trail.

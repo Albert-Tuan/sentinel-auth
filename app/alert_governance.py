@@ -142,6 +142,7 @@ def lock_alert(db: OrmSession, alert_id: UUID) -> Alert:
     alert = (
         db.query(Alert)
         .filter(Alert.id == alert_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -353,13 +354,18 @@ def acknowledge(db: OrmSession, ctx: AuthContext, alert_id: UUID, notes: Optiona
     return alert
 
 
+#: Sentinel distinguishing "expected_assigned_to_id omitted" (legacy clients)
+#: from an explicit ``null`` ("I expect the alert to be unassigned").
+UNSET = object()
+
+
 def assign(
     db: OrmSession,
     ctx: AuthContext,
     alert_id: UUID,
     assigned_to_id: str,
     notes: Optional[str],
-    expected_assigned_to_id: Optional[str] = None,
+    expected_assigned_to_id: Any = UNSET,
 ) -> Alert:
     """Assign / reassign an alert to an eligible active SOC analyst.
 
@@ -369,16 +375,21 @@ def assign(
     alert is terminal.  A submitted investigation keeps its own authorship, so
     reassignment never rewrites it.
 
-    M16 (F-M16-05B): ``expected_assigned_to_id`` is the optimistic-concurrency
-    token.  When the caller supplies it and the alert's assignment has since
-    changed, the request is a 409 - a blind overwrite would silently steal the
-    alert from the analyst who just took it.  The check runs on the LOCKED row,
-    so two concurrent assignments cannot both pass it.
+    M16-R3 (R3-02): ``expected_assigned_to_id`` distinguishes three cases via
+    ``UNSET`` (mirroring Pydantic ``model_fields_set``):
+
+    * ``UNSET`` (field omitted) -> legacy compatibility, no precondition check;
+    * ``None`` (explicit JSON ``null``) -> succeeds only if currently unassigned;
+    * UUID string -> succeeds only if currently assigned to that exact analyst.
+
+    The check runs on the freshly re-read LOCKED row (``populate_existing`` +
+    ``FOR UPDATE``), so two concurrent assignments with the same expectation
+    cannot both succeed.
     """
     alert = lock_alert(db, alert_id)
-    if expected_assigned_to_id is not None:
+    if expected_assigned_to_id is not UNSET:
         current = _as_str(alert.assigned_to_id)
-        expected = expected_assigned_to_id or None
+        expected = None if expected_assigned_to_id is None else (str(expected_assigned_to_id) or None)
         if current != expected:
             raise HTTPException(
                 status_code=409,

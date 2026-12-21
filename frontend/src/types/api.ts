@@ -105,6 +105,7 @@ export const TimelineEventType = {
   action_attempted: 'action_attempted',
   action_applied: 'action_applied',
   action_refused: 'action_refused',
+  action_failed: 'action_failed',
   action_unknown: 'action_unknown',
 } as const
 export type TimelineEventType = (typeof TimelineEventType)[keyof typeof TimelineEventType]
@@ -497,6 +498,8 @@ export interface AlertActionResponse {
   enforcement?: string | null
   /** Reuse this id to retry the same logical operation. */
   operation_id?: string | null
+  /** `applied` | `already_applied` | `in_progress` | `refused` | `failed` | `unknown` | `operation_conflict`. */
+  operation_state?: string | null
 }
 
 // ---------------------------------------------------------------------------
