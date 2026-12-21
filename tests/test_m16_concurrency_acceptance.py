@@ -19,6 +19,7 @@ transaction - never a sleep.
 """
 from __future__ import annotations
 
+import asyncio
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -940,7 +941,7 @@ def test_route_two_concurrent_first_requests_execute_once(
             call_num = calls["n"]
         if call_num == 1:
             entered.set()
-            assert release.wait(timeout=15), "worker A was never released"
+            assert await asyncio.to_thread(release.wait, 15), "worker A was never released"
         return await real(*a, **k)
 
     monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _gated_core)
@@ -1159,7 +1160,7 @@ def test_route_two_concurrent_retries_after_504_execute_once(
             call_num = calls["n"]
         if call_num == 1:
             entered.set()
-            assert release.wait(timeout=15), "worker A was never released"
+            assert await asyncio.to_thread(release.wait, 15), "worker A was never released"
         return await real(*a, **k)
 
     monkeypatch.setattr(internal_client, "enforce_action_in_core_detailed", _gated_core)
@@ -1311,7 +1312,7 @@ def test_route_stale_worker_after_lease_takeover_cannot_regress_final_state(
             num = calls["n"]
         if num == 1:
             a_entered.set()
-            assert a_release.wait(timeout=15), "stale worker A was never released"
+            assert await asyncio.to_thread(a_release.wait, 15), "stale worker A was never released"
             return internal_client.ActionOutcome(
                 error="core_unreachable:ReadTimeout", uncertain=True
             )

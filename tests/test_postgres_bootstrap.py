@@ -195,7 +195,7 @@ class TestSchemaBootstrap:
         assert result.fetchone() is not None, "policies.updated_at is missing"
 
     def test_all_required_triggers_exist(self, db: Connection):
-        """All 9 update_at triggers are created."""
+        """All 10 updated_at triggers are created."""
         result = db.execute(
             text(
                 "SELECT trigger_name, event_object_table "
@@ -206,6 +206,7 @@ class TestSchemaBootstrap:
         )
         actual = {(row[0], row[1]) for row in result}
         expected = {
+            ("trg_alert_action_operations_updated_at", "alert_action_operations"),
             ("trg_alerts_updated_at", "alerts"),
             ("trg_login_attempts_updated_at", "login_attempts"),
             ("trg_mfa_transactions_updated_at", "mfa_transactions"),
