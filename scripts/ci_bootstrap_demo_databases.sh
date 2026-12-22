@@ -4,8 +4,8 @@
 # Provisions the three DISPOSABLE CI demo databases the M13 fixture tests
 # need:
 #
-#   sentinel_core_ci_demo      <- infra/postgres/schema-core-v3.3.sql
-#   sentinel_detection_ci_demo <- infra/postgres/schema-detection-v3.3.sql
+#   sentinel_core_ci_demo      <- infra/postgres/schema-core-v3.4.sql
+#   sentinel_detection_ci_demo <- infra/postgres/schema-detection-v3.4.sql
 #   sentinel_ml_ci_demo        <- infra/postgres/schema-ml-service-v3.3.sql
 #
 # ============================================================================
@@ -329,8 +329,8 @@ main() {
 
     local schema_file
     for schema_file in \
-        "schema-core-v3.3.sql" \
-        "schema-detection-v3.3.sql" \
+        "schema-core-v3.4.sql" \
+        "schema-detection-v3.4.sql" \
         "schema-ml-service-v3.3.sql"
     do
         [ -f "${SCHEMA_DIR}/${schema_file}" ] \
@@ -388,8 +388,8 @@ main() {
     done
 
     # --- Load the canonical schemas ---------------------------------------
-    load_schema "sentinel_core_ci_demo"      "schema-core-v3.3.sql"
-    load_schema "sentinel_detection_ci_demo" "schema-detection-v3.3.sql"
+    load_schema "sentinel_core_ci_demo"      "schema-core-v3.4.sql"
+    load_schema "sentinel_detection_ci_demo" "schema-detection-v3.4.sql"
     load_schema "sentinel_ml_ci_demo"        "schema-ml-service-v3.3.sql"
 
     # --- Verify the topology ----------------------------------------------
@@ -400,13 +400,13 @@ main() {
     ml_views="$(count_views "sentinel_ml_ci_demo")"
 
     log "sentinel_core_ci_demo:      ${core_tables} base tables (expected 13)"
-    log "sentinel_detection_ci_demo: ${detection_tables} base tables (expected 7)"
+    log "sentinel_detection_ci_demo: ${detection_tables} base tables (expected 10)"
     log "sentinel_ml_ci_demo:        ${ml_tables} base tables (expected 3), ${ml_views} view(s) (expected 1)"
 
     [ "${core_tables}" -eq 13 ] \
         || fail "sentinel_core_ci_demo has ${core_tables} base tables, expected 13"
-    [ "${detection_tables}" -eq 7 ] \
-        || fail "sentinel_detection_ci_demo has ${detection_tables} base tables, expected 7"
+    [ "${detection_tables}" -eq 10 ] \
+        || fail "sentinel_detection_ci_demo has ${detection_tables} base tables, expected 10"
     [ "${ml_tables}" -eq 3 ] \
         || fail "sentinel_ml_ci_demo has ${ml_tables} base tables, expected 3"
     [ "${ml_views}" -ge 1 ] \

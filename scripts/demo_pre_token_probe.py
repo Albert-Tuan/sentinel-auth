@@ -632,16 +632,17 @@ def _ensure_demo_policy_active(detection_url: URL) -> PolicySnapshot:
 
             now = datetime.now(timezone.utc)
             if current is not None:
+                # M15: status and is_active must agree (CHECK constraint).
                 connection.execute(
                     text(
-                        "UPDATE policies SET is_active = FALSE, "
+                        "UPDATE policies SET is_active = FALSE, status = 'superseded', "
                         "deactivated_at = :now WHERE id = :id"
                     ),
                     {"now": now, "id": current[0]},
                 )
             connection.execute(
                 text(
-                    "UPDATE policies SET is_active = TRUE, "
+                    "UPDATE policies SET is_active = TRUE, status = 'active', "
                     "activated_at = :now, deactivated_at = NULL WHERE id = :id"
                 ),
                 {"now": now, "id": demo[0]},
@@ -695,7 +696,7 @@ def _restore_active_policy(
             # The demo policy goes out of service — and ONLY it.
             connection.execute(
                 text(
-                    "UPDATE policies SET is_active = FALSE, "
+                    "UPDATE policies SET is_active = FALSE, status = 'superseded', "
                     "deactivated_at = :now WHERE id = :id AND is_active IS TRUE"
                 ),
                 {"now": datetime.now(timezone.utc), "id": demo_id},
@@ -706,7 +707,7 @@ def _restore_active_policy(
                 # the metadata it carried.
                 connection.execute(
                     text(
-                        "UPDATE policies SET is_active = TRUE, "
+                        "UPDATE policies SET is_active = TRUE, status = 'active', "
                         "activated_at = :activated_at, "
                         "deactivated_at = :deactivated_at WHERE id = :id"
                     ),

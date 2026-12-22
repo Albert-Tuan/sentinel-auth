@@ -55,6 +55,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 #: the id of a fixture row without reading the manifest.
 FIXTURE_NAMESPACE = uuid.UUID("6f9619ff-8b86-d011-b42d-00cf4fc964ff")
 
+#: The source IP of the device-trust account.  The seed records this
+#: address as the account's first appearance, and the scenario sends it
+#: on every run, so the account's IP history never jumps — an account
+#: that suddenly appears from a second address trips the ``imposible_ip``
+#: rule and the trusted-device request is refused.
+DEVICE_TRUST_IP = "198.51.100.62"
+
 def _resolve_otp_log(value: str) -> Path:
     """Resolve the OTP log path the way the demo stack does.
 
@@ -161,6 +168,8 @@ DEMO_PASSWORD_ENV = {
     "analyst": "DEMO_ANALYST_PASSWORD",
     "admin": "DEMO_ADMIN_PASSWORD",
     "manager": "DEMO_MANAGER_PASSWORD",
+    # The device-trust account reuses the plain user's password.
+    "device": "DEMO_USER_PASSWORD",
 }
 DEFAULT_DEMO_PASSWORD = "DemoPass!2026"
 
@@ -466,6 +475,9 @@ class Context:
         #: of the objects the scenarios create, so a re-run never
         #: collides with the objects of an earlier run.
         self.run_stamp = f"{int(time.time())}-{os.getpid()}"
+        #: The numeric part of the stamp, so a scenario can derive a
+        #: stable per-run source IP from it.
+        self.run_stamp_int = int(time.time()) % 100000
 
     def _username_of_subject(self, user_id: str) -> str:
         """The username of a subject id, from the fixture manifest."""
@@ -602,12 +614,21 @@ class Context:
             engine.dispose()
 
     def _clear_detection_mfa(self, user_id: str) -> None:
-        """Disarm the one-time MFA gate of an account.
+        """Disarm the MFA gates of an account.
 
         Some flows — the trusted-device request in particular — refuse to
-        run while the account is gated by a one-time MFA requirement.  The
-        gate is cleared here so the scenario can exercise the flow; the
-        scenario that needs the gate arms it again explicitly.
+        run while the account is gated by an MFA requirement.  TWO gates
+        can hold it:
+
+        * ``admin_mfa_required`` — a standing requirement an administrator
+          toggles on the account.  An admin who toggled it during an
+          earlier session leaves it on, and the trusted-device request
+          then refuses with 409 long after the toggle is forgotten.
+        * ``detection_mfa_once`` — the one-time gate the ``REQUIRE_MFA``
+          protective action sets.
+
+        Both are cleared here so the scenario can exercise the flow.  The
+        scenario that needs a gate arms it again explicitly.
         """
         self._write_detection_mfa(user_id, False)
 
@@ -630,7 +651,14 @@ class Context:
         self._write_detection_mfa(user_id, True)
 
     def _write_detection_mfa(self, user_id: str, armed: bool) -> None:
-        """Set or clear the one-time MFA gate of an account."""
+        """Set or clear the one-time MFA gate of an account.
+
+        Only ``detection_mfa_once`` is written: the standing
+        ``admin_mfa_required`` requirement is an administrator's decision
+        and the scenarios must not silently undo it — EXCEPT when the
+        scenario explicitly disarms the gates, where a forgotten toggle
+        from an earlier session would otherwise block the flow forever.
+        """
         url = _demo_database_url("CORE_DATABASE_URL")
         if not url:
             self.report.info(
@@ -648,10 +676,16 @@ class Context:
             with engine.begin() as connection:
                 connection.execute(
                     text(
-                        "UPDATE users SET detection_mfa_once = :armed "
+                        "UPDATE users SET detection_mfa_once = :armed, "
+                        "admin_mfa_required = CASE WHEN :clear_admin THEN false "
+                        "ELSE admin_mfa_required END "
                         "WHERE id = :user_id"
                     ),
-                    {"armed": armed, "user_id": user_id},
+                    {
+                        "armed": armed,
+                        "clear_admin": not armed,
+                        "user_id": user_id,
+                    },
                 )
         except Exception as error:  # noqa: BLE001 — the message must be readable
             self.report.info(f"the one-time MFA gate could not be changed: {error}")
@@ -678,7 +712,7 @@ class Context:
             return {}
         return {"X-Internal-Secret": secret}
 
-    def _post_login(self, username: str, password: str) -> Response:
+    def _post_login(self, username: str, password: str, ip: Optional[str] = None) -> Response:
         """Log in, retrying when the login rate limit answers 429.
 
         The API allows five login attempts per minute and per IP.  The
@@ -690,6 +724,7 @@ class Context:
         failing, and it waits for the FULL window rather than for a
         guess: guessing would make the run flaky.
         """
+        headers = {"X-Forwarded-For": ip} if ip else None
         deadline = time.monotonic() + self.args.login_retry_timeout
         attempt = 0
         while True:
@@ -697,6 +732,7 @@ class Context:
             response = self.api.post(
                 "/api/v1/auth/login",
                 {"username": username, "password": password},
+                headers=headers,
             )
             if response.status != 429:
                 if attempt > 1:
@@ -715,7 +751,7 @@ class Context:
             )
             time.sleep(wait)
 
-    def login(self, key: str) -> str:
+    def login(self, key: str, ip: Optional[str] = None) -> str:
         """Log an account in and return its access token.
 
         The MFA handshake is performed whenever the API asks for one.
@@ -733,7 +769,7 @@ class Context:
         password = self.fixtures.password(key)
 
         offset = self.otp.offset()
-        response = self._post_login(username, password)
+        response = self._post_login(username, password, ip=ip)
         if response.status != 200:
             raise RuntimeError(
                 f"the login of '{username}' failed with {response.status}: {response.raw[:400]}"
@@ -759,6 +795,7 @@ class Context:
         verify = self.api.post(
             "/api/v1/auth/mfa/verify",
             {"session_id": session_id, "mfa_code": code},
+            headers={"X-Forwarded-For": ip} if ip else None,
         )
         if verify.status != 200:
             raise RuntimeError(
@@ -892,21 +929,43 @@ def scenario_b(context: Context) -> None:
     # scenario sends a User-Agent that is unique to this run.  Without
     # that, a second run would find the device of the first run already
     # trusted and the approval would have nothing to approve.
-    password = context.fixtures.password("user")
+    #
+    # The account is ``demo_device``, NOT ``demo_user``.  The trusted-device
+    # endpoint refuses to run while Detection holds the login for an MFA
+    # challenge, and ``demo_user`` deliberately carries failure fixtures
+    # for the SOC scenarios — so it is a HIGH-risk account by design and
+    # could never complete this flow.  The dedicated account is clean.
+    password = context.fixtures.password("device")
     user_agent = f"M13-Scenario-B/{context.run_stamp}"
 
+    # The whole device flow runs from ONE source IP — and that IP is the
+    # SAME on every run.
+    #
+    # Detection scores every login by the account's IP history.  The
+    # account's first appearance was from the seed's IP, so a first
+    # request from a DIFFERENT address looks like a sudden IP change and
+    # trips the ``imposible_ip`` rule — the pending request is then
+    # refused with 409.
+    #
+    # The IP therefore must not vary per run either: a second run from a
+    # different address would be exactly the same "sudden change" the
+    # rule looks for.  One fixed address keeps the account's IP history
+    # flat for the whole life of the demo database.
+    device_ip = DEVICE_TRUST_IP
+    device_headers = {"User-Agent": user_agent, "X-Forwarded-For": device_ip}
+
     # The pending-device request refuses to run while the account is
-    # gated by a one-time MFA requirement, so the gate is cleared first.
-    context._clear_detection_mfa(context.fixtures.user_id("user"))
+    # gated by an MFA requirement, so the gates are cleared first.
+    context._clear_detection_mfa(context.fixtures.user_id("device"))
 
     pending = context.api.post(
         "/api/v1/devices/pending",
         {
-            "username": context.fixtures.username("user"),
+            "username": context.fixtures.username("device"),
             "password": password,
             "device_name": "m13-scenario-b-phone",
         },
-        headers={"User-Agent": user_agent},
+        headers=device_headers,
     )
     pending_body = pending.body if isinstance(pending.body, dict) else {}
     request_id = str(pending_body.get("request_id") or "")
@@ -933,11 +992,12 @@ def scenario_b(context: Context) -> None:
     if request_id:
         # The approval must come from an existing session of the SAME
         # account that owns the request, so the script logs
-        # ``demo_user`` in to approve it.
-        user_token = context.login("user")
+        # ``demo_device`` in to approve it.
+        user_token = context.login("device", ip=device_ip)
         approve = context.api.post(
             f"/api/v1/devices/pending/{request_id}/approve",
             token=user_token,
+            headers={"X-Forwarded-For": device_ip},
         )
         report.check(
             approve.status in (200, 201),
@@ -958,9 +1018,10 @@ def scenario_b(context: Context) -> None:
             # The completion runs on the NEW device, so it must carry
             # the SAME headers the request was made with: the API
             # derives the fingerprint from them and refuses a mismatch.
+            # The IP must match too — the pending request is bound to it.
             complete = context.api.post(
                 f"/api/v1/devices/pending/{request_id}/complete",
-                headers={"User-Agent": user_agent},
+                headers=device_headers,
             )
             complete_body = complete.body if isinstance(complete.body, dict) else {}
             report.check(

@@ -42,10 +42,18 @@
 import { apiGet, apiPost, apiPut } from '@/lib/api/client'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import type {
+  PolicyActivateRequest,
+  PolicyActivateResponse,
   PolicyConfig,
   PolicyCreateRequest,
   PolicyDetail,
+  PolicyReviewRequest,
+  PolicyReviewResponse,
+  PolicyRevisionsResponse,
+  PolicyReviewsResponse,
   PolicyRule,
+  PolicySubmitRequest,
+  PolicySubmitResponse,
   PolicySummary,
   PolicyUpdateRequest,
 } from '@/types/api'
@@ -95,13 +103,61 @@ export async function updatePolicy(
 }
 
 /**
- * `POST /policies/{policy_id}/activate` — activate the policy.
+ * `POST /policies/{policy_id}/submit` — submit a draft for review.
  *
- * Only ONE policy may be active at a time; the backend deactivates the
+ * Creates ONE immutable revision; the policy becomes `pending_review`.
+ */
+export async function submitPolicy(
+  policyId: string,
+  payload: PolicySubmitRequest,
+): Promise<PolicySubmitResponse> {
+  return apiPost<PolicySubmitResponse>(ENDPOINTS.policies.submit(policyId), payload)
+}
+
+/** `POST /policies/{policy_id}/approve` — a Manager approves the exact revision. */
+export async function approvePolicy(
+  policyId: string,
+  payload: PolicyReviewRequest,
+): Promise<PolicyReviewResponse> {
+  return apiPost<PolicyReviewResponse>(ENDPOINTS.policies.approve(policyId), payload)
+}
+
+/** `POST /policies/{policy_id}/request-changes` — a Manager asks for changes. */
+export async function requestPolicyChanges(
+  policyId: string,
+  payload: PolicyReviewRequest,
+): Promise<PolicyReviewResponse> {
+  return apiPost<PolicyReviewResponse>(
+    ENDPOINTS.policies.requestChanges(policyId),
+    payload,
+  )
+}
+
+/**
+ * `POST /policies/{policy_id}/activate` — activate the EXACT approved revision.
+ *
+ * Only ONE policy may be active at a time; the backend supersedes the
  * current one inside the same transaction.
  */
-export async function activatePolicy(policyId: string): Promise<PolicyDetail> {
-  return apiPost<PolicyDetail>(ENDPOINTS.policies.activate(policyId))
+export async function activatePolicy(
+  policyId: string,
+  payload: PolicyActivateRequest,
+): Promise<PolicyActivateResponse> {
+  return apiPost<PolicyActivateResponse>(ENDPOINTS.policies.activate(policyId), payload)
+}
+
+/** `GET /policies/{policy_id}/revisions` — the immutable revision history. */
+export async function fetchPolicyRevisions(
+  policyId: string,
+): Promise<PolicyRevisionsResponse> {
+  return apiGet<PolicyRevisionsResponse>(ENDPOINTS.policies.revisions(policyId))
+}
+
+/** `GET /policies/{policy_id}/reviews` — the decisions and the governance events. */
+export async function fetchPolicyReviews(
+  policyId: string,
+): Promise<PolicyReviewsResponse> {
+  return apiGet<PolicyReviewsResponse>(ENDPOINTS.policies.reviews(policyId))
 }
 
 export type { PolicyDetail, PolicySummary, PolicyConfig, PolicyRule }

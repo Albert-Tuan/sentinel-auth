@@ -283,10 +283,24 @@ class TestRbacMatrixOverHttp:
         assert response.status_code == 403
 
     def test_a_soc_analyst_cannot_activate_a_policy(self, pg_client):
+        """M14 / D09: the SOC_ANALYST may READ policies but not WRITE them.
+
+        The read of the policy list is what proves the read permission, and
+        the activation attempt is what proves the write permission is
+        still refused.
+        """
         token = self._token(pg_client, "m113_analyst")
-        response = pg_client.get("/api/v1/policies",
-                                 headers={"Authorization": f"Bearer {token}"})
-        assert response.status_code == 403
+        listing = pg_client.get("/api/v1/policies",
+                                headers={"Authorization": f"Bearer {token}"})
+        assert listing.status_code == 200, listing.text
+
+        policy_id = listing.json()[0]["id"] if listing.json() else None
+        if policy_id is not None:
+            activation = pg_client.post(
+                f"/api/v1/policies/{policy_id}/activate",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert activation.status_code == 403, activation.text
 
     def test_a_security_manager_can_read_the_manager_analytics(self, pg_client):
         """The Manager facade is reachable for the SECURITY_MANAGER.

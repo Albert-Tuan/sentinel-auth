@@ -22,6 +22,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status as http_st
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as OrmSession
 
+from app.admin_guard import (
+    LAST_ACTIVE_ADMIN_REASON,
+    _lock_last_admin_guard,
+    guard_lock_user_may_proceed,
+    raise_last_active_admin_conflict,
+)
 from app.db import get_core_db
 from app.internal_auth import verify_internal_secret
 from app.models import AuditLog, Role, Session, User, UserRole
@@ -183,6 +189,33 @@ async def apply_action(
         already_applied = details["sessions_revoked"] == 0
 
     elif action == "LOCK_USER":
+        # --- M14 Final Gate (FG-02, decision D11) -------------------------
+        # D11: LOCK_USER must not lock the LAST active privileged admin
+        # through ANY supported business operation — and the internal
+        # enforcement endpoint IS one of them.  Before D11 this branch wrote
+        # ``user.status = "locked"`` without consulting the guard, so a SOC
+        # request could empty the active-admin population.
+        #
+        # The protocol is the SAME one the IAM endpoints use, against the
+        # SAME advisory-lock key defined by the shared guard:
+        #
+        #   1. take the transaction-scoped advisory lock — FIRST;
+        #   2. refresh the authoritative target account + role state
+        #      UNDER the lock (the guard does this itself);
+        #   3. evaluate the Last Active Admin eligibility under the lock;
+        #   4. a prohibited LOCK_USER is refused with HTTP 409 and NOTHING
+        #      is written — no status change, no ``locked_at``, no session
+        #      revocation, no successful-action evidence;
+        #   5. an eligible lock is applied, sessions are revoked, the
+        #      successful-action evidence and the idempotency bookkeeping
+        #      are persisted, and the transaction is committed.
+        #
+        # The refusal is raised BEFORE the idempotency record is written,
+        # so a refused action is never recorded as successfully applied and
+        # a replay of the same idempotency key cannot bypass the check.
+        _lock_last_admin_guard(db)
+        guard_lock_user_may_proceed(db, user)
+
         already_applied = user.status == "locked"
         if not already_applied:
             user.status = "locked"

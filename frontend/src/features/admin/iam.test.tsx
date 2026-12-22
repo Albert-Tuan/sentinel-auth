@@ -24,6 +24,7 @@ import { apiClient, __resetClientState } from '@/lib/api/client'
 import { __resetStore } from '@/lib/api/tokenStore'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import { renderWithProviders } from '@/test/renderApp'
+import { makeAuthApi } from '@/test/fixtures'
 
 import { AuditLogsPage } from '@/features/admin/pages/AuditLogsPage'
 import { UserManagementPage } from '@/features/admin/pages/UserManagementPage'
@@ -69,7 +70,11 @@ function renderUsers() {
     <Routes>
       <Route path="/admin/users" element={<UserManagementPage />} />
     </Routes>,
-    { initialEntries: ['/admin/users'] },
+    {
+      initialEntries: ['/admin/users'],
+      api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+      signedIn: true,
+    },
   )
 }
 
@@ -78,7 +83,11 @@ function renderAuditLogs() {
     <Routes>
       <Route path="/admin/audit-logs" element={<AuditLogsPage />} />
     </Routes>,
-    { initialEntries: ['/admin/audit-logs'] },
+    {
+      initialEntries: ['/admin/audit-logs'],
+      api: makeAuthApi(['SECURITY_ADMIN', 'USER']),
+      signedIn: true,
+    },
   )
 }
 
@@ -117,13 +126,15 @@ describe('S-10 User Management', () => {
   })
 
   it('grants a role through the confirmation dialog', async () => {
-    mockUsers([makeUser()])
+    // The target holds NO privileged role, so the grant is legal under the
+    // Separation-of-Duties rule (M14, D03) and the dialog sends it.
+    mockUsers([makeUser({ roles: ['USER'] })])
     let body: unknown = null
     mock
       .onPost(ENDPOINTS.admin.userRoles(USER_ID))
       .reply((config) => {
         body = JSON.parse(config.data as string)
-        return [200, makeUser({ roles: ['USER', 'SOC_ANALYST', 'SECURITY_MANAGER'] })]
+        return [200, makeUser({ roles: ['USER', 'SECURITY_MANAGER'] })]
       })
 
     renderUsers()
@@ -143,6 +154,43 @@ describe('S-10 User Management', () => {
 
     await waitFor(() => expect(body).not.toBeNull())
     expect(body).toEqual({ role: 'SECURITY_MANAGER' })
+  })
+
+  it('refuses a conflicting privileged grant and says why (M14, D03)', async () => {
+    // The target already holds SOC_ANALYST.  Granting SECURITY_MANAGER on
+    // top of it would give the account two mutually exclusive privileged
+    // roles; the backend answers 409 for it.  The UI says so BEFORE the
+    // request is sent, and the request is never made.
+    mockUsers([makeUser({ roles: ['USER', 'SOC_ANALYST'] })])
+    let called = false
+    mock.onPost(ENDPOINTS.admin.userRoles(USER_ID)).reply(() => {
+      called = true
+      return [200, makeUser()]
+    })
+
+    renderUsers()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: /cấp vai trò/i }),
+    )
+
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.selectOptions(
+      within(dialog).getByLabelText(/vai trò/i),
+      'SECURITY_MANAGER',
+    )
+
+    // The conflict is explained.
+    expect(
+      await within(dialog).findByText(/đã có vai trò đặc quyền SOC_ANALYST/i),
+    ).toBeInTheDocument()
+
+    // And the confirm button is disabled, so nothing is sent.
+    expect(
+      within(dialog).getByRole('button', { name: /cấp vai trò/i }),
+    ).toBeDisabled()
+
+    await waitFor(() => expect(called).toBe(false))
   })
 
   it('locks the account through the confirmation dialog', async () => {

@@ -99,12 +99,26 @@ class TestDemoSeedDatabaseGuard:
         module.print_manifest()
         payload = json.loads(capsys.readouterr().out)
 
-        # The four demo roles are all present.
-        assert set(payload["users"]) == {"user", "analyst", "admin", "manager"}
+        # The demo accounts are all present.  There are five of them:
+        # the four roles the demo shows — a plain user, the SOC analyst,
+        # the security admin and the security manager — plus the
+        # device-trust account, which exists so the trusted-device flow
+        # has a CLEAN account to run on.
+        assert set(payload["users"]) == {
+            "user",
+            "analyst",
+            "admin",
+            "manager",
+            "device",
+        }
         assert payload["users"]["admin"]["mfa_required"] is True
         assert payload["users"]["user"]["mfa_required"] is False
         assert payload["users"]["analyst"]["roles"] == ["SOC_ANALYST", "USER"]
         assert payload["users"]["manager"]["roles"] == ["SECURITY_MANAGER", "USER"]
+        # The device-trust account carries no MFA requirement and no
+        # privileged role: it must look like an ordinary, clean account.
+        assert payload["users"]["device"]["mfa_required"] is False
+        assert payload["users"]["device"]["roles"] == ["USER"]
 
         # Every alert carries a status and a risk level.
         assert payload["alerts"]

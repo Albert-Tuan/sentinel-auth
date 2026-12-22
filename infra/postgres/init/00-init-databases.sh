@@ -90,8 +90,8 @@ create_db_if_missing "$ML_DB"
 echo ""
 echo "[init] Loading schemas..."
 
-run_sql "$CORE_DB"      "$SCHEMA_DIR/schema-core-v3.3.sql"
-run_sql "$DETECTION_DB" "$SCHEMA_DIR/schema-detection-v3.3.sql"
+run_sql "$CORE_DB"      "$SCHEMA_DIR/schema-core-v3.4.sql"
+run_sql "$DETECTION_DB" "$SCHEMA_DIR/schema-detection-v3.4.sql"
 run_sql "$ML_DB"       "$SCHEMA_DIR/schema-ml-service-v3.3.sql"
 
 echo ""
@@ -104,12 +104,12 @@ ml_tables=$(count_base_tables "$ML_DB")
 ml_views=$(count_views "$ML_DB")
 
 echo "[init] sentinel_core:       $core_tables base tables (expected 13)"
-echo "[init] sentinel_detection:  $detection_tables base tables (expected 7)"
+echo "[init] sentinel_detection:  $detection_tables base tables (expected 10)"
 echo "[init] sentinel_ml:        $ml_tables base tables (expected 3)"
 echo "[init] sentinel_ml views:  $ml_views (expected 1 — local_ml_stats)"
 
 if [[ "$core_tables" -eq 13 ]] && \
-   [[ "$detection_tables" -eq 7 ]] && \
+   [[ "$detection_tables" -eq 10 ]] && \
    [[ "$ml_tables" -eq 3 ]] && \
    [[ "$ml_views" -ge 1 ]]; then
     echo "[init] ====================="

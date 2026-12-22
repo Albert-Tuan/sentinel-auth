@@ -49,7 +49,7 @@ function GuardedApp() {
       <Route path={PATHS.forbidden} element={<div>Forbidden</div>} />
       <Route element={<RequireAuth />}>
         <Route path={PATHS.home} element={<div>Home</div>} />
-        <Route element={<RequireRole section="admin" />}>
+        <Route element={<RequireRole section="admin-users" />}>
           <Route path={PATHS.adminUsers} element={<div>User admin</div>} />
         </Route>
         <Route element={<RequireRole section="manager" />}>

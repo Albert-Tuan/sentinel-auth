@@ -22,6 +22,7 @@ import { apiClient, __resetClientState } from '@/lib/api/client'
 import { __resetStore } from '@/lib/api/tokenStore'
 import { ENDPOINTS } from '@/lib/api/endpoints'
 import { renderWithProviders } from '@/test/renderApp'
+import { makeAuthApi } from '@/test/fixtures'
 
 import { AlertDetailPage } from '@/features/alerts/pages/AlertDetailPage'
 
@@ -122,7 +123,10 @@ function renderDetail() {
     <Routes>
       <Route path="/alerts/:alertId" element={<AlertDetailPage />} />
     </Routes>,
-    { initialEntries: [`/alerts/${ALERT_ID}`] },
+    {
+      initialEntries: [`/alerts/${ALERT_ID}`],
+      api: makeAuthApi(['SOC_ANALYST', 'USER']),
+    },
   )
 }
 

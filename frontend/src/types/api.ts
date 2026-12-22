@@ -535,6 +535,30 @@ export interface PolicyConfig {
  * the rules, and the rules themselves are only reachable through the
  * detail endpoint.
  */
+/** The six M15 lifecycle states. */
+export type PolicyStatus =
+  | 'draft'
+  | 'pending_review'
+  | 'changes_requested'
+  | 'approved'
+  | 'active'
+  | 'superseded'
+
+/** Where the state came from: the lifecycle, a legacy row, or the bootstrap. */
+export type PolicyStatusSource = 'lifecycle' | 'legacy_active' | 'bootstrap'
+
+/**
+ * The approval state, DERIVED FROM THE REVIEW HISTORY by the backend.
+ * `never_reviewed` is what a bootstrap or legacy policy reports: it is in
+ * force, but no Manager ever approved it.
+ */
+export type PolicyApprovalState =
+  | 'never_reviewed'
+  | 'pending'
+  | 'approved'
+  | 'changes_requested'
+  | 'approval_invalidated'
+
 export interface PolicySummary {
   id: string
   version: string
@@ -544,6 +568,13 @@ export interface PolicySummary {
   is_active: boolean
   created_at: string
   activated_at: string | null
+  status: PolicyStatus
+  status_source: PolicyStatusSource
+  approval_state: PolicyApprovalState
+  revision_number: number
+  review_state: 'none' | 'pending' | 'approved' | 'changes_requested'
+  approved: boolean
+  pending_review: boolean
 }
 
 /**
@@ -565,6 +596,132 @@ export interface PolicyDetail {
   updated_at: string
   activated_at: string | null
   deactivated_at: string | null
+  // --- M15 governance ---
+  status: PolicyStatus
+  status_source: PolicyStatusSource
+  approval_state: PolicyApprovalState
+  approved: boolean
+  pending_review: boolean
+  revision_number: number
+  current_revision: PolicyRevisionSummary | null
+  approved_revision: PolicyRevisionSummary | null
+  approved_at: string | null
+  superseded_at: string | null
+  comparison_baseline: PolicyComparisonBaseline | null
+  comparison_baseline_changed: boolean
+}
+
+export interface PolicyRevisionSummary {
+  id: string
+  revision_number: number
+  content_hash: string
+  change_reason: string
+  submitted_by_user_id: string
+  submitted_at: string
+  validation_evidence: Record<string, unknown>
+  is_current: boolean
+  is_approved: boolean
+  decision: 'approved' | 'changes_requested' | null
+  reviewed_by_user_id: string | null
+  reviewed_at: string | null
+  eligible_for_activation?: boolean
+  ineligible_reason?: string | null
+}
+
+export interface PolicyComparisonBaseline {
+  policy_id: string
+  version: string | null
+  changed: boolean
+}
+
+export interface PolicySubmitRequest {
+  change_reason: string
+  /** Mandatory content-concurrency token: the policy's updated_at as last read. */
+  expected_updated_at: string
+  current_revision_id?: string
+}
+
+export interface PolicyReviewRequest {
+  expected_revision_id: string
+  review_comment?: string
+}
+
+export interface PolicyActivateRequest {
+  expected_revision_id: string
+}
+
+export interface PolicyReviewRecord {
+  id: string
+  revision_id: string
+  revision_number: number | null
+  decision: 'approved' | 'changes_requested'
+  review_comment: string | null
+  reviewed_by_user_id: string
+  reviewed_at: string
+  revision_content_hash: string
+  eligible_for_activation: boolean
+  ineligible_reason: string | null
+}
+
+export interface PolicyGovernanceEvent {
+  id: string
+  policy_id: string
+  revision_id: string | null
+  actor_user_id: string
+  actor_role: string
+  event_type: string
+  previous_state: string | null
+  new_state: string | null
+  content_hash: string | null
+  details: Record<string, unknown>
+  created_at: string
+}
+
+export interface PolicyReviewsResponse {
+  policy_id: string
+  approval_state: PolicyApprovalState
+  approved: boolean
+  reviews: PolicyReviewRecord[]
+  events: PolicyGovernanceEvent[]
+}
+
+export interface PolicyRevisionsResponse {
+  policy_id: string
+  revisions: PolicyRevisionSummary[]
+}
+
+export interface PolicySubmitResponse {
+  policy_id: string
+  status: PolicyStatus
+  current_revision: PolicyRevisionSummary
+}
+
+export interface PolicyReviewResponse {
+  policy_id: string
+  status: PolicyStatus
+  approved_revision: PolicyRevisionSummary | null
+  approved_at: string | null
+  review: {
+    id: string
+    decision: 'approved' | 'changes_requested'
+    review_comment: string | null
+    reviewed_by_user_id: string
+    reviewed_at: string
+  }
+}
+
+export interface PolicyActivateResponse {
+  status: 'activated'
+  version: string
+  policy_id: string
+  activated_at: string
+  activated_revision: {
+    id: string
+    revision_number: number
+    content_hash: string
+  }
+  superseded_policy: { id: string; version: string; status: PolicyStatus } | null
+  comparison_baseline_changed: boolean
 }
 
 export interface PolicyUpdateRequest {

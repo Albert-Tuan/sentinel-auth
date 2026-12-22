@@ -5,10 +5,23 @@ Schema v3.3. Canonical decisions: docs/DECISIONS-DETECTION-v3.3.md
 
 All endpoints are protected by bearer-token authentication + RBAC.
 
-Authorization matrix:
+Authorization matrix (M14 — baseline audit, RBAC hardening & Separation of
+Duties; decisions D01, D04, D05):
+
   - READ  (list, get, evidence, timeline): SOC_ANALYST or SECURITY_MANAGER
-  - WRITE (acknowledge, resolve, assign, actions, add-timeline): SOC_ANALYST or SECURITY_MANAGER
-  - USER role gets 403 on all alert endpoints.
+  - WRITE (acknowledge, resolve, assign, actions): SOC_ANALYST only
+  - NOTE  (POST /alerts/{id}/timeline): SOC_ANALYST only
+
+The ``SECURITY_MANAGER`` is a READ-ONLY governance role (D01).  It may
+look at the alerts, the evidence, the timeline, the login history and the
+policy information, and it may read the administrative audit logs (D09),
+but it may NOT acknowledge, assign, resolve, note or request a protective
+action.  The final closure confirmation of D04 belongs to M16 and is NOT
+implemented here: this module keeps the legacy operational endpoints and
+restricts them to the SOC.
+
+The ``SECURITY_ADMIN`` is NOT a SOC role and the ``USER`` role gets 403 on
+every alert endpoint.
 """
 from datetime import datetime
 
@@ -23,6 +36,7 @@ from sqlalchemy.orm import Session as OrmSession
 
 from app.db import get_detection_db
 from app import internal_client
+from app.internal_client import REFUSAL_REASON_HEADER
 from app.models import (
     Alert, AlertTimeline, LoginAttempt, RiskAssessment,
     DetectionLog, SocAnalyst,
@@ -88,6 +102,27 @@ TIMELINE_EVENT_TYPES = frozenset({
     TimelineEventType.RESOLVED,
     TimelineEventType.FALSE_POSITIVE,
 })
+
+#: The timeline event types that a CLIENT may create.
+#:
+#: Only the ordinary investigation notes belong here.  Every other event
+#: type describes a LIFECYCLE transition of the alert, and those are
+#: SERVER-OWNED: they are written by the business operation that caused
+#: them (acknowledging, assigning, resolving, changing the status), with
+#: the actor derived from the authenticated context.  A client that could
+#: forge one of them could make the timeline claim that an alert was
+#: acknowledged or resolved when it was not.
+CLIENT_TIMELINE_EVENT_TYPES = frozenset({
+    TimelineEventType.NOTE_ADDED,
+})
+
+#: The timeline event types that only the SERVER may create.
+#:
+#: This is the explicit complement of :data:`CLIENT_TIMELINE_EVENT_TYPES`
+#: within :data:`TIMELINE_EVENT_TYPES`, so the two sets can never drift.
+SERVER_OWNED_TIMELINE_EVENT_TYPES = (
+    TIMELINE_EVENT_TYPES - CLIENT_TIMELINE_EVENT_TYPES
+)
 
 
 # =============================================================================
@@ -492,14 +527,17 @@ async def get_alert_evidence(
 
 
 # =============================================================================
-# Alert WRITE endpoints — SOC_ANALYST or SECURITY_MANAGER
+# Alert WRITE endpoints — SOC_ANALYST only
+#
+# The SECURITY_MANAGER is a read-only governance role (D01), so every
+# operational mutation below is restricted to the SOC.
 # =============================================================================
 
 @router.post("/alerts/{alert_id}/acknowledge")
 async def acknowledge_alert(
     alert_id: UUID,
     request: AlertAcknowledgeRequest,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
     """Acknowledge an open alert."""
@@ -546,7 +584,7 @@ async def acknowledge_alert(
 async def resolve_alert(
     alert_id: UUID,
     request: AlertResolveRequest,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
     """Resolve or mark an alert as false positive."""
@@ -625,7 +663,7 @@ async def resolve_alert(
 async def assign_alert(
     alert_id: UUID,
     request: AlertAssignRequest,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertItem:
     """Assign an alert to a SOC analyst."""
@@ -684,7 +722,7 @@ async def assign_alert(
 async def request_security_action(
     alert_id: UUID,
     request: AlertActionRequest,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> AlertActionResponse:
     """Apply a protective action (UC-DE-13 / UC-DE-11).
@@ -756,6 +794,45 @@ async def request_security_action(
         # instead of claiming the action was applied, and record the failed
         # attempt in the timeline so the SOC can see that the action was
         # requested but did not take effect.
+        #
+        # M14 Final Gate (FG-02, D11): a Core REFUSAL is a different
+        # outcome from an unknown failure.  Core understood the request and
+        # rejected it on business grounds (the Last Active Admin guard), so
+        # the analyst must be told the request was REFUSED — not that
+        # something went wrong, and never that it was applied.
+        #
+        # The refusal keeps its own reason, its own status code and its own
+        # timeline wording.  It is never silently discarded, and it never
+        # substitutes another protective action.
+        if outcome.refused:
+            _create_timeline_event(
+                db=db,
+                alert_id=alert_id,
+                event_type=TimelineEventType.NOTE_ADDED,
+                actor_id=actor_id,
+                actor_type="user",
+                new_value=action.value,
+                comment=(
+                    f"Security action {action.value} was REFUSED by Core "
+                    f"({outcome.refusal_reason}). The action was NOT applied. "
+                    f"Reason: {request.reason}"
+                ),
+                ip_address=client_ip,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=outcome.status_code or 409,
+                detail=outcome.refusal_detail
+                or (
+                    f"Core refused the {action.value} action "
+                    f"({outcome.refusal_reason}). The protective action was "
+                    f"NOT applied."
+                ),
+                headers={
+                    REFUSAL_REASON_HEADER: outcome.refusal_reason,
+                },
+            )
+
         _create_timeline_event(
             db=db,
             alert_id=alert_id,
@@ -831,14 +908,33 @@ async def get_alert_timeline(
 async def add_timeline_event(
     alert_id: UUID,
     request: TimelineEventCreate,
-    ctx: AuthContext = Depends(require_roles("SOC_ANALYST", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SOC_ANALYST")),
     db: OrmSession = Depends(get_detection_db),
 ) -> TimelineEvent:
-    """Add a timeline event to an alert."""
+    """Append an ordinary investigation NOTE to an alert's timeline.
+
+    Timeline integrity (M14, Step E).  Three rules:
+
+    * **Only the SOC may write here.**  The ``SECURITY_MANAGER`` is a
+      read-only governance role (D01) and therefore cannot add a note.
+    * **Only ordinary notes.**  The lifecycle events (``created``,
+      ``assigned``, ``acknowledged``, ``resolved``, ``false_positive``,
+      ``status_changed``, …) are SERVER-OWNED: they are written by the
+      business operation that caused them, with the actor taken from the
+      authenticated context.  A client that could forge one of them could
+      make the timeline claim that an alert was resolved when it was not.
+    * **The actor is the authenticated caller.**  It is derived from
+      ``ctx`` and never from the request body, and the timestamp is the
+      database's ``created_at`` — the client cannot supply either.
+
+    The historical timeline rows are untouched: this endpoint only
+    APPENDS.
+    """
     alert = db.query(Alert).filter(Alert.id == alert_id).first()
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
 
+    # --- The event type must be one the client may create ------------------
     if request.event_type not in TIMELINE_EVENT_TYPES:
         raise HTTPException(
             status_code=400,
@@ -846,6 +942,24 @@ async def add_timeline_event(
                 f"event_type must be one of {sorted(TIMELINE_EVENT_TYPES)}, "
                 f"got {request.event_type!r}"
             ),
+        )
+
+    if request.event_type in SERVER_OWNED_TIMELINE_EVENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"event_type {request.event_type!r} is a server-owned lifecycle "
+                f"event and cannot be created by a client. Permitted client "
+                f"event types: {sorted(CLIENT_TIMELINE_EVENT_TYPES)}."
+            ),
+        )
+
+    # --- The note must carry content ----------------------------------------
+    comment = (request.comment or "").strip()
+    if not comment:
+        raise HTTPException(
+            status_code=422,
+            detail="comment must not be empty — a timeline note has to carry content",
         )
 
     actor_id = get_authenticated_user_id(ctx)
@@ -857,7 +971,7 @@ async def add_timeline_event(
         event_type=request.event_type,
         actor_id=actor_id,
         actor_type="user",
-        comment=request.comment,
+        comment=comment,
         ip_address=client_ip,
     )
 

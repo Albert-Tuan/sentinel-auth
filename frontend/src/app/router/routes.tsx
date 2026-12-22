@@ -38,6 +38,8 @@ import { LoginHistoryPage } from '@/features/login-history/pages/LoginHistoryPag
 import { UserManagementPage } from '@/features/admin/pages/UserManagementPage'
 import { PolicyListPage } from '@/features/policies/pages/PolicyListPage'
 import { PolicyDetailPage } from '@/features/policies/pages/PolicyDetailPage'
+import { PolicyRevisionsPage } from '@/features/policies/pages/PolicyRevisionsPage'
+import { PolicyReviewsPage } from '@/features/policies/pages/PolicyReviewsPage'
 import { ManagerDashboardPage } from '@/features/manager/pages/ManagerDashboardPage'
 import { ManagerTrendsPage } from '@/features/manager/pages/ManagerTrendsPage'
 import { ManagerAlertsPage } from '@/features/manager/pages/ManagerAlertsPage'
@@ -66,6 +68,8 @@ const IMPLEMENTED_PAGES: Record<string, React.ReactNode> = {
   'audit-logs': <AuditLogsPage />,
   policies: <PolicyListPage />,
   'policy-detail': <PolicyDetailPage />,
+  'policy-revisions': <PolicyRevisionsPage />,
+  'policy-reviews': <PolicyReviewsPage />,
   'manager-dashboard': <ManagerDashboardPage />,
   'manager-trends': <ManagerTrendsPage />,
   'manager-alerts': <ManagerAlertsPage />,

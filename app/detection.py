@@ -29,10 +29,18 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
-from app.db import get_detection_db
+from app.db import get_core_db, get_detection_db
 from app.internal_auth import get_internal_secret, InternalAuthConfigurationError, verify_internal_secret
 from app import internal_client
-from app.models import Alert, AlertTimeline, DetectionLog, LoginAttempt, Policy, RiskAssessment
+from app.models import (
+    Alert,
+    AlertTimeline,
+    DetectionLog,
+    LoginAttempt,
+    Policy,
+    PolicyRevision,
+    RiskAssessment,
+)
 from app.schemas import (
     ActionRequest,
     ActionResponse,
@@ -45,6 +53,9 @@ from app.schemas import (
     PolicyCreateRequest,
     PolicyDetail,
     PolicyUpdateRequest,
+    PolicyActivateRequest,
+    PolicyReviewRequest,
+    PolicySubmitRequest,
     RANGE_OPERATORS,
     RuleHit,
     SERVER_OWNED_POLICY_FIELDS,
@@ -1264,22 +1275,37 @@ async def detection_health(db=Depends(get_detection_db)) -> InternalHealthRespon
 # Policy management (UC-DE-15) - Security Admin only
 # =============================================================================
 
-def _policy_detail(policy: Policy) -> Dict[str, Any]:
-    """Serialise a policy row into the canonical detail payload."""
-    return {
-        "id": str(policy.id),
+def _policy_detail(policy: Policy, db=None) -> Dict[str, Any]:
+    """Serialise a policy row into the canonical detail payload.
+
+    M15 extends the payload with the lifecycle, the provenance, the
+    approval state (derived from the review history, never from
+    ``status``), the current/approved revisions and the comparison
+    baseline.  When ``db`` is not supplied the governance fields fall back
+    to their safe defaults, so the pure serialisation still works.
+    """
+    payload = {
+        "id": policy.id,
         "version": policy.version,
         "name": policy.name,
         "description": policy.description,
         "rules": policy.rules if isinstance(policy.rules, list) else [],
         "config": policy.config if isinstance(policy.config, dict) else {},
         "is_active": bool(policy.is_active),
-        "created_by": str(policy.created_by) if policy.created_by else None,
+        "created_by": policy.created_by,
         "created_at": policy.created_at,
         "updated_at": policy.updated_at,
         "activated_at": policy.activated_at,
         "deactivated_at": policy.deactivated_at,
+        "status": policy.status,
+        "status_source": policy.status_source,
+        "approved_at": policy.approved_at,
+        "superseded_at": policy.superseded_at,
     }
+    if db is not None:
+        from app.policy_governance import policy_detail as _governance_detail
+        return _governance_detail(db, policy)
+    return payload
 
 
 def _policy_validation_problems(
@@ -1346,44 +1372,38 @@ def _same_instant(left: datetime, right: datetime) -> bool:
 
 @policy_router.get("", response_model=list)
 async def list_policies(
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER", "SOC_ANALYST")),
     db=Depends(get_detection_db),
 ) -> list:
-    """List every policy, newest first. SECURITY_ADMIN or SECURITY_MANAGER only."""
+    """List every policy, newest first.
+
+    Allowed roles: SECURITY_ADMIN, SECURITY_MANAGER or SOC_ANALYST.
+
+    Decision D09: the SOC may READ the policy list — the analyst has to
+    know which rules produced the alert in front of them.  This is a READ
+    endpoint; it grants no lifecycle right at all.
+    """
+    from app.policy_governance import policy_list_item
+
     policies = db.query(Policy).order_by(Policy.created_at.desc()).all()
-    return [
-        {
-            "id": str(p.id),
-            "version": p.version,
-            "name": p.name,
-            "description": p.description,
-            "rule_count": len(p.rules) if isinstance(p.rules, list) else 0,
-            "is_active": p.is_active,
-            "created_at": p.created_at,
-            "activated_at": p.activated_at,
-        }
-        for p in policies
-    ]
+    return [policy_list_item(db, p) for p in policies]
 
 
 @policy_router.get("/{policy_id}", response_model=PolicyDetail)
 async def get_policy(
     policy_id: UUID,
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER")),
+    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN", "SECURITY_MANAGER", "SOC_ANALYST")),
     db=Depends(get_detection_db),
 ) -> PolicyDetail:
-    """Return the full detail of one policy.  SECURITY_ADMIN or SECURITY_MANAGER only.
+    """Return the full detail of one policy.
 
-    The listing endpoint returns a *summary* (it deliberately does not
-    expose the rules or the config), so a client that wants to edit a
-    policy has no way to read the current state, and therefore no way to
-    obtain the ``updated_at`` token the edit endpoint requires.  This
-    endpoint closes that gap.
+    Allowed roles: SECURITY_ADMIN, SECURITY_MANAGER or SOC_ANALYST.
 
-    It is a READ endpoint and it does not extend the policy lifecycle:
-    it exposes exactly the same payload the create and edit endpoints
-    already return (``PolicyDetail``), it never writes, and it does not
-    change how a policy is scored.
+    Decision D09: the SOC may READ the policy detail.  This endpoint is a
+    READ endpoint and it does not extend the policy lifecycle: it exposes
+    exactly the same payload the create and edit endpoints already
+    return (``PolicyDetail``), it never writes, and it does not change
+    how a policy is scored.
 
     ``updated_at`` is returned with full microsecond precision so the
     value can be sent straight back as ``expected_updated_at`` without
@@ -1393,66 +1413,12 @@ async def get_policy(
     policy = db.query(Policy).filter(Policy.id == policy_id).first()
     if policy is None:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Policy not found")
-    return PolicyDetail(**_policy_detail(policy))
+    return PolicyDetail(**_policy_detail(policy, db))
 
 
-@policy_router.post("/{policy_id}/activate")
-async def activate_policy(
-    policy_id: UUID,
-    ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
-    db=Depends(get_detection_db),
-) -> dict:
-    """Activate a policy. SECURITY_ADMIN only.
-
-    Only ONE policy may be active at a time.  The canonical schema enforces
-    that with the partial unique index ``idx_policies_single_active``.  This
-    handler additionally takes a row lock on the policy being activated and
-    deactivates the current one inside the same transaction, so two
-    concurrent activations cannot both believe they succeeded.
-    """
-    policy = (
-        db.query(Policy)
-        .filter(Policy.id == policy_id)
-        .with_for_update()
-        .first()
-    )
-    if policy is None:
-        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Policy not found")
-
-    problems: List[str] = []
-    _, problems = resolve_config(policy.config)
-    raw_rules = policy.rules if isinstance(policy.rules, list) else []
-    for index, rule in enumerate(raw_rules):
-        issue = validate_rule(rule)
-        if issue:
-            problems.append(f"rule {rule.get('name', index) if isinstance(rule, dict) else index}: {issue}")
-    if problems:
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail={"message": "Policy is invalid", "problems": problems},
-        )
-
-    now = datetime.now(timezone.utc)
-    others = [
-        other
-        for other in db.query(Policy).filter(Policy.is_active.is_(True)).all()
-        if other.id != policy.id
-    ]
-    for other in others:
-        other.is_active = False
-        other.deactivated_at = now
-    if others:
-        # Flush the deactivations BEFORE claiming the active slot.  The
-        # partial unique index allows exactly one active policy, so the
-        # UPDATE that releases the slot has to reach the database first.
-        # Without this flush the ORM may order the two UPDATEs the other way
-        # round and the constraint would reject the activation.
-        db.flush()
-    policy.is_active = True
-    policy.activated_at = now
-    policy.deactivated_at = None
-    db.commit()
-    return {"status": "activated", "version": policy.version}
+# M15: ``POST /{policy_id}/activate`` is now defined in
+# ``app/policy_governance.py``.  It requires an approved revision and
+# replaces the legacy direct-activation path (M14 F-09).
 
 
 # =============================================================================
@@ -1500,6 +1466,7 @@ async def create_policy(
     body: PolicyCreateRequest,
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_detection_db),
+    core_db=Depends(get_core_db),
 ) -> PolicyDetail:
     """Create a new detection policy.  SECURITY_ADMIN only.
 
@@ -1549,21 +1516,56 @@ async def create_policy(
         updated_at=now,
         activated_at=None,
         deactivated_at=None,
+        # M15: a new policy is a draft, never approved, with lifecycle
+        # provenance.  bootstrap/legacy provenance is never client-assignable.
+        status="draft",
+        status_source="lifecycle",
     )
+    from app.policy_governance import (
+        _commit_conflict, _correlation_id, _governance_event,
+    )
+
     db.add(policy)
     try:
+        db.flush()
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        # Another request inserted the same version between the SELECT above
+        # and this flush: only the version unique constraint is a conflict.
+        raise _commit_conflict(
+            db, exc, operation="policy create (flush)",
+            message="Policy version already exists",
+            problem=f"version {body.version!r} is already used by another policy",
+            expected_constraints=["policies_version_key"],
+        ) from exc
+
+    create_correlation = _correlation_id()
+    create_event = _governance_event(
+        db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
+        event_type="policy.created", previous_state=None, new_state="draft",
+        details={"version": policy.version, "correlation_id": create_correlation},
+    )
+    try:
         db.commit()
-    except IntegrityError:
-        # Another request inserted the same version between the SELECT
-        # above and this COMMIT.  The unique index is the final arbiter.
-        db.rollback()
-        raise HTTPException(
-            status_code=http_status.HTTP_409_CONFLICT,
-            detail={
-                "message": "Policy version already exists",
-                "problems": [f"version {body.version!r} is already used by another policy"],
-            },
-        )
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        raise _commit_conflict(
+            db, exc, operation="policy create",
+            message="Policy version already exists",
+            problem=f"version {body.version!r} is already used by another policy",
+            expected_constraints=["policies_version_key"],
+        ) from exc
+
+    # The Core audit copy is attempted AFTER the Detection commit, with no
+    # lock held.  A failure there never implies a Detection rollback.
+    from app.policy_governance import _cross_context_audit, policy_content_hash
+
+    _cross_context_audit(
+        core_db, actor=ctx, action="policy.create", policy=policy,
+        before_state=None,
+        after_state={"status": policy.status, "version": policy.version,
+                     "content_hash": policy_content_hash(policy)},
+        reason=None, correlation_id=create_correlation,
+        governance_event_ids=[str(create_event.id)],
+    )
 
     return PolicyDetail(**_policy_detail(policy))
 
@@ -1574,14 +1576,21 @@ async def edit_policy(
     body: PolicyUpdateRequest,
     ctx: AuthContext = Depends(require_roles("SECURITY_ADMIN")),
     db=Depends(get_detection_db),
+    core_db=Depends(get_core_db),
 ) -> PolicyDetail:
-    """Edit a draft detection policy.  SECURITY_ADMIN only.
+    """Edit a detection policy.  SECURITY_ADMIN only.
 
     Only a policy that has NEVER been active can be edited.  A policy that
     is active right now, or that has been active at some point in the
     past, is frozen: its rules are referenced by the risk assessments it
     produced, and changing them would rewrite history.  To change a
     policy that is in service, create a new version and activate that.
+
+    An APPROVED policy is editable.  An identical (no-op) edit preserves the
+    approval; a MEANINGFUL edit clears the approval pointer and returns the
+    policy to 'draft', so the changed content needs a new submission and an
+    independent approval before it can be activated.  The immutable revision
+    and review history is never deleted.
 
     The write is guarded by an optimistic-concurrency token
     (``expected_updated_at``).  When it does not match the stored value,
@@ -1593,6 +1602,11 @@ async def edit_policy(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail={"message": "Policy is invalid", "problems": problems},
         )
+
+    from app.policy_governance import (
+        EDITABLE_STATES, _correlation_id, _governance_event,
+        canonical_content, content_diff, content_hash,
+    )
 
     # Row lock: two concurrent edits of the SAME policy must not both read
     # the old row and both write.  The loser sees the winner's
@@ -1651,6 +1665,18 @@ async def edit_policy(
             },
         )
 
+    if policy.status not in EDITABLE_STATES:
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={
+                "message": "Invalid lifecycle transition",
+                "problems": [
+                    f"a policy in {policy.status!r} cannot be edited; "
+                    "only 'draft', 'changes_requested' and 'approved' are editable"
+                ],
+            },
+        )
+
     # Only the fields the client actually sent are applied; an omitted
     # field keeps its current value.
     new_rules = policy.rules if body.rules is None else body.rules
@@ -1664,6 +1690,11 @@ async def edit_policy(
                 detail={"message": "Policy is invalid", "problems": problems},
             )
 
+    previous_status = policy.status
+    previous_hash = content_hash(canonical_content(policy))
+    before_content = canonical_content(policy)
+    before_approved_revision_id = policy.approved_revision_id
+
     if body.name is not None:
         policy.name = body.name
     if body.description is not None:
@@ -1674,5 +1705,82 @@ async def edit_policy(
         policy.config = body.config
     policy.updated_at = datetime.now(timezone.utc)
 
-    db.commit()
-    return PolicyDetail(**_policy_detail(policy))
+    # The no-op edit rule: compare the canonical content hash before and
+    # after.  An identical edit preserves a valid approval; a meaningful
+    # one invalidates it and returns the policy to draft.  The review rows
+    # are never deleted -- only the approval pointer is cleared.
+    new_hash = content_hash(canonical_content(policy))
+    changed = new_hash != previous_hash
+    approval_invalidated = False
+    if policy.status == "approved" and changed:
+        # Clear the pointer BEFORE the status: both must be empty when
+        # the row reaches the database (chk_policies_approved_revision).
+        policy.approved_revision_id = None
+        policy.approved_at = None
+        policy.status = "draft"
+        approval_invalidated = True
+    elif policy.status == "changes_requested":
+        # Editing a changes-requested policy returns it to draft: the next
+        # step is a fresh submission, not a review of the old revision.
+        policy.status = "draft"
+
+    correlation = _correlation_id()
+    after_content = canonical_content(policy)
+    diff = content_diff(after_content, before_content)
+    event = _governance_event(
+        db, policy=policy, actor=ctx, actor_role="SECURITY_ADMIN",
+        event_type="policy.approval_invalidated" if approval_invalidated else "policy.edited",
+        previous_state=previous_status, new_state=policy.status,
+        content_hash_value=new_hash,
+        details={
+            "correlation_id": correlation,
+            "changed": changed,
+            "changed_fields": diff["changed_fields"],
+            "rules": diff["rules"],
+            "config": diff["config"],
+            "previous_content_hash": previous_hash,
+            "resulting_content_hash": new_hash,
+            "concurrency_token": policy.updated_at.isoformat(),
+            "invalidated_revision_id": (
+                str(before_approved_revision_id) if approval_invalidated else None
+            ),
+        },
+    )
+    event_id = str(event.id)
+
+    try:
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - classified by the governance helper
+        # ONE boundary: a serialization/deadlock failure or an expected unique
+        # conflict is a retryable 409; a CHECK/FK violation, an unexpected
+        # unique constraint or an infrastructure failure is a safe 5xx.
+        from app.policy_governance import _commit_conflict
+
+        error = _commit_conflict(
+            db, exc, operation="policy edit",
+            message="Policy was modified by someone else",
+            problem="the edit conflicts with the stored policy; re-read the policy and retry",
+            expected_constraints=["policies_version_key"],
+        )
+        if error.status_code != http_status.HTTP_409_CONFLICT:
+            error.detail = {"message": "The policy could not be saved",
+                            "problems": ["an unexpected error occurred; the operation "
+                                         "did not succeed"]}
+        logger.error("policy edit failed: policy_id=%s governance_event_id=%s "
+                     "correlation_id=%s error=%s: %s", policy_id, event_id,
+                     correlation, type(exc).__name__, exc)
+        raise error from exc
+
+    from app.policy_governance import _cross_context_audit
+
+    _cross_context_audit(
+        core_db, actor=ctx,
+        action="policy.edit" if not approval_invalidated else "policy.approval_invalidate",
+        policy=policy,
+        before_state={"status": previous_status, "content_hash": previous_hash},
+        after_state={"status": policy.status, "content_hash": new_hash,
+                     "governance_event_id": event_id},
+        reason=None, correlation_id=correlation,
+        governance_event_ids=[event_id],
+    )
+    return PolicyDetail(**_policy_detail(policy, db))

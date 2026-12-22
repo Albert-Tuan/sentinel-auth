@@ -3,29 +3,24 @@
  *
  * The policy registry. It reads `GET /policies`, which returns a SUMMARY
  * per policy: `id`, `version`, `name`, `description`, `rule_count`,
- * `is_active`, `created_at` and `activated_at`.
+ * `is_active`, `created_at`, `activated_at` and, since M15, the lifecycle
+ * (`status`, `status_source`, `approval_state`, `revision_number`,
+ * `approved`, `pending_review`).
  *
  * Two things the screen deliberately does NOT do:
  *
  *   - It does not filter on the server. The listing endpoint takes no
  *     query parameters, so the search and the status filter are applied
- *     on the data the client already holds. The count in the header is
- *     the number of rows the API returned, not the number of matches.
+ *     on the data the client already holds.
  *
  *   - It does not read the rules. The summary carries `rule_count` only;
- *     the rules themselves live behind the detail endpoint, which is
- *     where the editor loads them from.
+ *     the rules themselves live behind the detail endpoint.
  *
- * The lifecycle rules the screen encodes:
- *
- *   - A policy that is CURRENTLY ACTIVE cannot be edited. The backend
- *     answers 409 "Policy is immutable" — the rules are referenced by the
- *     risk assessments they produced, so changing them would rewrite
- *     history. The editor is therefore not offered.
- *
- *   - A policy that was activated IN THE PAST is frozen too, for the
- *     same reason. The summary carries `activated_at`, so the screen can
- *     tell "never active" from "active once".
+ * M15: the lifecycle badge is `status` (draft, pending_review,
+ * changes_requested, approved, active, superseded) and the approval badge is
+ * the DERIVED `approval_state`. They are shown side by side on purpose: a
+ * bootstrap policy is `active` and `never_reviewed` at the same time, and
+ * collapsing the two would claim an approval that never happened.
  */
 
 import { useQuery } from '@tanstack/react-query'
@@ -41,40 +36,40 @@ import { Spinner } from '@/shared/components/Spinner'
 
 import { fetchPolicies } from '@/lib/api/policies.api'
 import { policyDetailPath } from '@/app/router/paths'
+import { useAuthContext } from '@/app/providers/useAuthContext'
 import { formatDateTime } from '@/lib/datetime'
 import { errorMessage } from '@/lib/errors'
-import type { PolicySummary } from '@/types/api'
+import type { PolicyStatus, PolicySummary } from '@/types/api'
+import { UserRole } from '@/types/api'
 
-/** The lifecycle state a policy is in, derived from the summary. */
-type PolicyLifecycle = 'active' | 'frozen' | 'draft'
+import {
+  POLICY_STATUS_LABEL,
+  approvalBadge,
+  isEditableStatus,
+  policyCapabilities,
+  statusOf,
+} from '@/features/policies/policyLifecycle'
 
-/**
- * Classify a policy.
- *
- * `is_active` → currently in service.
- * `activated_at` set but `is_active` false → it was in service and has
- *   been replaced; its rules still back historical assessments, so it
- *   is frozen.
- * neither → a draft that was never in service; the only editable state.
- */
-function lifecycleOf(policy: PolicySummary): PolicyLifecycle {
-  if (policy.is_active) return 'active'
-  if (policy.activated_at) return 'frozen'
-  return 'draft'
-}
-
-const LIFECYCLE_BADGE: Record<
-  PolicyLifecycle,
-  { tone: 'success' | 'warning' | 'neutral'; label: string }
-> = {
-  active: { tone: 'success', label: 'ĐANG ÁP DỤNG' },
-  frozen: { tone: 'warning', label: 'ĐÃ ĐÓNG BĂNG' },
-  draft: { tone: 'neutral', label: 'BẢN NHÁP' },
-}
+const STATUS_FILTERS: Array<{ value: 'all' | PolicyStatus; label: string }> = [
+  { value: 'all', label: 'Tất cả trạng thái' },
+  { value: 'draft', label: 'Bản nháp (draft)' },
+  { value: 'pending_review', label: 'Chờ duyệt (pending_review)' },
+  { value: 'changes_requested', label: 'Yêu cầu sửa (changes_requested)' },
+  { value: 'approved', label: 'Đã duyệt (approved)' },
+  { value: 'active', label: 'Đang áp dụng (active)' },
+  { value: 'superseded', label: 'Đã thay thế (superseded)' },
+]
 
 export function PolicyListPage() {
+  const { roles, user } = useAuthContext()
   const [search, setSearch] = useState('')
-  const [lifecycle, setLifecycle] = useState<'all' | PolicyLifecycle>('all')
+  /**
+   * The Manager works from the queue of revisions awaiting a decision, so
+   * that is their default filter. Every other role starts on "all".
+   */
+  const [lifecycle, setLifecycle] = useState<'all' | PolicyStatus>(() =>
+    roles.includes(UserRole.SECURITY_MANAGER) ? 'pending_review' : 'all',
+  )
 
   const policiesQuery = useQuery({
     queryKey: ['policies'],
@@ -86,7 +81,7 @@ export function PolicyListPage() {
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase()
     return policies.filter((policy) => {
-      if (lifecycle !== 'all' && lifecycleOf(policy) !== lifecycle) {
+      if (lifecycle !== 'all' && statusOf(policy) !== lifecycle) {
         return false
       }
       if (!needle) return true
@@ -137,14 +132,15 @@ export function PolicyListPage() {
             id="policy-lifecycle"
             value={lifecycle}
             onChange={(event) =>
-              setLifecycle(event.target.value as 'all' | PolicyLifecycle)
+              setLifecycle(event.target.value as 'all' | PolicyStatus)
             }
             className="telemetry border border-border bg-surface-sunken px-3 py-2 text-sm text-text outline-none focus:border-primary"
           >
-            <option value="all">Tất cả trạng thái</option>
-            <option value="active">Đang áp dụng (ACTIVE)</option>
-            <option value="frozen">Đã đóng băng (FROZEN)</option>
-            <option value="draft">Bản nháp (DRAFT)</option>
+            {STATUS_FILTERS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
           </select>
         </div>
         <Button
@@ -192,7 +188,12 @@ export function PolicyListPage() {
       {policiesQuery.isSuccess && visible.length > 0 && (
         <div className="flex flex-col gap-3">
           {visible.map((policy) => (
-            <PolicyCard key={policy.id} policy={policy} />
+            <PolicyCard
+              key={policy.id}
+              policy={policy}
+              userId={user?.id ?? null}
+              roles={roles}
+            />
           ))}
         </div>
       )}
@@ -203,20 +204,30 @@ export function PolicyListPage() {
 /**
  * One policy, as a high-density telemetry card.
  *
- * The card is the unit of the screen: the version, the lifecycle badge,
- * the rule count and the activation timestamp, plus the two actions the
- * lifecycle allows.
+ * The card is the unit of the screen: the version, the lifecycle badge, the
+ * approval badge, the rule count and the activation timestamp, plus the two
+ * actions the lifecycle allows.
  */
-function PolicyCard({ policy }: { policy: PolicySummary }) {
-  const lifecycle = lifecycleOf(policy)
-  const badge = LIFECYCLE_BADGE[lifecycle]
-  const editable = lifecycle === 'draft'
+function PolicyCard({
+  policy,
+  roles,
+  userId,
+}: {
+  policy: PolicySummary
+  roles: UserRole[]
+  userId: string | null
+}) {
+  const status = statusOf(policy)
+  const badge = POLICY_STATUS_LABEL[status]
+  const approval = approvalBadge(policy)
+  const capabilities = policyCapabilities(policy, roles, userId)
+  const editable = isEditableStatus(status) && capabilities.canWrite
   const detailPath = policyDetailPath(policy.id)
 
   return (
     <article
       className={`border bg-surface-raised p-4 ${
-        lifecycle === 'active' ? 'border-primary/60' : 'border-border'
+        status === 'active' ? 'border-primary/60' : 'border-border'
       }`}
     >
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -225,7 +236,9 @@ function PolicyCard({ policy }: { policy: PolicySummary }) {
             <span className="telemetry text-sm font-bold text-text">
               {policy.version}
             </span>
-            <span className="label-ops text-[9px] text-degraded">REV</span>
+            <span className="label-ops text-[9px] text-degraded">
+              REV {policy.revision_number}
+            </span>
           </div>
 
           <div className="flex min-w-0 flex-col gap-1">
@@ -237,6 +250,7 @@ function PolicyCard({ policy }: { policy: PolicySummary }) {
                 ID: {policy.id.slice(0, 8).toUpperCase()}
               </span>
               <Badge tone={badge.tone}>{badge.label}</Badge>
+              <Badge tone={approval.tone}>{approval.label}</Badge>
             </div>
 
             {policy.description && (
@@ -267,15 +281,15 @@ function PolicyCard({ policy }: { policy: PolicySummary }) {
             <Link to={`${detailPath}?edit=1`}>
               <Button>Chỉnh sửa</Button>
             </Link>
-          ) : (
+          ) : capabilities.canWrite ? (
             <Button
               variant="secondary"
               disabled
-              title="Chính sách đã từng được kích hoạt nên bị đóng băng — hãy tạo phiên bản mới."
+              title={`Chính sách đang ở trạng thái ${status} nên nội dung bị đóng băng.`}
             >
               Đã đóng băng
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
     </article>

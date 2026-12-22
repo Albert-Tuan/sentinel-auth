@@ -50,6 +50,32 @@ logger = logging.getLogger(__name__)
 #: scoring endpoint must not be held open waiting on an auth service.
 ACTION_ENFORCE_TIMEOUT_SECONDS = 3.0
 
+#: The response header Core sets on a business refusal.
+#:
+#: It carries the stable, machine-readable reason — for example
+#: ``LAST_ACTIVE_ADMIN``.
+REFUSAL_REASON_HEADER = "X-Sentinel-Refusal-Reason"
+
+
+def _read_refusal_detail(response) -> Optional[str]:
+    """Read the human-readable refusal message out of a Core error body.
+
+    Only a plain string ``detail`` is used, and only when it is short
+    enough to be a message rather than a payload.  Anything else is
+    discarded: the refusal reason travels in the header, and the detail is
+    only there so the SOC analyst is told what happened.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, str) and 0 < len(detail) <= 200:
+        return detail
+    return None
+
 
 class ActionOutcome:
     """The full result of a Core action call.
@@ -57,6 +83,15 @@ class ActionOutcome:
     ``response`` holds the decoded Core body when the action WAS enforced.
     ``error`` describes why it was not, and is ``None`` on success.  The
     boolean ``enforced`` is the single question callers usually need.
+
+    M14 Final Gate (FG-02, D11): a Core **refusal** — an HTTP 409 caused by
+    the Last Active Admin guard — is a *definitive business answer*, not an
+    unknown outcome.  It is therefore distinguished from a transport
+    failure:
+
+    * ``refused`` is True and ``refusal_reason`` carries the stable reason
+      (for example ``LAST_ACTIVE_ADMIN``);
+    * ``enforced`` stays False, because the action was NOT applied.
     """
 
     def __init__(
@@ -64,15 +99,29 @@ class ActionOutcome:
         response: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
         status_code: Optional[int] = None,
+        refusal_reason: Optional[str] = None,
+        refusal_detail: Optional[str] = None,
     ):
         self.response = response
         self.error = error
         self.status_code = status_code
+        self.refusal_reason = refusal_reason
+        self.refusal_detail = refusal_detail
 
     @property
     def enforced(self) -> bool:
         """True when Core accepted and applied the action."""
         return self.response is not None
+
+    @property
+    def refused(self) -> bool:
+        """True when Core answered with a DEFINITIVE business refusal.
+
+        A refusal is not an unknown outcome: Core understood the request and
+        rejected it on business grounds.  The caller must report it as a
+        refusal — never as "applied", and never as a network failure.
+        """
+        return self.refusal_reason is not None
 
     def __bool__(self) -> bool:
         return self.enforced
@@ -146,6 +195,29 @@ async def enforce_action_in_core_detailed(
         return ActionOutcome(error=f"core_unreachable:{exc.__class__.__name__}")
 
     if response.status_code >= 400:
+        # M14 Final Gate (FG-02, D11): a 409 from Core is a DEFINITIVE
+        # business refusal, not an unknown outcome.  It must be reported as
+        # a refusal — never as "applied", never as "already applied", and
+        # never conflated with a timeout or a connection failure.
+        #
+        # The refusal reason is read from the header Core sets on a
+        # Last Active Admin refusal, and the human-readable detail is read
+        # from the body so the SOC analyst is told WHY the request was
+        # turned down.
+        refusal_reason = response.headers.get(REFUSAL_REASON_HEADER)
+        refusal_detail = _read_refusal_detail(response)
+        if refusal_reason is not None:
+            logger.warning(
+                "core-app refused action %s for user %s: HTTP %s (%s)",
+                action, target_user_id, response.status_code, refusal_reason,
+            )
+            return ActionOutcome(
+                error=f"core_refused_{refusal_reason}",
+                status_code=response.status_code,
+                refusal_reason=refusal_reason,
+                refusal_detail=refusal_detail,
+            )
+
         logger.warning(
             "core-app rejected action %s for user %s: HTTP %s",
             action, target_user_id, response.status_code,

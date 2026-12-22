@@ -469,15 +469,16 @@ class TestTheRestoreReachesTheDatabase:
                 text(
                     "CREATE TABLE policies ("
                     " id TEXT PRIMARY KEY, version TEXT, is_active INTEGER, "
+                    " status TEXT NOT NULL DEFAULT 'draft', "
                     " activated_at TEXT, deactivated_at TEXT)"
                 )
             )
             connection.execute(
                 text(
-                    "INSERT INTO policies (id, version, is_active, activated_at, "
+                    "INSERT INTO policies (id, version, is_active, status, activated_at, "
                     "deactivated_at) VALUES "
-                    "('demo', 'm13-demo-active', 0, NULL, NULL), "
-                    "('other', 'm13-demo-draft', 0, 'T1', NULL)"
+                    "('demo', 'm13-demo-active', 0, 'draft', NULL, NULL), "
+                    "('other', 'm13-demo-draft', 0, 'draft', 'T1', NULL)"
                 )
             )
         yield eng
@@ -487,7 +488,10 @@ class TestTheRestoreReachesTheDatabase:
     def _activate(engine, policy_id: str) -> None:
         with engine.begin() as connection:
             connection.execute(
-                text("UPDATE policies SET is_active = 1 WHERE id = :id"),
+                text(
+                    "UPDATE policies SET is_active = 1, status = 'active' "
+                    "WHERE id = :id"
+                ),
                 {"id": policy_id},
             )
 

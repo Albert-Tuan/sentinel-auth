@@ -420,6 +420,12 @@ jobs:
       # 9. Run the full test suite under the acceptance policy
       # -------------------------------------------------------------------
       - name: Run the full pytest suite (zero failures, zero skips)
+        env:
+          # The Leader explicitly authorises this flag for the disposable
+          # PostgreSQL service container that GitHub Actions provisions for
+          # this job.  It is scoped to THIS step only: it is not a global
+          # variable, and it never reaches a production database.
+          M14_ALLOW_DISPOSABLE_DATABASES: "1"
         run: |
           set -euo pipefail
           python scripts/ci_verify_tests.py

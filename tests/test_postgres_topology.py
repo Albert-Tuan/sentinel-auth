@@ -82,6 +82,10 @@ DETECTION_TABLES = frozenset({
     "soc_analysts",
     "alerts",
     "alert_timeline",
+    # M15 policy governance
+    "policy_revisions",
+    "policy_reviews",
+    "policy_governance_events",
 })
 
 ML_TABLES = frozenset({
@@ -237,8 +241,8 @@ def bootstrapped(core_engine, detection_engine, ml_engine):
     marker are ever touched - see :func:`_assert_disposable`.
     """
     for engine, filename in (
-        (core_engine, "schema-core-v3.3.sql"),
-        (detection_engine, "schema-detection-v3.3.sql"),
+        (core_engine, "schema-core-v3.4.sql"),
+        (detection_engine, "schema-detection-v3.4.sql"),
         (ml_engine, "schema-ml-service-v3.3.sql"),
     ):
         with engine.begin() as conn:
@@ -274,11 +278,11 @@ class TestCoreDatabase:
 
 
 class TestDetectionDatabase:
-    """sentinel_detection holds the 7 Detection base tables and nothing else."""
+    """sentinel_detection holds the 10 Detection base tables and nothing else."""
 
-    def test_detection_has_exactly_seven_base_tables(self, detection_engine, bootstrapped):
+    def test_detection_has_exactly_ten_base_tables(self, detection_engine, bootstrapped):
         tables = _base_tables(detection_engine)
-        assert len(tables) == 7, f"expected 7 Detection base tables, got {sorted(tables)}"
+        assert len(tables) == 10, f"expected 10 Detection base tables, got {sorted(tables)}"
 
     def test_detection_has_the_expected_table_set(self, detection_engine, bootstrapped):
         assert _base_tables(detection_engine) == set(DETECTION_TABLES)
